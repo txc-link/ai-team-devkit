@@ -1,0 +1,19 @@
+# 3-Minute Agent-Ready Task Contract
+
+## 1. 模块边界（Single-Module Scope）
+- **允许修改目录 / 文件**：`<path/to/module>`
+- **严禁触碰目录 / 文件**：`tools/gates/`, `tools/gates/baselines/`, `migrations/`
+- **Diff 预算**：净业务代码 `<= 350` 行、`<= 8` 个文件
+
+## 2. I/O 与行为契约（I/O Contract）
+- **输入 / 输出契约**：`<describe exact inputs, outputs, invariants>`
+- **边界条件与错误码**：`<describe fail-closed behavior>`
+
+## 3. 机器可验断言（Machine-Verifiable Assertions）
+- [ ] `ai-devkit gates --format agent` 全绿
+- [ ] `<pytest / npm test / contract command>`
+
+## 4. 风险分级（Risk Tier）
+- [ ] `Tier-1`（纯文档 / 测试 / 非运行时配置）
+- [ ] `Tier-2`（常规单模块功能或缺陷修复）
+- [ ] `Tier-3`（单向门：数据库迁移 / 认证鉴权 / CI / 门禁策略 — 必须人工评审与回滚方案）

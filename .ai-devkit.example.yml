@@ -1,0 +1,98 @@
+# ai-team-devkit 团队 AI 开发协作工作流配置文件（示例）
+# 复制为目标仓库根目录的 `.ai-devkit.yml` 并按实际项目修改；敏感 Token 一律通过环境变量注入，绝不写入本文件。
+
+project:
+  name: "my-project"
+  slug: "org/my-project"            # Git origin 规范标识（用于防跨项目误派发）
+  default_branch: "main"
+  work_item_prefix: "PROJ"          # 任务编号前缀，例如 PROJ-42
+  env_prefix: "MY_PROJ"             # 可选项目命名空间环境变量前缀（优先于通用变量）
+
+gitlab:
+  host: "gitlab.example.com"
+  api_url: "https://gitlab.example.com/api/v4"
+  project_id: ""                    # GitLab Project ID（也可用环境变量 GITLAB_PROJECT_ID）
+  ci_python_image: "python:3.12-slim"
+  runner_tags: ["docker", "linux"]
+
+multica:
+  url: "http://multica.example.local:18300"
+  workspace_slug: "my-project"
+  workspace_id: ""                  # 也可用 MULTICA_WORKSPACE_ID
+  sandbox_agent: "project-sandbox-agent"
+  ignore_work_items: ["PROJ-1"]     # 伞形父单（不复用为单 MR 追踪卡）
+
+metamcp:
+  url: "http://metamcp.example.local:18315"
+  default_namespace: "project-readonly"
+  server_name: "project-mcp"
+  namespaces:
+    project-readonly: "默认只读开发空间（GitLab 只读 + 文档检索）"
+    project-backend: "后端只读空间（GitLab + 受限 DB + 文档检索）"
+    project-ci: "CI 与运维只读排障空间"
+
+skills:
+  authority_dir: ".agents/skills"
+  mirrors: [".claude/skills", ".cursor/skills"]
+  team_registry_url: ""             # 可选团队共享 Skill Git 仓库 URL
+
+observability:
+  langfuse_url: ""                  # 可选 Langfuse 服务地址（周报就绪度探测）
+
+risk_tiers:
+  max_ai_net_lines: 350
+  max_ai_business_files: 8
+  max_gc_diff_lines: 200
+  max_repair_rounds: 2
+  tier3_patterns:
+    - "migrations/"
+    - "alembic"
+    - ".gitlab-ci.yml"
+    - "tools/gates/"
+    - "auth"
+    - "oidc"
+    - "session"
+  tier2_prefixes:
+    - "src/"
+    - "packages/"
+    - "apps/"
+    - "services/"
+    - "tools/ci/"
+    - "tools/dev/"
+
+gates:
+  enabled:
+    - "file_sizes"
+    - "repo_hygiene"
+    - "py_undefined_symbols"
+    - "py_cycles"
+    - "module_boundaries"
+    - "evolution_sync"
+    - "anti_cheat"
+    - "mr_hygiene"
+  max_file_lines: 800
+  max_root_agents_lines: 120
+  max_blob_bytes: 1048576
+  baselines_dir: "tools/gates/baselines"
+  ledger_path: "tools/evolution/ledger.jsonl"
+  required_agents: ["AGENTS.md"]
+  required_skills:
+    - ".agents/skills/ai-autopilot/SKILL.md"
+    - ".agents/skills/gitlab-mr-delivery/SKILL.md"
+    - ".agents/skills/verify-repo/SKILL.md"
+    - ".agents/skills/incident-evolution/SKILL.md"
+  # 可选：自定义分层边界（禁止 source_prefix 目录下代码导入 forbidden_prefixes）
+  boundary_rules: []
+  # 示例：
+  # boundary_rules:
+  #   - name: "core-must-not-import-app"
+  #     source_prefix: "packages/core/"
+  #     forbidden_prefixes: ["apps.", "web."]
+
+review:
+  marker: "<!-- ai-devkit-review -->"
+  large_mr_logic_lines: 600
+  large_mr_logic_files: 12
+  chunk_char_limit: 18000
+  max_chunks: 6
+  max_inline_p1: 5

@@ -1,0 +1,6 @@
+# >>> ai-team-devkit generated mirrors & local state >>>
+/.agent-state/
+/.claude/skills/
+/.cursor/skills/
+/.cursor/mcp.json
+# <<< ai-team-devkit generated mirrors & local state <<<

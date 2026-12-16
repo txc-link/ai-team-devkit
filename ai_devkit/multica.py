@@ -1,0 +1,461 @@
+"""Mode A/B automatic task router, Multica cloud sandbox dispatcher & T3 Code WIP mirror.
+
+Decoupled, multi-project-safe implementation:
+  1. Deterministic Mode A (local T3 Code / Claude / Codex / Cursor) vs Mode B (Multica cloud sandbox) router.
+  2. Fail-closed Git origin slug verification to prevent cross-project board contamination.
+  3. 3-Minute Agent-Ready task contract formatter & Multica issue creation/status inspection.
+  4. Local active Git worktree (including T3 Code `.t3/worktrees/*`) -> Multica `in_progress` WIP mirroring
+     with idempotent Git `post-checkout` / `post-commit` hook installation and zero sandbox takeover.
+"""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+from typing import Any, Mapping
+import urllib.error
+import urllib.request
+
+from .config import DevKitConfig
+
+BRANCH_MARKER_PREFIX = "gitlab-branch-mirror"
+MR_MARKER_PREFIX = "gitlab-mr-mirror"
+LOCAL_WORKTREE_MARKER = "<!-- source:local-worktree -->"
+DEFAULT_SKIP_BRANCHES = frozenset({"main", "master", "dev", "develop", "HEAD"})
+HOOK_BLOCK_START = "# >>> ai-devkit-multica-wip-hook >>>"
+HOOK_BLOCK_END = "# <<< ai-devkit-multica-wip-hook <<<"
+
+
+def branch_marker(branch: str, project_id: str) -> str:
+    pid = project_id or "repo"
+    return f"<!-- {BRANCH_MARKER_PREFIX}:{pid}:{branch} -->"
+
+
+def normalize_repo_slug(remote_url: str) -> str:
+    """Extract canonical `owner/repo` slug from SSH or HTTP(S) git remote URL."""
+    url = (remote_url or "").strip().rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    m = re.search(r"[:/]([^/:]+/[^/:]+)$", url)
+    return m.group(1).lower() if m else ""
+
+
+def verify_repo_project_identity(
+    cfg: DevKitConfig,
+    *,
+    remote_url_override: str = "",
+) -> tuple[bool, str]:
+    """Fail-closed guard ensuring dispatch never mixes another Git project into this workspace."""
+    expected = cfg.project_slug.strip().lower()
+    if not expected:
+        return True, "(slug-unrestricted)"
+    remote_url = remote_url_override.strip()
+    if not remote_url:
+        proc = subprocess.run(
+            ["git", "-C", str(cfg.repo_root), "remote", "get-url", "origin"],
+            capture_output=True,
+            text=True,
+        )
+        if proc.returncode != 0:
+            return False, f"Cannot determine git origin remote in {cfg.repo_root}: {proc.stderr.strip()}"
+        remote_url = proc.stdout.strip()
+    slug = normalize_repo_slug(remote_url)
+    if slug != expected:
+        return (
+            False,
+            f"Project isolation violation: current repo remote '{slug or remote_url}' "
+            f"does not match configured project.slug '{expected}'. Refusing cross-project dispatch.",
+        )
+    return True, slug
+
+
+def classify_execution_mode(
+    cfg: DevKitConfig,
+    *,
+    title: str,
+    tier: str = "Tier-2",
+    scope: str = "",
+    estimated_files: int = 2,
+    estimated_lines: int = 80,
+    background_requested: bool = False,
+    batch_side_task: bool = False,
+    touches_high_coupling: bool = False,
+    multica_configured: bool = True,
+) -> dict[str, Any]:
+    """Deterministically route between Mode A (local autopilot) and Mode B (Multica cloud sandbox)."""
+    combined = f"{title} {scope}".lower()
+    if tier.upper() == "TIER-3" or any(k.lower() in combined for k in cfg.tier3_patterns):
+        return {
+            "mode": "mode_a",
+            "reason": "Tier-3 单向门变更需本地人工协同评审并附回滚预案",
+            "tier": "Tier-3",
+        }
+    if touches_high_coupling:
+        return {
+            "mode": "mode_a",
+            "reason": "涉及高耦合核心模块，须与工程师同步执行",
+            "tier": tier,
+        }
+    if estimated_files > cfg.max_ai_business_files or estimated_lines > cfg.max_ai_net_lines:
+        return {
+            "mode": "mode_a",
+            "reason": (
+                f"超出异步沙盒 Diff 上限（{estimated_files} 文件 / {estimated_lines} 行，"
+                f"上限 <= {cfg.max_ai_business_files} 文件 / <= {cfg.max_ai_net_lines} 行）"
+            ),
+            "tier": tier,
+        }
+    wants_async = background_requested or batch_side_task
+    if wants_async and not multica_configured:
+        return {
+            "mode": "mode_a",
+            "reason": "符合 Mode B 条件，但未配置 MULTICA_TOKEN，自动回退为 Mode A 本地执行",
+            "tier": tier,
+        }
+    if wants_async:
+        reasons = ["有界 Tier-1/Tier-2 单模块任务"]
+        if batch_side_task:
+            reasons.append("多任务并行旁路子任务")
+        if background_requested:
+            reasons.append("显式请求异步后台执行")
+        return {"mode": "mode_b", "reason": "；".join(reasons), "tier": tier}
+    return {
+        "mode": "mode_a",
+        "reason": "单次即时交互任务默认走 Mode A 本地零手动步骤闭环",
+        "tier": tier,
+    }
+
+
+def format_agent_ready_description(
+    cfg: DevKitConfig,
+    *,
+    scope: str,
+    io_contract: str,
+    assertions: list[str],
+    tier: str,
+    blueprint: str = "bugfix",
+    forbid: str = "tools/gates/, tools/gates/baselines/, migrations/",
+) -> str:
+    extra_asserts = [a.strip() for a in assertions if a.strip()]
+    assert_lines = [
+        "- [ ] `ai-devkit gates --format agent` 全绿",
+    ] + [f"- [ ] `{a}`" for a in extra_asserts]
+    tier_norm = tier if tier in ("Tier-1", "Tier-2", "Tier-3") else "Tier-2"
+    return "\n".join(
+        [
+            "# 3-Minute Agent-Ready 任务契约",
+            "",
+            "## 1. 模块边界（Single-Module Scope）",
+            f"- **允许修改目录 / 文件**：`{scope or '按 AGENTS.md 锁定单模块范围'}`",
+            f"- **严禁触碰目录 / 文件**：`{forbid}`",
+            f"- **目标 Diff 预算**：净业务代码 `<= {cfg.max_ai_net_lines}` 行、`<= {cfg.max_ai_business_files}` 个文件",
+            "",
+            "## 2. I/O 与行为契约（I/O Contract）",
+            f"- **期望行为与不变量**：{io_contract or '严格遵守对应目录 AGENTS.md 契约与机械门禁'}",
+            f"- **执行蓝图**：按 `{cfg.skills_authority_dir}/ai-autopilot/SKILL.md` 与 `ai-devkit blueprint {blueprint}` 执行（最多 {cfg.max_repair_rounds} 轮自修封顶，交付 MR，禁止自动合并）",
+            "",
+            "## 3. 机器可验断言（Machine-Verifiable Assertions）",
+            *assert_lines,
+            "",
+            "## 4. 风险分级（Risk Tier）",
+            f"- [x] `{tier_norm}`",
+        ]
+    )
+
+
+def multica_request(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+    method: str,
+    path: str,
+    body: dict[str, Any] | None = None,
+    timeout: int = 15,
+) -> Any:
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "X-Workspace-ID": workspace_id,
+        "Content-Type": "application/json",
+    }
+    req = urllib.request.Request(f"{base_url.rstrip('/')}{path}", data=data, method=method, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+
+def find_sandbox_agent_id(base_url: str, token: str, workspace_id: str, agent_name: str) -> str | None:
+    res = multica_request(base_url, token, workspace_id, "GET", "/api/agents")
+    agents = res.get("agents", res) if isinstance(res, dict) else res
+    if not isinstance(agents, list):
+        return None
+    for a in agents:
+        if isinstance(a, dict) and str(a.get("name") or "").lower() == agent_name.lower():
+            return str(a.get("id") or "")
+    for a in agents:
+        if isinstance(a, dict) and "sandbox" in str(a.get("name") or "").lower():
+            return str(a.get("id") or "")
+    return None
+
+
+def list_git_worktrees(repo_root: Path) -> list[dict[str, str]]:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        return []
+    items: list[dict[str, str]] = []
+    cur: dict[str, str] = {}
+    for line in proc.stdout.splitlines():
+        if not line.strip():
+            if cur:
+                items.append(cur)
+                cur = {}
+            continue
+        if line.startswith("worktree "):
+            if cur:
+                items.append(cur)
+                cur = {}
+            cur["path"] = line[len("worktree ") :].strip()
+        elif line.startswith("HEAD "):
+            cur["head"] = line[len("HEAD ") :].strip()
+        elif line.startswith("branch "):
+            cur["branch"] = line[len("branch ") :].strip().removeprefix("refs/heads/")
+        elif line == "detached":
+            cur["detached"] = "true"
+    if cur:
+        items.append(cur)
+    return items
+
+
+def build_local_wip_card_payload(
+    cfg: DevKitConfig,
+    *,
+    branch: str,
+    worktree_name: str,
+    head_sha: str,
+    subject: str,
+    ahead: int,
+    dirty: int,
+    harness: str = "t3-code",
+) -> dict[str, Any]:
+    """Build unassigned `in_progress` WIP card payload compatible with CI in-place MR promotion."""
+    clean_subj = " ".join((subject or "").split())
+    if ahead > 0 and clean_subj:
+        title = f"[WIP] {branch} — {clean_subj}"
+    elif dirty > 0:
+        title = f"[WIP] {branch} — 本地开发中（{dirty} 个待提交改动）"
+    else:
+        title = f"[WIP] {branch}"
+    title = title[:160]
+    desc = "\n".join(
+        [
+            branch_marker(branch, cfg.gitlab_project_id),
+            LOCAL_WORKTREE_MARKER,
+            f"**本地活跃开发工作树（`{harness}`）**：`{branch}` *（未指派云端沙盒；创建 MR 后自动原地升格为 `[MR !XX]`）*",
+            f"- **工作树**：`{worktree_name}` | **当前提交**：`{head_sha[:8]}`",
+            f"- **开发进度**：领先 `origin/{cfg.default_branch}` `+{ahead}` 个提交，本地未提交改动 `{dirty}` 个文件",
+            f"- **最近提交**：{clean_subj if ahead > 0 else '（尚无本地提交，正在编辑中）'}",
+        ]
+    )
+    return {"title": title, "description": desc, "status": "in_progress", "priority": "medium"}
+
+
+def fetch_all_issues(base_url: str, token: str, workspace_id: str) -> list[dict[str, Any]]:
+    seen: set[str] = set()
+    out: list[dict[str, Any]] = []
+    for offset in range(0, 1000, 200):
+        res = multica_request(base_url, token, workspace_id, "GET", f"/api/issues?limit=200&offset={offset}")
+        batch = res.get("issues", res) if isinstance(res, dict) else res
+        if not isinstance(batch, list) or not batch:
+            break
+        added = 0
+        for it in batch:
+            if isinstance(it, dict) and str(it.get("id") or "") not in seen:
+                seen.add(str(it.get("id") or ""))
+                out.append(it)
+                added += 1
+        if len(batch) < 200 or added == 0:
+            break
+    return out
+
+
+def find_existing_branch_card(
+    issues: list[dict[str, Any]],
+    branch: str,
+    *,
+    project_id: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    pid = project_id or "repo"
+    bm = branch_marker(branch, pid)
+    mr_re = re.compile(rf"<!--\s*{re.escape(MR_MARKER_PREFIX)}:{re.escape(pid)}:\d+\s*-->")
+    br_lines = (f"- **Branch**: `{branch}` ->", f"- **分支**：`{branch}` ->")
+    for it in issues:
+        desc = str(it.get("description") or "")
+        if bm in desc:
+            return it, bool(mr_re.search(desc))
+    for it in issues:
+        desc = str(it.get("description") or "")
+        if any(bl in desc for bl in br_lines) and str(it.get("status") or "") not in ("done", "cancelled"):
+            return it, bool(mr_re.search(desc))
+    return None, False
+
+
+def _git_out(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    return proc.stdout.strip() if proc.returncode == 0 else ""
+
+
+def inspect_worktree_state(wt_path: Path, branch: str, default_branch: str = "main") -> dict[str, Any]:
+    base_ref = f"origin/{default_branch}"
+    head_sha = _git_out(wt_path, "rev-parse", "--short=8", "HEAD") or "unknown"
+    ahead_raw = _git_out(wt_path, "rev-list", "--count", f"{base_ref}..HEAD")
+    ahead = int(ahead_raw) if ahead_raw.isdigit() else 0
+    subject = _git_out(wt_path, "log", "--no-merges", "-1", "--format=%s", f"{base_ref}..HEAD") if ahead > 0 else ""
+    if not subject and ahead > 0:
+        subject = _git_out(wt_path, "log", "-1", "--format=%s")
+    dirty_lines = [ln for ln in _git_out(wt_path, "status", "--porcelain").splitlines() if ln.strip()]
+    harness = "t3-code" if ".t3" in str(wt_path).replace("\\", "/").lower() else "local-git"
+    return {
+        "branch": branch,
+        "worktree_name": wt_path.name,
+        "head_sha": head_sha,
+        "subject": subject,
+        "ahead": ahead,
+        "dirty": len(dirty_lines),
+        "harness": harness,
+    }
+
+
+def upsert_branch_wip(
+    cfg: DevKitConfig,
+    *,
+    branch: str,
+    wt_path: Path,
+    dry_run: bool = False,
+    allow_foreign_repo: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    if not branch or branch in DEFAULT_SKIP_BRANCHES:
+        return {"skipped": True, "reason": f"protected or detached branch '{branch}'"}
+    if not dry_run and not allow_foreign_repo:
+        ok, detail = verify_repo_project_identity(cfg)
+        if not ok:
+            return {"ok": False, "error": detail}
+
+    state = inspect_worktree_state(wt_path, branch, cfg.default_branch)
+    payload = build_local_wip_card_payload(cfg, **state)
+    url, ws_id, token = cfg.resolve_multica_auth(env)
+    if dry_run:
+        return {"dry_run": True, "multica_url": url, "workspace_id": ws_id, "payload": payload}
+    if not (url and ws_id and token):
+        return {"skipped": True, "reason": "MULTICA_URL / MULTICA_WORKSPACE_ID / MULTICA_TOKEN not fully configured"}
+
+    issues = fetch_all_issues(url, token, ws_id)
+    existing, is_mr = find_existing_branch_card(issues, branch, project_id=cfg.gitlab_project_id)
+    if existing and is_mr:
+        return {
+            "ok": True,
+            "action": "kept_mr_card",
+            "identifier": existing.get("identifier"),
+            "status": existing.get("status"),
+        }
+    if existing:
+        updated = multica_request(url, token, ws_id, "PUT", f"/api/issues/{existing['id']}", payload)
+        return {"ok": True, "action": "updated", "identifier": updated.get("identifier") or existing.get("identifier")}
+    created = multica_request(url, token, ws_id, "POST", "/api/issues", payload)
+    ident = created.get("identifier") or f"{cfg.work_item_prefix}-{created.get('number', '?')}"
+    return {
+        "ok": True,
+        "action": "created",
+        "identifier": ident,
+        "url": f"{url}/{cfg.multica_workspace_slug}/issues/{ident}",
+    }
+
+
+def sync_all_worktrees(
+    cfg: DevKitConfig,
+    *,
+    dry_run: bool = False,
+    include_clean: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    results: list[dict[str, Any]] = []
+    for wt in list_git_worktrees(cfg.repo_root):
+        branch = wt.get("branch", "")
+        if not branch or branch in DEFAULT_SKIP_BRANCHES:
+            continue
+        wt_path = Path(wt["path"])
+        if not wt_path.is_dir():
+            continue
+        st = inspect_worktree_state(wt_path, branch, cfg.default_branch)
+        if not include_clean and st["ahead"] == 0 and st["dirty"] == 0:
+            results.append({"branch": branch, "skipped": True, "reason": "clean branch with 0 commits ahead"})
+            continue
+        res = upsert_branch_wip(cfg, branch=branch, wt_path=wt_path, dry_run=dry_run, env=env)
+        results.append({"branch": branch, **res})
+    return results
+
+
+def _resolve_git_common_hooks_dir(repo_root: Path) -> Path:
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--git-common-dir"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    common = Path(proc.stdout.strip())
+    if not common.is_absolute():
+        common = (repo_root / common).resolve()
+    return common / "hooks"
+
+
+def install_wip_git_hooks(repo_root: Path, *, uninstall: bool = False) -> list[str]:
+    """Install or remove non-blocking post-checkout & post-commit hooks mirroring active branches to Multica."""
+    hooks_dir = _resolve_git_common_hooks_dir(repo_root)
+    hooks_dir.mkdir(parents=True, exist_ok=True)
+    block = "\n".join(
+        [
+            HOOK_BLOCK_START,
+            'if command -v ai-devkit >/dev/null 2>&1; then',
+            '  (ai-devkit wip-sync --current --quiet >/dev/null 2>&1 &) || true',
+            "elif command -v python3 >/dev/null 2>&1; then",
+            '  (python3 -m ai_devkit wip-sync --current --quiet >/dev/null 2>&1 &) || true',
+            "elif command -v python >/dev/null 2>&1; then",
+            '  (python -m ai_devkit wip-sync --current --quiet >/dev/null 2>&1 &) || true',
+            "fi",
+            HOOK_BLOCK_END,
+        ]
+    )
+    touched: list[str] = []
+    block_re = re.compile(
+        rf"\n?{re.escape(HOOK_BLOCK_START)}.*?{re.escape(HOOK_BLOCK_END)}\n?",
+        flags=re.S,
+    )
+    for hook_name in ("post-checkout", "post-commit"):
+        hp = hooks_dir / hook_name
+        existing = hp.read_text(encoding="utf-8", errors="ignore") if hp.is_file() else ""
+        cleaned = block_re.sub("\n", existing).strip()
+        if uninstall:
+            if existing != cleaned:
+                if cleaned in ("", "#!/bin/sh", "#!/usr/bin/env sh"):
+                    hp.unlink(missing_ok=True)
+                else:
+                    hp.write_text(cleaned + "\n", encoding="utf-8", newline="\n")
+                touched.append(f"removed:{hook_name}")
+            continue
+        header = "" if cleaned.startswith("#!") else "#!/bin/sh\n"
+        body = (header + (cleaned + "\n" if cleaned else "") + block + "\n").replace("\r\n", "\n")
+        hp.write_text(body, encoding="utf-8", newline="\n")
+        try:
+            hp.chmod(hp.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        except OSError:
+            pass
+        touched.append(f"installed:{hook_name}")
+    return touched

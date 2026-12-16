@@ -1,0 +1,48 @@
+# Engineering Operating Contract (`{project_name}`)
+
+## Default Autopilot Protocol (T3 Code / Antigravity / Codex / Claude / Cursor / Multica)
+
+- **Zero-Manual-Step Execution**: On every coding, bugfix, feature, refactor, or delivery request, automatically follow [.agents/skills/ai-autopilot/SKILL.md](.agents/skills/ai-autopilot/SKILL.md) without requiring the user to invoke skill names, create branches, run gate commands, type Git trailers, or open MRs manually.
+- **Auto Mode A vs Mode B Routing**: Automatically decide and announce in 1 line whether to execute locally (**Mode A**: isolated branch/worktree -> implement -> mechanical gates + tests -> <=2-round `[AGENT_REPAIR]` -> trailer commit -> GitLab MR) or dispatch clean bounded `Tier-1`/`Tier-2` background/batch tasks to Multica (**Mode B**: `ai-devkit dispatch create ... --assign-sandbox`).
+- **Human-in-the-Loop Boundary**: Deliver a verified, conflict-free MR with Machine PoW; **never** auto-merge or push directly to `{default_branch}` unless explicitly instructed by the user.
+
+## Verification Commands (Run Before Every Commit / MR)
+
+```bash
+ai-devkit gates --format agent
+ai-devkit onboard --skip-gates
+ai-devkit sync --dry-run
+```
+
+## Single Source of Truth
+
+- **DevKit Config**: [.ai-devkit.yml](.ai-devkit.yml)
+- **Shared Repo Skills** (`.agents/skills/`, AAIF `SKILL.md` standard — run `ai-devkit sync` to mirror into ignored `.claude/skills/` and `.cursor/skills/`):
+  - Autopilot & Mode A/B router: [.agents/skills/ai-autopilot/SKILL.md](.agents/skills/ai-autopilot/SKILL.md)
+  - Verification baseline: [.agents/skills/verify-repo/SKILL.md](.agents/skills/verify-repo/SKILL.md)
+  - GitLab MR & PoW delivery: [.agents/skills/gitlab-mr-delivery/SKILL.md](.agents/skills/gitlab-mr-delivery/SKILL.md)
+  - Post-incident 5-layer RCA & gate evolution: [.agents/skills/incident-evolution/SKILL.md](.agents/skills/incident-evolution/SKILL.md)
+
+## Three-Tier Operating Boundaries
+
+### Always
+- Work in an isolated branch or Git worktree (`ai/*`, `feat/*`, `fix/*`) rebased onto `origin/{default_branch}`.
+- Keep AI-authored MRs focused (`<=350` net business lines, `<=8` files) with machine-verifiable Proof of Work.
+- Include Git trailers on commits/MRs: `AI-Author-Model: <claude|codex|gemini|human>` and `Work-Item: <issue-or-card-id>`.
+- Cap automated CI/gate self-repair loops at **2 attempts**; escalate to a human reviewer with diagnostics if still red.
+
+### Ask First (Tier-3 One-Way Doors)
+- Database migrations, auth/OIDC/session contracts, `.gitlab-ci.yml`, and `tools/gates/` policy changes require human architectural review, 2–3 reverse self-check questions, and an explicit rollback plan.
+
+### Never
+- **Never** inflate shrink-only gate baselines (`tools/gates/baselines/*.json`) or disable/bypass gates to get green CI.
+- **Never** push directly to `{default_branch}`, force-push shared branches, or auto-merge Tier-2/Tier-3 changes.
+- **Never** commit secrets, tokens, `.env` files, or machine-local home/absolute paths.
+
+## Rule-to-Enforcement Table
+
+Keep synchronized with `tools/evolution/ledger.jsonl`.
+
+| Defect Class | Invariant / Rule | Enforced By | Level |
+| :--- | :--- | :--- | :--- |
+| `architecture-cycle-and-bloat` | No new oversized files (>800L), no new Python SCC cycles, no undefined Python symbols, no baseline inflation. | `.ai-devkit.yml`, `ai-devkit gates` | `E3` |

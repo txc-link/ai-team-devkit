@@ -1,0 +1,17 @@
+services:
+  merge-queue-worker:
+    image: python:3.12-slim
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ./:/workspace:ro
+    environment:
+      GITLAB_API_URL: "${GITLAB_API_URL}"
+      GITLAB_PROJECT_ID: "${GITLAB_PROJECT_ID}"
+      GITLAB_TOKEN: "${GITLAB_TOKEN}"
+    command:
+      - sh
+      - -c
+      - |
+        pip install --no-cache-dir /workspace && \
+        ai-devkit --repo /workspace ci merge-queue --auto-tier1 --watch --poll-seconds 30
