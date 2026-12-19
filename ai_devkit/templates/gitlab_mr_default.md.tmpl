@@ -15,7 +15,15 @@
 - [ ] `ai-devkit onboard --skip-gates`（PASS）
 - [ ] 单元测试 / 集成测试结果（PASS）
 
-## Tier-3 强制补充项（迁移、鉴权、CI、门禁变更必填）
+## 合入队列分级说明
+
+| 分级 | 范围 | 合入方式 |
+| :--- | :--- | :--- |
+| `Tier-1` | 纯文档 / 测试 / 模板 | CI 全绿 + AI 评审 `0 P1` 后可自动入队 |
+| `Tier-2` | 常规模块 / 工具代码 | 点 👍 或打 `mq:ready` 标签入队 |
+| `Tier-3` | 迁移 / 鉴权 / CI / 门禁 | 必须人工架构师贴 `tier3:approved` + 回滚预案 |
+
+## 不可逆变更补充（迁移、鉴权、CI、门禁变更必填）
 
 - **Rollback Plan（回滚方案）**：`<migration downgrade / feature flag / git revert>`
 - **Reverse Self-Check Questions（给人工评审者的 2–3 个反向自检问题）**：

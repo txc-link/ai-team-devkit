@@ -18,13 +18,21 @@ variables:
   CI_PYTHON_IMAGE: "{ci_python_image}"
   PYTHONDONTWRITEBYTECODE: "1"
   PYTHONUNBUFFERED: "1"
-  GIT_DEPTH: "20"
+  GIT_DEPTH: "0"
 
 stages:
   - gates
   - test
   - review
   - notify
+
+conflict-fast-fail:
+  stage: gates
+  image: $CI_PYTHON_IMAGE
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - ai-devkit ci conflict-fast-fail
 
 mechanical-gates-and-secrets:
   stage: gates
@@ -50,6 +58,10 @@ mr-ai-review:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
   script:
     - ai-devkit ci mr-review --mr-iid "$CI_MERGE_REQUEST_IID" --post
+  artifacts:
+    when: always
+    paths:
+      - artifacts/
 
 ai-autofix-generate:
   stage: review

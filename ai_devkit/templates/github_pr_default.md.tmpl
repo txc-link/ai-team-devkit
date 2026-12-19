@@ -1,0 +1,32 @@
+## 变更摘要
+
+- **关联工单（Work-Item）**：`<{work_item_prefix}-xxx 或 ADHOC>`
+- **作者模型（AI-Author-Model）**：`<claude | codex | gemini | human>`
+- **风险分级（Risk Tier）**：`<Tier-1 | Tier-2 | Tier-3>`
+
+### 改了什么 & 为什么改（请用简洁中文描述）
+- 
+
+## 机器可验交付证据（Proof of Work）
+
+请粘贴真实命令输出（禁止拿单测外推运行态）：
+
+- [ ] `ai-devkit gates --format agent`（PASS）
+- [ ] `ai-devkit onboard --skip-gates`（PASS）
+- [ ] 单元测试 / 集成测试结果（PASS）
+
+## 合入队列与协作快捷操作
+
+| 分级 / 场景 | 自动化规则与快捷操作 |
+| :--- | :--- |
+| `Tier-1`（纯文档/测试/模板） | 非 Draft + CI 全绿 + 无未解决线程 + AI 评审 `0 P1` 后**自动入队串行变基合入** |
+| `Tier-2`（常规模块/工具代码） | Approve、点 **👍**、评论 **`/enqueue`**、贴 **`mq:ready`** 或执行 `ai-devkit radar enqueue <NUM>` 入队 |
+| `Tier-3`（不可逆单向门） | 架构师核对下方反向自检后评论 **`/approve-tier3`**（或贴 **`tier3:approved`**）再 `/enqueue` 或手动合并 |
+| 冲突 / 评审修复 | 冲突自动标 `mq:conflict` 并留修复命令；评论 **`/fix-review`** / **`/fix-conflict`** 自动派发修复工单 |
+
+## 不可逆变更补充（迁移、鉴权、CI、门禁变更必填）
+
+- **回滚方案（Rollback Plan）**：`<migration downgrade / feature flag / git revert>`
+- **反向自检问题（2–3 个，供人工审阅者核验）**：
+  1. 
+  2. 

@@ -1,6 +1,6 @@
 ---
 name: ai-autopilot
-description: Always-on end-to-end engineering autopilot across T3 Code, Antigravity, Codex, Claude Code, Cursor, and Multica Sandbox. Automatically routes Mode A (local zero-manual-step branch -> implement -> gates -> <=2-round repair -> trailer commit -> GitLab MR) vs Mode B (async Multica cloud dispatch).
+description: Always-on end-to-end engineering autopilot across T3 Code, Antigravity, Codex, Claude Code, Cursor, and Multica Sandbox. Automatically routes Mode A (local zero-manual-step branch -> implement -> gates -> <=2-round repair -> trailer commit -> GitHub PR / GitLab MR) vs Mode B (async Multica cloud dispatch).
 ---
 
 # AI Autopilot Protocol
@@ -12,9 +12,10 @@ description: Always-on end-to-end engineering autopilot across T3 Code, Antigrav
   ai-devkit dispatch create --title "<title>" --tier Tier-2 --scope "<dir>" --assign-sandbox
   ```
 
-## Step 2 — Isolated Branch & WIP Board Mirroring
+## Step 2 — Isolated Branch & Multi-Harness WIP Board Mirroring
 - Always work on an isolated branch or Git worktree (`ai/*`, `feat/*`, `fix/*`) based on `origin/main` (never commit directly to `main`).
-- Optionally mirror active worktree to Multica `in_progress`: `ai-devkit wip-sync --current --quiet`.
+- Mirror active worktree (T3 Code / Codex / Antigravity / Orca) to Multica `in_progress`: `ai-devkit wip-sync --current --quiet` (or install shared Git hooks once with `ai-devkit hooks`).
+- Before touching shared hotspots, check overlaps: `ai-devkit radar overlaps`.
 
 ## Step 3 — Implement & Mechanical Verification (<= 2 Repair Rounds)
 1. Implement minimal, cohesive changes respecting `AGENTS.md` and configured module boundaries.
@@ -26,10 +27,12 @@ description: Always-on end-to-end engineering autopilot across T3 Code, Antigrav
    plus targeted unit/integration tests.
 3. On failure, follow `[AGENT_REPAIR]` hints for at most **2 automated rounds**; if still red, escalate to human with exact diagnostics. Never inflate baselines or bypass gates.
 
-## Step 4 — Trailer Commit & GitLab MR Delivery
+## Step 4 — Trailer Commit, Dual-Forge Delivery & T3 Code Sync
 - Commit with mandatory trailers:
   ```text
   AI-Author-Model: <claude|codex|gemini|human>
   Work-Item: <ID or ADHOC>
   ```
-- Push branch and open a GitLab MR with Risk Tier, Machine Proof of Work, and (for Tier-3) Rollback Plan + 2–3 Reverse Self-Check Questions. Never auto-merge unless explicitly instructed by the user.
+- Push branch and open a GitHub PR (`gh pr create`) or GitLab MR (`glab mr create`) with Risk Tier, Machine Proof of Work, and (for Tier-3) Rollback Plan + 2–3 Reverse Self-Check Questions.
+- In T3 Code, immediately invoke `link_pull_request` after creating/pushing a PR/MR (and `watch_pull_request` when monitoring CI/reviews). Always query live forge API (`gh pr view` / `glab mr view`) before reporting merge status.
+- Never auto-merge unless explicitly instructed by the user.

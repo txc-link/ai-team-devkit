@@ -1,0 +1,28 @@
+name: Scheduled Northstar & Entropy GC Flywheel
+
+on:
+  schedule:
+    - cron: "0 1 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: read
+
+jobs:
+  weekly-flywheel:
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    env:
+      GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Northstar weekly digest
+        run: python -m ai_devkit ci northstar --days 7 --forge github --post-issue
+      - name: Entropy GC next item
+        run: python -m ai_devkit ci entropy-gc

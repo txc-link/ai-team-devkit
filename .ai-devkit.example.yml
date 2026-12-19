@@ -1,4 +1,4 @@
-# ai-team-devkit 团队 AI 开发协作工作流配置文件（示例）
+# ai-team-devkit v2.0 团队 AI 研发协作工作流配置文件（示例）
 # 复制为目标仓库根目录的 `.ai-devkit.yml` 并按实际项目修改；敏感 Token 一律通过环境变量注入，绝不写入本文件。
 
 project:
@@ -8,6 +8,9 @@ project:
   work_item_prefix: "PROJ"          # 任务编号前缀，例如 PROJ-42
   env_prefix: "MY_PROJ"             # 可选项目命名空间环境变量前缀（优先于通用变量）
 
+forge:
+  provider: "auto"                  # auto | github | gitlab | dual
+
 gitlab:
   host: "gitlab.example.com"
   api_url: "https://gitlab.example.com/api/v4"
@@ -15,20 +18,33 @@ gitlab:
   ci_python_image: "python:3.12-slim"
   runner_tags: ["docker", "linux"]
 
+github:
+  repo: "org/my-project"            # GitHub owner/repo（也可从 origin / GITHUB_REPOSITORY 自动推断）
+  api_url: "https://api.github.com"
+  runner: "ubuntu-latest"           # ubuntu-latest 或 self-hosted
+  labels_path: ".github/labels.yml"
+
 multica:
   url: "http://multica.example.local:18300"
   workspace_slug: "my-project"
   workspace_id: ""                  # 也可用 MULTICA_WORKSPACE_ID
   sandbox_agent: "project-sandbox-agent"
-  ignore_work_items: ["PROJ-1"]     # 伞形父单（不复用为单 MR 追踪卡）
+  ignore_work_items: ["PROJ-1"]     # 伞形父单（不复用为单 MR/PR 追踪卡）
+  kb_root_folder_id: ""             # 可选 Multica 知识库根文件夹 UUID
+  kb_mirrors: []
+  # 示例：
+  # kb_mirrors:
+  #   - folder_name: "01-架构与规范"
+  #     folder_id: ""
+  #     paths: ["AGENTS.md", "docs/ARCHITECTURE.md"]
 
 metamcp:
   url: "http://metamcp.example.local:18315"
   default_namespace: "project-readonly"
   server_name: "project-mcp"
   namespaces:
-    project-readonly: "默认只读开发空间（GitLab 只读 + 文档检索）"
-    project-backend: "后端只读空间（GitLab + 受限 DB + 文档检索）"
+    project-readonly: "默认只读开发空间（Git 只读 + 文档检索）"
+    project-backend: "后端只读空间（Git + 受限 DB + 文档检索）"
     project-ci: "CI 与运维只读排障空间"
 
 skills:
@@ -48,17 +64,23 @@ risk_tiers:
     - "migrations/"
     - "alembic"
     - ".gitlab-ci.yml"
+    - ".github/workflows/"
     - "tools/gates/"
+    - "tools/ci/"
+    - "deploy/release/"
     - "auth"
     - "oidc"
     - "session"
+  tier3_lockfiles: ["package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "requirements.lock"]
+  tier3_auth_paths: []
   tier2_prefixes:
     - "src/"
     - "packages/"
     - "apps/"
     - "services/"
-    - "tools/ci/"
+    - "contracts/"
     - "tools/dev/"
+    - "tools/blueprints/"
 
 gates:
   enabled:
@@ -70,27 +92,47 @@ gates:
     - "evolution_sync"
     - "anti_cheat"
     - "mr_hygiene"
+  workers: 0                        # 0 = 自动并发（最多 6 核）；1 = 串行
   max_file_lines: 800
   max_root_agents_lines: 120
   max_blob_bytes: 1048576
   baselines_dir: "tools/gates/baselines"
   ledger_path: "tools/evolution/ledger.jsonl"
+  immutable_judge_paths: ["tools/gates/", "contracts/golden/"]
   required_agents: ["AGENTS.md"]
   required_skills:
     - ".agents/skills/ai-autopilot/SKILL.md"
     - ".agents/skills/gitlab-mr-delivery/SKILL.md"
     - ".agents/skills/verify-repo/SKILL.md"
     - ".agents/skills/incident-evolution/SKILL.md"
-  # 可选：自定义分层边界（禁止 source_prefix 目录下代码导入 forbidden_prefixes）
   boundary_rules: []
+  custom_gates: []
   # 示例：
-  # boundary_rules:
-  #   - name: "core-must-not-import-app"
-  #     source_prefix: "packages/core/"
-  #     forbidden_prefixes: ["apps.", "web."]
+  # custom_gates:
+  #   - name: "domain-contract"
+  #     command: "python3 tools/gates/check_domain.py"
+  #     fix_pattern: "Fix domain boundary violation reported above."
+
+ci:
+  reuse_domains: {}
+  # 示例：
+  # reuse_domains:
+  #   backend-unit: ["src/", "tests/", "pyproject.toml"]
+  #   frontend-verify: ["web/", "package-lock.json"]
+  npm_registry: ""                  # 可选镜像源，如 https://registry.npmmirror.com
+  pip_index_url: ""                 # 可选 PyPI 镜像源
+  cache_dir: ""                     # 可选自建 Runner 共享缓存目录
 
 review:
   marker: "<!-- ai-devkit-review -->"
+  artifact_path: "artifacts/mr-review.json"
+  fix_agent: ""                     # 可选 ai:fix-* 专职 Agent 名（为空回退 sandbox_agent）
+  domain_contracts: []
+  # 示例：
+  # domain_contracts:
+  #   - name: "database-migration"
+  #     path_prefixes: ["migrations/"]
+  #     prompt: "Verify reversible downgrade and lock-free ALTER TABLE."
   large_mr_logic_lines: 600
   large_mr_logic_files: 12
   chunk_char_limit: 18000

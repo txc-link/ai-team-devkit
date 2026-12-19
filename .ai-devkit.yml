@@ -1,0 +1,39 @@
+project:
+  name: "ai-team-devkit"
+  slug: "txc-link/ai-team-devkit"
+  default_branch: "main"
+  work_item_prefix: "DEVKIT"
+  env_prefix: "AI_DEVKIT"
+
+forge:
+  provider: "github"
+
+github:
+  repo: "txc-link/ai-team-devkit"
+  api_url: "https://api.github.com"
+  runner: "ubuntu-latest"
+  labels_path: ".github/labels.yml"
+
+risk_tiers:
+  max_ai_net_lines: 350
+  max_ai_business_files: 8
+  max_gc_diff_lines: 200
+  max_repair_rounds: 2
+  tier2_prefixes: ["ai_devkit/"]
+
+gates:
+  enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]
+  max_file_lines: 800
+  max_root_agents_lines: 120
+  baselines_dir: "tools/gates/baselines"
+  ledger_path: "tools/evolution/ledger.jsonl"
+  immutable_judge_paths: ["ai_devkit/gates/"]
+  required_agents: ["AGENTS.md"]
+  required_skills:
+    - "ai_devkit/templates/skills/ai-autopilot/SKILL.md"
+    - "ai_devkit/templates/skills/github-pr-delivery/SKILL.md"
+    - "ai_devkit/templates/skills/gitlab-mr-delivery/SKILL.md"
+    - "ai_devkit/templates/skills/verify-repo/SKILL.md"
+    - "ai_devkit/templates/skills/incident-evolution/SKILL.md"
+  boundary_rules: []
+  custom_gates: []

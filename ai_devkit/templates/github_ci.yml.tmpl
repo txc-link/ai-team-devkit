@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [{default_branch}]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{{{ github.workflow }}}}-${{{{ github.ref }}}}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+
+jobs:
+  conflict-fast-fail:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ai-team-devkit (if local or configured)
+        run: |
+          if [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            python -m pip install -e .
+          fi
+      - name: Stage-1 merge conflict fail-fast
+        env:
+          GITHUB_PR_NUMBER: ${{{{ github.event.pull_request.number }}}}
+          GITHUB_BASE_REF: ${{{{ github.base_ref }}}}
+        run: python -m ai_devkit ci conflict-fast-fail
+
+  mechanical-gates-and-secrets:
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install devkit
+        run: |
+          if [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            python -m pip install -e .
+          fi
+      - name: Run mechanical gates
+        env:
+          GITHUB_PR_NUMBER: ${{{{ github.event.pull_request.number }}}}
+          GITHUB_PR_BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
+          GITHUB_PR_BODY: ${{{{ github.event.pull_request.body }}}}
+        run: |
+          python -m ai_devkit gates --format agent
+          python -m ai_devkit onboard --skip-gates
+
+  unit-tests:
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    needs: [mechanical-gates-and-secrets]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+  pr-ai-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    needs: [conflict-fast-fail, mechanical-gates-and-secrets]
+    env:
+      GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+      AI_REVIEW_API_KEY: ${{{{ secrets.AI_REVIEW_API_KEY }}}}
+      AI_REVIEW_API_BASE: ${{{{ secrets.AI_REVIEW_API_BASE }}}}
+      AI_REVIEW_MODEL: ${{{{ secrets.AI_REVIEW_MODEL }}}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run heterogeneous P1-only PR review
+        env:
+          GITHUB_PR_NUMBER: ${{{{ github.event.pull_request.number }}}}
+          GITHUB_PR_BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
+          GITHUB_PR_HEAD_SHA: ${{{{ github.event.pull_request.head.sha }}}}
+        run: python -m ai_devkit ci mr-review --forge github --pr "$GITHUB_PR_NUMBER" --post
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mr-review-report
+          path: artifacts/
+          if-no-files-found: ignore
