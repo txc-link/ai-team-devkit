@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from ai_devkit.blueprint import load_handoff, run_blueprint, slugify_branch
 from ai_devkit.ci import autofix, entropy_gc, merge_queue, mr_review, multica_notify, northstar
@@ -166,7 +168,11 @@ class CiAutomationTests(unittest.TestCase):
             # Restore clean baseline & run blueprint end-to-end.
             _git(root, "checkout", "--", "tools/gates/baselines/py-undefined-symbols-baseline.json")
             self.assertEqual(slugify_branch("bugfix", "DEMO-9", "Fix Parser Bug"), "ai/demo-9-fix-parser-bug")
-            rc, state = run_blueprint(cfg, blueprint="bugfix", work_item="DEMO-9", goal="verify pipeline")
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GITLAB_", "CI_", "AI_DEVKIT_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                rc, state = run_blueprint(cfg, blueprint="bugfix", work_item="DEMO-9", goal="verify pipeline")
             self.assertEqual(rc, 0, state)
             self.assertEqual(state["status"], "verified")
             self.assertEqual(load_handoff(root)["work_item"], "DEMO-9")

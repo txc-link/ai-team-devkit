@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from ai_devkit import tier_policy
 from ai_devkit.config import DevKitConfig, load_config, parse_simple_yaml
@@ -172,7 +173,11 @@ review:
             _git(root, "commit", "-m", "init\n\nAI-Author-Model: gemini\nWork-Item: TASK-1")
             cfg = load_config(root)
             cfg.custom_gates = [{"name": "echo-ok", "command": ["python3", "-c", "print('ok')"]}]
-            report = run_gates(cfg, workers=2)
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GITLAB_", "CI_", "AI_DEVKIT_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                report = run_gates(cfg, workers=2)
             self.assertTrue(report["ok"], report)
             self.assertEqual(report["workers"], 2)
             self.assertTrue(any(g["rule_id"] == "echo-ok" and g["ok"] for g in report["gates"]))

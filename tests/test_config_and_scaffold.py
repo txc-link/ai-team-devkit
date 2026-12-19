@@ -1,10 +1,12 @@
 """Tests for YAML/env config loading and end-to-end `ai-devkit init` repository bootstrap."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from ai_devkit.cli import main as cli_main
 from ai_devkit.config import load_config, parse_simple_yaml
@@ -85,14 +87,18 @@ gates:
             _git(root, "commit", "-m", "chore: init devkit\n\nAI-Author-Model: gemini\nWork-Item: DEMO-1")
 
             cfg = load_config(root)
-            report = run_gates(cfg)
-            self.assertTrue(report["ok"], report)
-            ssot = check_repo_ssot(cfg)
-            self.assertTrue(all(item["status"] == "PASS" for item in ssot), ssot)
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GITLAB_", "CI_", "AI_DEVKIT_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                report = run_gates(cfg)
+                self.assertTrue(report["ok"], report)
+                ssot = check_repo_ssot(cfg)
+                self.assertTrue(all(item["status"] == "PASS" for item in ssot), ssot)
 
-            # CLI entrypoint works end-to-end on the bootstrapped repository.
-            self.assertEqual(cli_main(["--repo", str(root), "gates", "--format", "agent"]), 0)
-            self.assertEqual(cli_main(["--repo", str(root), "onboard"]), 0)
+                # CLI entrypoint works end-to-end on the bootstrapped repository.
+                self.assertEqual(cli_main(["--repo", str(root), "gates", "--format", "agent"]), 0)
+                self.assertEqual(cli_main(["--repo", str(root), "onboard"]), 0)
 
 
 if __name__ == "__main__":
