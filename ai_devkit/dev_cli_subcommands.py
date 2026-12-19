@@ -1,0 +1,171 @@
+"""Developer CLI subcommands: `ai-devkit radar`, `ai-devkit github`, and `ai-devkit kb-sync`."""
+from __future__ import annotations
+
+import argparse
+import json
+from pathlib import Path
+from typing import Any, Callable
+
+from . import github_ops, multica_kb, radar, radar_cache
+from .forge.github import GitHubClient
+
+
+def register_dev_subcommands(
+    sub: argparse._SubParsersAction[argparse.ArgumentParser],
+    load_cfg_fn: Callable[[argparse.Namespace], Any],
+) -> None:
+    def _cmd_radar_status(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        forge, open_mrs, merged = radar.fetch_open_and_merged(cfg, forge=args.forge)
+        wts = radar.inspect_local_worktrees(cfg.repo_root, cfg.default_branch)
+        sections = radar.classify_radar_sections(open_mrs, merged, wts, default_branch=cfg.default_branch)
+        if args.json:
+            print(json.dumps({"forge": forge, **sections}, indent=2, ensure_ascii=False))
+        else:
+            print(radar.render_radar_report(forge, sections))
+        return 0
+
+    def _cmd_radar_enqueue(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        res = radar.batch_enqueue(cfg, args.numbers, forge=args.forge, approve_tier3=args.approve_tier3)
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    def _cmd_radar_rebase(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        print(json.dumps(radar_cache.rebase_change_request(cfg, args.number, forge=args.forge), indent=2, ensure_ascii=False))
+        return 0
+
+    def _cmd_radar_overlaps(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        wts = radar.inspect_local_worktrees(cfg.repo_root, cfg.default_branch)
+        sources = [
+            {"label": f"wt:{wt['branch']}", "files": wt["changed_files"]}
+            for wt in wts
+            if wt["changed_files"] and wt["branch"] not in (cfg.default_branch, "main", "master", "HEAD")
+        ]
+        print(json.dumps(radar.detect_file_overlaps(sources), indent=2, ensure_ascii=False))
+        return 0
+
+    def _cmd_radar_gc(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        _, open_mrs, merged = radar.fetch_open_and_merged(cfg, forge=args.forge)
+        wts = radar.inspect_local_worktrees(cfg.repo_root, cfg.default_branch)
+        sections = radar.classify_radar_sections(open_mrs, merged, wts, default_branch=cfg.default_branch)
+        print(json.dumps(radar.gc_merged_worktrees(cfg, sections, apply=args.apply), indent=2, ensure_ascii=False))
+        return 0
+
+    def _cmd_radar_banner(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        if args.refresh:
+            snap = radar_cache.refresh_cache(cfg, forge=args.forge)
+            print(radar_cache.format_red_alert_banner(snap))
+            return 0
+        banner = radar_cache.read_fast_banner(cfg.repo_root)
+        if banner:
+            print(banner)
+        return 0
+
+    def _cmd_gh_bootstrap(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        api, repo, tok = cfg.resolve_github_auth()
+        gh = GitHubClient(args.repo_slug or repo, tok, api_url=api)
+        dry_run = not args.apply or args.dry_run
+        out: dict[str, Any] = {
+            "repo": gh.repo,
+            "dry_run": dry_run,
+            "labels": github_ops.sync_labels(gh, github_ops.load_label_specs(cfg), dry_run=dry_run),
+        }
+        if args.configure_repo:
+            out["repo_settings"] = github_ops.configure_repo_defaults(gh, dry_run=dry_run)
+        print(json.dumps(out, indent=2, ensure_ascii=False))
+        return 0
+
+    def _cmd_gh_runner(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        api, repo, tok = cfg.resolve_github_auth()
+        target_repo = args.repo_slug or repo
+        gh = GitHubClient(target_repo, tok, api_url=api)
+        if args.set_runner:
+            print(json.dumps(github_ops.set_runner_variable(target_repo, args.set_runner), indent=2, ensure_ascii=False))
+            return 0
+        if args.print_install:
+            os_tag, arch_tag = github_ops.detect_runner_platform(args.os_override, args.arch_override)
+            token_ph = "<REG_TOKEN>"
+            if args.fetch_token:
+                data = gh.req("POST", f"repos/{target_repo}/actions/runners/registration-token", {})
+                token_ph = str((data or {}).get("token") or token_ph)
+            print(github_ops.render_install_guide(target_repo, os_tag, arch_tag, token_placeholder=token_ph))
+            return 0
+        print(json.dumps(github_ops.fetch_runner_status(gh, default_runner=cfg.github_runner), indent=2, ensure_ascii=False))
+        return 0
+
+    def _cmd_kb_sync(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        print(json.dumps(multica_kb.sync_git_docs_to_multica(cfg, dry_run=args.dry_run), indent=2, ensure_ascii=False))
+        return 0
+
+    def _cmd_kb_publish(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        body = Path(args.file).read_text(encoding="utf-8")
+        res = multica_kb.publish_report_to_multica(
+            cfg, title=args.title, markdown_body=body, folder_id=args.folder_id, dry_run=args.dry_run
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0
+
+    p_rad = sub.add_parser("radar", help="Local Flight Radar across PRs/MRs and linked worktrees")
+    rsub = p_rad.add_subparsers(dest="radar_cmd", required=True)
+    rs = rsub.add_parser("status", help="Show 4-section PR/MR & worktree status")
+    rs.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
+    rs.add_argument("--json", action="store_true")
+    rs.set_defaults(func=_cmd_radar_status)
+    re_ = rsub.add_parser("enqueue", help="Batch thumbs-up (+ optional tier3:approved) to enqueue PRs/MRs")
+    re_.add_argument("numbers", nargs="+")
+    re_.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
+    re_.add_argument("--approve-tier3", action="store_true")
+    re_.set_defaults(func=_cmd_radar_enqueue)
+    rr = rsub.add_parser("rebase", help="Trigger server-side rebase / update-branch")
+    rr.add_argument("number")
+    rr.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
+    rr.set_defaults(func=_cmd_radar_rebase)
+    ro = rsub.add_parser("overlaps", help="Detect colliding modified files across local worktrees")
+    ro.set_defaults(func=_cmd_radar_overlaps)
+    rgc = rsub.add_parser("gc", help="Safely remove merged & clean zombie worktrees")
+    rgc.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
+    rgc.add_argument("--apply", action="store_true")
+    rgc.set_defaults(func=_cmd_radar_gc)
+    rb = rsub.add_parser("banner", help="Print <5ms cached alert banner (or refresh cache)")
+    rb.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
+    rb.add_argument("--refresh", action="store_true")
+    rb.set_defaults(func=_cmd_radar_banner)
+
+    p_gh = sub.add_parser("github", help="GitHub labels, safe repo defaults & Actions runner utilities")
+    gsub = p_gh.add_subparsers(dest="gh_cmd", required=True)
+    gb = gsub.add_parser("bootstrap", help="Sync declarative .github/labels.yml & optional repo settings")
+    gb.add_argument("--repo-slug", default="")
+    gb.add_argument("--apply", action="store_true")
+    gb.add_argument("--dry-run", action="store_true")
+    gb.add_argument("--configure-repo", action="store_true")
+    gb.set_defaults(func=_cmd_gh_bootstrap)
+    gr = gsub.add_parser("runner-setup", help="Inspect, print install commands, or switch AI_DEVKIT_CI_RUNNER")
+    gr.add_argument("--repo-slug", default="")
+    gr.add_argument("--status", action="store_true")
+    gr.add_argument("--print-install", action="store_true")
+    gr.add_argument("--fetch-token", action="store_true")
+    gr.add_argument("--os", dest="os_override", default="")
+    gr.add_argument("--arch", dest="arch_override", default="")
+    gr.add_argument("--set-runner", default="")
+    gr.set_defaults(func=_cmd_gh_runner)
+
+    p_kb = sub.add_parser("kb-sync", help="One-way Git -> Multica Knowledge Base mirror & report publisher")
+    ksub = p_kb.add_subparsers(dest="kb_cmd", required=True)
+    ks = ksub.add_parser("sync-git", help="Sync configured multica.kb_mirrors docs one-way")
+    ks.add_argument("--dry-run", action="store_true")
+    ks.set_defaults(func=_cmd_kb_sync)
+    kp = ksub.add_parser("publish-report", help="Publish a Markdown report doc into Multica")
+    kp.add_argument("--title", required=True)
+    kp.add_argument("--file", required=True)
+    kp.add_argument("--folder-id", default="")
+    kp.add_argument("--dry-run", action="store_true")
+    kp.set_defaults(func=_cmd_kb_publish)

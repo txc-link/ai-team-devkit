@@ -12,6 +12,7 @@ from . import __version__
 from .blueprint import BLUEPRINTS, run_blueprint
 from .ci.cli_subcommands import register_ci_subcommands
 from .config import load_config
+from .dev_cli_subcommands import register_dev_subcommands
 from .gates.engine import GATE_REGISTRY, format_gate_output, run_gates
 from .multica import (
     classify_execution_mode,
@@ -319,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bp.add_argument("--resume", action="store_true")
     p_bp.set_defaults(func=_cmd_blueprint)
 
+    register_dev_subcommands(sub, _load)
     register_ci_subcommands(sub, _load)
 
     return p

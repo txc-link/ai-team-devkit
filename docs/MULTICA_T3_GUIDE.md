@@ -1,31 +1,23 @@
-# T3 Code + Multica 双向协作与 WIP 镜像指南
+# T3 Code + Multica 双向协作、WIP 镜像与知识库同步指南 (v2.0)
 
-## 1. 为什么需要本地 Worktree -> Multica WIP 镜像？
+## 1. 多 Harness WIP 看板镜像
 
-当团队同时使用 **T3 Code（本地多 Worktree 并行开发）** 和 **Multica（团队任务看板与云端沙盒）** 时，容易出现“本地开了 4 个功能分支，但看板上看不见进度、开了 MR 又新建重复卡片”的断层。
+`ai-devkit hooks` 会在 common gitdir 安装非阻塞 `post-checkout` / `post-commit` Hook。所有 linked worktree 自动识别 Harness 类型（`t3-code`、`codex`、`antigravity`、`orca`、`cursor`、`claude`、`local-git`），并在 Multica 创建未指派的 `[WIP]` 卡片（`in_progress`，绝不抢占本地开发）；打开 PR/MR 后原地升格为 `[MR !XX]`，合入默认分支后自动置为 `done`。
 
-`ai-team-devkit` 通过三步实现无缝闭环：
+## 2. 防跨项目串台守卫
 
-1. **安装非阻塞 Git Hook**：
-   ```bash
-   ai-devkit hooks
-   ```
-   在 `.git/hooks/` 安装 `post-checkout` 与 `post-commit`（所有 Worktree 自动共享 common gitdir），切换或提交到任意非保护分支（如 `feat/*`、`fix/*`、`ai/*`）时，后台静默执行 `ai-devkit wip-sync --current --quiet`。
-2. **创建未指派的 `[WIP]` 看板卡**：
-   - 卡片带有隐藏锚点 `<!-- gitlab-branch-mirror:<project_id>:<branch> -->` 与 `<!-- source:local-worktree -->`。
-   - 卡片状态为 `in_progress`，**不设置 `assignee_id`**，绝不会唤醒云端沙盒抢代码。
-   - 自动识别 `.t3/worktrees` 路径标记为 `t3-code` Harness，实时展示领先 `origin/main` 的提交数与未提交改动数。
-3. **提 MR 后原地升格（In-Place Promotion）**：
-   - 推送分支并打开 GitLab MR 后，CI 中的 `ai-devkit ci multica-notify` 会通过相同的 `gitlab-branch-mirror` 锚点找到该 `[WIP]` 卡片，原地将标题升级为 `[MR !XX] ...`，状态切换为 `in_review`（Draft MR 保持 `in_progress`）；合入 `main` 且主干流水线通过后自动置为 `done`。
+在 `.ai-devkit.yml` 中设置 `project.slug` 与 `project.env_prefix`，`dispatch` 与 `wip-sync` 会先校验当前 `origin` 远端与 `project.slug` 一致，不匹配立即 fail-closed 拦截。
 
-## 2. 防跨项目串台守卫（Multi-Repo Isolation）
+## 3. 配置驱动单向知识库镜像（`ai-devkit kb-sync`）
 
-如果在同一台电脑上同时开发多个项目，建议在每个项目的 `.ai-devkit.yml` 中配置：
-- `project.slug`（例如 `my-org/my-service`）
-- `project.env_prefix`（例如 `MY_SVC`），并设置 `MY_SVC_MULTICA_TOKEN` / `MY_SVC_MULTICA_WORKSPACE_ID`
+在 `.ai-devkit.yml` 配置 `multica.kb_root_folder_id` 与 `multica.kb_mirrors` 后即可执行单向同步：
+```bash
+ai-devkit kb-sync sync-git --dry-run
+ai-devkit kb-sync sync-git
+ai-devkit kb-sync publish-report --title "周报" --file report.md
+```
+Git 始终保持唯一权威源，同步仅更新带有镜像锚点的只读文档，绝不覆盖团队成员创建的人工活文档。
 
-执行 `dispatch create` 或 `wip-sync` 时，工具会先校验当前仓库 `git remote get-url origin` 与 `project.slug` 是否匹配，不匹配立即 fail-closed 拒绝写入。
+## 4. T3 Code MetaMCP 接入注意
 
-## 3. T3 Code MetaMCP 接入注意
-
-`ai-devkit sync --sync-mcp` 会自动更新 `.cursor/mcp.json` 与 `~/.codex/config.toml`，但**刻意绝不修改 T3 Code 的 `settings.json`**。在 T3 Code 中请直接让 Agent 调用内置 `t3_mcp_server_update` 注册 `.ai-devkit.yml` 中声明的 `metamcp.server_name` 与 `/mcp/<namespace>` 端点。
+`ai-devkit sync --sync-mcp` 自动配置 `.cursor/mcp.json` 与 `~/.codex/config.toml`（纯环境变量引用，零明文密钥），绝不篡改 T3 Code 的 `settings.json`。T3 Code 内请调用 `t3_mcp_server_update` 注册对应端点。

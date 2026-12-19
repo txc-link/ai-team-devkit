@@ -312,6 +312,27 @@ def _git_out(cwd: Path, *args: str) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+def detect_worktree_harness(wt_path: Path, env: Mapping[str, str] | None = None) -> str:
+    """Detect which AI engineering harness owns a local worktree path."""
+    norm = str(wt_path).replace("\\", "/").lower()
+    src = env if env is not None else os.environ
+    for hint, name in (
+        (".t3/", "t3-code"),
+        ("codex", "codex"),
+        ("antigravity", "antigravity"),
+        ("orca", "orca"),
+        (".cursor/", "cursor"),
+        (".claude/", "claude"),
+    ):
+        if hint in norm:
+            return name
+    if src.get("T3_THREAD_ID") or src.get("T3_CODE_HOME"):
+        return "t3-code"
+    if src.get("CODEX_SANDBOX") or src.get("CODEX_THREAD_ID"):
+        return "codex"
+    return "local-git"
+
+
 def inspect_worktree_state(wt_path: Path, branch: str, default_branch: str = "main") -> dict[str, Any]:
     base_ref = f"origin/{default_branch}"
     head_sha = _git_out(wt_path, "rev-parse", "--short=8", "HEAD") or "unknown"
@@ -321,7 +342,7 @@ def inspect_worktree_state(wt_path: Path, branch: str, default_branch: str = "ma
     if not subject and ahead > 0:
         subject = _git_out(wt_path, "log", "-1", "--format=%s")
     dirty_lines = [ln for ln in _git_out(wt_path, "status", "--porcelain").splitlines() if ln.strip()]
-    harness = "t3-code" if ".t3" in str(wt_path).replace("\\", "/").lower() else "local-git"
+    harness = detect_worktree_harness(wt_path)
     return {
         "branch": branch,
         "worktree_name": wt_path.name,
