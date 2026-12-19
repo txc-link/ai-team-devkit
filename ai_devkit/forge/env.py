@@ -129,6 +129,38 @@ def resolve_github_pr_payload(env: Mapping[str, str] | None = None) -> dict[str,
     return pr if isinstance(pr, dict) else {}
 
 
+def resolve_github_base_sha(env: Mapping[str, str] | None = None) -> str:
+    e = env if env is not None else os.environ
+    direct = str(e.get("GITHUB_PR_BASE_SHA") or "").strip()
+    if direct:
+        return direct
+    pr = resolve_github_pr_payload(e)
+    base = pr.get("base") if isinstance(pr.get("base"), dict) else {}
+    return str(base.get("sha") or "").strip()
+
+
+def resolve_github_pr_description(env: Mapping[str, str] | None = None) -> str:
+    e = env if env is not None else os.environ
+    if "GITHUB_PR_BODY" in e:
+        return str(e.get("GITHUB_PR_BODY") or "")
+    pr = resolve_github_pr_payload(e)
+    return str(pr.get("body") or "")
+
+
+def append_github_step_summary(markdown: str, env: Mapping[str, str] | None = None) -> bool:
+    """Append markdown to `$GITHUB_STEP_SUMMARY` when running inside GitHub Actions."""
+    e = env if env is not None else os.environ
+    summary_path = str(e.get("GITHUB_STEP_SUMMARY") or "").strip()
+    if not summary_path:
+        return False
+    try:
+        with open(summary_path, "a", encoding="utf-8") as fh:
+            fh.write(markdown.rstrip() + "\n\n")
+        return True
+    except OSError:
+        return False
+
+
 def resolve_change_context(
     repo_root: Path | None = None,
     explicit_forge: str = "",
