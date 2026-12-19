@@ -245,6 +245,7 @@ class DevKitConfig:
     config_path: Path | None = None
     project_name: str = "my-project"
     project_slug: str = ""
+    allowed_slugs: tuple[str, ...] = ()
     default_branch: str = "main"
     work_item_prefix: str = "TASK"
     env_prefix: str = "AI_DEVKIT"
@@ -310,6 +311,10 @@ class DevKitConfig:
     ci_cache_dir: str = ""
 
     review_marker: str = "<!-- ai-devkit-review -->"
+    mq_status_marker: str = "<!-- ai-devkit-mq-status -->"
+    conflict_marker: str = "<!-- ai-devkit-mq-conflict -->"
+    stacked_target_marker: str = "<!-- ai-devkit-stacked-target-warn -->"
+    fix_marker_prefix: str = "ai-devkit-fix-review"
     review_artifact_path: str = "artifacts/mr-review.json"
     review_fix_agent: str = ""
     review_domain_contracts: list[dict[str, Any]] = field(default_factory=list)
@@ -458,6 +463,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         config_path=chosen,
         project_name=proj_name,
         project_slug=str(proj.get("slug") or "").strip(),
+        allowed_slugs=_tup(proj.get("allowed_slugs"), ()),
         default_branch=str(proj.get("default_branch") or "main").strip(),
         work_item_prefix=str(proj.get("work_item_prefix") or "TASK").strip().upper(),
         env_prefix=env_prefix,
@@ -512,6 +518,10 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         ci_pip_index_url=str(ci_sec.get("pip_index_url") or "").strip(),
         ci_cache_dir=str(ci_sec.get("cache_dir") or "").strip(),
         review_marker=str(rv.get("marker") or "<!-- ai-devkit-review -->").strip(),
+        mq_status_marker=str(rv.get("mq_status_marker") or "<!-- ai-devkit-mq-status -->").strip(),
+        conflict_marker=str(rv.get("conflict_marker") or "<!-- ai-devkit-mq-conflict -->").strip(),
+        stacked_target_marker=str(rv.get("stacked_target_marker") or "<!-- ai-devkit-stacked-target-warn -->").strip(),
+        fix_marker_prefix=str(rv.get("fix_marker_prefix") or "ai-devkit-fix-review").strip(),
         review_artifact_path=str(rv.get("artifact_path") or "artifacts/mr-review.json").strip(),
         review_fix_agent=str(rv.get("fix_agent") or "").strip(),
         review_domain_contracts=_list_of_dicts(rv.get("domain_contracts")),

@@ -50,8 +50,12 @@ def verify_repo_project_identity(
     remote_url_override: str = "",
 ) -> tuple[bool, str]:
     """Fail-closed guard ensuring dispatch never mixes another Git project into this workspace."""
-    expected = cfg.project_slug.strip().lower()
-    if not expected:
+    allowed = {
+        s.strip().lower()
+        for s in (cfg.project_slug, cfg.github_repo, *cfg.allowed_slugs)
+        if s and s.strip()
+    }
+    if not allowed:
         return True, "(slug-unrestricted)"
     remote_url = remote_url_override.strip()
     if not remote_url:
@@ -64,11 +68,11 @@ def verify_repo_project_identity(
             return False, f"Cannot determine git origin remote in {cfg.repo_root}: {proc.stderr.strip()}"
         remote_url = proc.stdout.strip()
     slug = normalize_repo_slug(remote_url)
-    if slug != expected:
+    if slug not in allowed:
         return (
             False,
             f"Project isolation violation: current repo remote '{slug or remote_url}' "
-            f"does not match configured project.slug '{expected}'. Refusing cross-project dispatch.",
+            f"does not match allowed {sorted(allowed)}. Refusing cross-project dispatch.",
         )
     return True, slug
 
@@ -88,7 +92,8 @@ def classify_execution_mode(
 ) -> dict[str, Any]:
     """Deterministically route between Mode A (local autopilot) and Mode B (Multica cloud sandbox)."""
     combined = f"{title} {scope}".lower()
-    if tier.upper() == "TIER-3" or any(k.lower() in combined for k in cfg.tier3_patterns):
+    tier3_needles = (*cfg.tier3_patterns, *cfg.tier3_text_keywords)
+    if tier.upper() == "TIER-3" or any(k.lower() in combined for k in tier3_needles):
         return {
             "mode": "mode_a",
             "reason": "Tier-3 单向门变更需本地人工协同评审并附回滚预案",
