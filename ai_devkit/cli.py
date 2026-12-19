@@ -10,7 +10,7 @@ import sys
 
 from . import __version__
 from .blueprint import BLUEPRINTS, run_blueprint
-from .ci import autofix, entropy_gc, merge_queue, mr_review, multica_notify, northstar
+from .ci.cli_subcommands import register_ci_subcommands
 from .config import load_config
 from .gates.engine import GATE_REGISTRY, format_gate_output, run_gates
 from .multica import (
@@ -220,90 +220,6 @@ def _cmd_blueprint(args: argparse.Namespace) -> int:
     return rc
 
 
-def _cmd_ci_mr_review(args: argparse.Namespace) -> int:
-    cfg = _load(args)
-    mr_iid = args.mr_iid or (int(os.environ["CI_MERGE_REQUEST_IID"]) if os.environ.get("CI_MERGE_REQUEST_IID", "").isdigit() else None)
-    md, meta = mr_review.run_mr_review(cfg, base_ref=args.base_ref, mr_iid=mr_iid, post_comment=args.post)
-    if args.out:
-        out = Path(args.out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(md, encoding="utf-8")
-    else:
-        print(md)
-    if args.json_meta:
-        print(json.dumps(meta, indent=2, ensure_ascii=False), file=sys.stderr)
-    return 0
-
-
-def _cmd_ci_multica_notify(args: argparse.Namespace) -> int:
-    cfg = _load(args)
-    mr_iid = args.mr_iid or (int(os.environ["CI_MERGE_REQUEST_IID"]) if os.environ.get("CI_MERGE_REQUEST_IID", "").isdigit() else None)
-    title = args.mr_title or os.environ.get("CI_MERGE_REQUEST_TITLE", "")
-    is_draft = args.draft or title.lower().startswith(("draft:", "wip:"))
-    src_branch = args.source_branch or os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") or os.environ.get("CI_COMMIT_BRANCH", "")
-    tgt_branch = args.target_branch or os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") or cfg.default_branch
-    is_default = args.default_merge or (not mr_iid and src_branch == cfg.default_branch)
-    res = multica_notify.sync_ci_event_to_multica(
-        cfg,
-        mr_iid=mr_iid,
-        mr_title=title,
-        mr_url=args.mr_url or os.environ.get("CI_MERGE_REQUEST_URL", ""),
-        source_branch=src_branch,
-        target_branch=tgt_branch,
-        commit_message=args.commit_message or os.environ.get("CI_COMMIT_MESSAGE", ""),
-        pipeline_url=args.pipeline_url or os.environ.get("CI_PIPELINE_URL", ""),
-        pipeline_status=args.pipeline_status,
-        is_draft=is_draft,
-        is_default_branch_merge=is_default,
-        dry_run=args.dry_run,
-    )
-    print(json.dumps(res, indent=2, ensure_ascii=False))
-    return 0
-
-
-def _cmd_ci_merge_queue(args: argparse.Namespace) -> int:
-    cfg = _load(args)
-    if args.watch:
-        merge_queue.watch_merge_queue(
-            cfg,
-            poll_seconds=args.poll_seconds,
-            auto_tier1=args.auto_tier1,
-            accept_upvotes=not args.no_upvotes,
-            dry_run=args.dry_run,
-        )
-        return 0
-    actions = merge_queue.run_merge_queue_once(
-        cfg,
-        auto_tier1=args.auto_tier1,
-        accept_upvotes=not args.no_upvotes,
-        dry_run=args.dry_run,
-    )
-    print(json.dumps(actions, indent=2, ensure_ascii=False))
-    return 0
-
-
-def _cmd_ci_autofix(args: argparse.Namespace) -> int:
-    cfg = _load(args)
-    return autofix.generate_patch(cfg, patch_out=Path(args.patch_out), report_out=Path(args.report_out))
-
-
-def _cmd_ci_entropy_gc(args: argparse.Namespace) -> int:
-    cfg = _load(args)
-    plan = entropy_gc.plan_next_gc_item(cfg)
-    print(json.dumps(plan, indent=2, ensure_ascii=False))
-    return 0
-
-
-def _cmd_ci_northstar(args: argparse.Namespace) -> int:
-    cfg = _load(args)
-    digest = northstar.build_weekly_digest(cfg, days=args.days)
-    if args.json:
-        print(json.dumps(digest, indent=2, ensure_ascii=False))
-    else:
-        print(northstar.render_weekly_markdown(digest))
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ai-devkit", description="Team AI Engineering Workflow DevKit CLI")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -403,51 +319,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bp.add_argument("--resume", action="store_true")
     p_bp.set_defaults(func=_cmd_blueprint)
 
-    p_ci = sub.add_parser("ci", help="GitLab CI & continuous engineering automation subcommands")
-    csub = p_ci.add_subparsers(dest="ci_cmd", required=True)
-
-    cmr = csub.add_parser("mr-review", help="Run heterogeneous cross-model P1-only MR review cockpit")
-    cmr.add_argument("--base-ref", default="")
-    cmr.add_argument("--mr-iid", type=int, default=None)
-    cmr.add_argument("--post", action="store_true")
-    cmr.add_argument("--out", default="")
-    cmr.add_argument("--json-meta", action="store_true")
-    cmr.set_defaults(func=_cmd_ci_mr_review)
-
-    cmn = csub.add_parser("multica-notify", help="Sync GitLab CI/MR status to Multica board")
-    cmn.add_argument("--mr-iid", type=int, default=None)
-    cmn.add_argument("--mr-title", default="")
-    cmn.add_argument("--mr-url", default="")
-    cmn.add_argument("--source-branch", default="")
-    cmn.add_argument("--target-branch", default="")
-    cmn.add_argument("--commit-message", default="")
-    cmn.add_argument("--pipeline-url", default="")
-    cmn.add_argument("--pipeline-status", default="success")
-    cmn.add_argument("--draft", action="store_true")
-    cmn.add_argument("--default-merge", action="store_true")
-    cmn.add_argument("--dry-run", action="store_true")
-    cmn.set_defaults(func=_cmd_ci_multica_notify)
-
-    cmq = csub.add_parser("merge-queue", help="Run tiered serial fast-forward Merge Queue worker")
-    cmq.add_argument("--auto-tier1", action="store_true")
-    cmq.add_argument("--no-upvotes", action="store_true")
-    cmq.add_argument("--watch", action="store_true")
-    cmq.add_argument("--poll-seconds", type=int, default=30)
-    cmq.add_argument("--dry-run", action="store_true")
-    cmq.set_defaults(func=_cmd_ci_merge_queue)
-
-    caf = csub.add_parser("autofix", help="Generate stage-1 zero-write-token CI autofix patch")
-    caf.add_argument("--patch-out", default="artifacts/fix.patch")
-    caf.add_argument("--report-out", default="artifacts/autofix.json")
-    caf.set_defaults(func=_cmd_ci_autofix)
-
-    cgc = csub.add_parser("entropy-gc", help="Plan next atomic single-debt Entropy GC item")
-    cgc.set_defaults(func=_cmd_ci_entropy_gc)
-
-    cns = csub.add_parser("northstar", help="Generate 5 North-Star KPI weekly digest")
-    cns.add_argument("--days", type=int, default=7)
-    cns.add_argument("--json", action="store_true")
-    cns.set_defaults(func=_cmd_ci_northstar)
+    register_ci_subcommands(sub, _load)
 
     return p
 
