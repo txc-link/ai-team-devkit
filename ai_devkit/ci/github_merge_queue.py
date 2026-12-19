@@ -242,7 +242,8 @@ def process_github_queue(
             res["executed"] = f"merged_{merge_method}"
         elif decision == "dequeue":
             client.set_pr_labels(num, current_labels=pr["labels"], remove=label)
-            client.upsert_pr_comment(num, MQ_STATUS_NOTE_MARKER, f"{MQ_STATUS_NOTE_MARKER}\n[Merge Queue] 已移除 `{label}`：{reason}")
+            mq_marker = cfg.mq_status_marker or MQ_STATUS_NOTE_MARKER
+            client.upsert_pr_comment(num, mq_marker, f"{mq_marker}\n[Merge Queue] 已移除 `{label}`：{reason}")
             res["executed"] = "dequeued_with_note"
         else:
             res["executed"] = "waiting"
@@ -294,27 +295,30 @@ def run_github_health_radar(
             except Exception:
                 pass
             if not dry_run:
+                c_marker = cfg.conflict_marker or CONFLICT_NOTE_MARKER
                 if not pr["draft"]:
                     client.set_pr_labels(num, current_labels=pr["labels"], add=CONFLICT_LABEL, remove="mq:ready")
                 body = build_conflict_alert_body(
                     pr, main_sha=base_sha or default_branch, overlap_files=overlap,
-                    causing_commits=causes, default_branch=default_branch, forge="github",
+                    causing_commits=causes, default_branch=default_branch, forge="github", marker=c_marker,
                 )
-                client.upsert_pr_comment(num, CONFLICT_NOTE_MARKER, body)
+                client.upsert_pr_comment(num, c_marker, body)
         elif CONFLICT_LABEL in labels_low:
             conflicts_cleared.append(num)
             if not dry_run:
+                c_marker = cfg.conflict_marker or CONFLICT_NOTE_MARKER
                 client.set_pr_labels(num, current_labels=pr["labels"], remove=CONFLICT_LABEL)
                 client.upsert_pr_comment(
-                    num, CONFLICT_NOTE_MARKER, f"{CONFLICT_NOTE_MARKER}\n### ✅ 合并冲突已解除（PR `#{num}` 已恢复可合并状态）"
+                    num, c_marker, f"{c_marker}\n### ✅ 合并冲突已解除（PR `#{num}` 已恢复可合并状态）"
                 )
 
         if pr["target_branch"] != default_branch and not pr["source_branch"].startswith("ai/fix-") and pr["target_branch"] in merged_by_source:
             stacked_warned.append(num)
             parent = normalize_pr(merged_by_source[pr["target_branch"]])
             if not dry_run:
-                warn_body = build_stacked_target_warning(pr, parent, default_branch=default_branch, forge="github")
-                client.upsert_pr_comment(num, STACKED_TARGET_NOTE_MARKER, warn_body)
+                s_marker = cfg.stacked_target_marker or STACKED_TARGET_NOTE_MARKER
+                warn_body = build_stacked_target_warning(pr, parent, default_branch=default_branch, forge="github", marker=s_marker)
+                client.upsert_pr_comment(num, s_marker, warn_body)
 
         if fix_dispatcher_fn is not None and (FIX_CONFLICT_LABEL in labels_low or FIX_REVIEW_LABEL in labels_low):
             mode = "conflict" if FIX_CONFLICT_LABEL in labels_low else "review"

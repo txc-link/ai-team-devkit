@@ -169,7 +169,9 @@ def build_conflict_alert_body(
     causing_commits: list[str] | None = None,
     default_branch: str = "main",
     forge: str = "gitlab",
+    marker: str = "",
 ) -> str:
+    note_marker = marker or CONFLICT_NOTE_MARKER
     src = str(mr.get("source_branch") or "<branch>")
     tgt = str(mr.get("target_branch") or default_branch)
     iid = mr.get("iid")
@@ -187,7 +189,7 @@ def build_conflict_alert_body(
     )
     return "\n".join(
         [
-            CONFLICT_NOTE_MARKER,
+            note_marker,
             f"### ⚠️ 合并冲突原因与修复建议（目标分支 `{tgt}` · {cause}）",
             "",
             causes_block,
@@ -209,7 +211,9 @@ def build_stacked_target_warning(
     *,
     default_branch: str = "main",
     forge: str = "gitlab",
+    marker: str = "",
 ) -> str:
+    note_marker = marker or STACKED_TARGET_NOTE_MARKER
     iid = mr.get("iid")
     tgt = str(mr.get("target_branch") or "")
     parent_iid = parent_mr.get("iid")
@@ -217,7 +221,7 @@ def build_stacked_target_warning(
     sym = "#" if forge == "github" else "!"
     return "\n".join(
         [
-            STACKED_TARGET_NOTE_MARKER,
+            note_marker,
             f"### ⚠️ 叠层 {label} 目标分支预警（{label} `{sym}{iid}` 目标为 `{tgt}`，而非 `{default_branch}`）",
             "",
             f"- **风险原因**：目标分支 `{tgt}` 对应的上游 {label} `{sym}{parent_iid}` **已合入 `{default_branch}`**；若此时直接合并本 {label}，代码将合入已失效特性分支而非 `{default_branch}`。",
@@ -244,13 +248,15 @@ def notify_skipped_upvote(
     tier_reasons: list[str],
     reason: str,
     dry_run: bool = False,
+    marker: str = "",
 ) -> str:
     if dry_run:
         return "dry_run"
+    note_marker = marker or MQ_STATUS_NOTE_MARKER
     why = ", ".join(tier_reasons[:3]) if tier_reasons else tier
     body = "\n".join(
         [
-            MQ_STATUS_NOTE_MARKER,
+            note_marker,
             f"### ℹ️ 合并队列暂未入队（MR `!{mr['iid']}` · `{tier}`）",
             "",
             f"- **阻断原因**：{reason}",
@@ -263,7 +269,7 @@ def notify_skipped_upvote(
             ),
         ]
     )
-    return upsert_mr_note(client, project_id, int(mr["iid"]), MQ_STATUS_NOTE_MARKER, body)
+    return upsert_mr_note(client, project_id, int(mr["iid"]), note_marker, body)
 
 
 def _fetch_commit_changed_files(client: Any, project_id: str, sha: str) -> list[str]:
@@ -455,8 +461,9 @@ def run_health_radar_tick(
                     causing_commits=causes,
                     default_branch=default_branch,
                     forge="gitlab",
+                    marker=cfg.conflict_marker,
                 )
-                upsert_mr_note(client, project_id, iid, CONFLICT_NOTE_MARKER, body)
+                upsert_mr_note(client, project_id, iid, cfg.conflict_marker, body)
         elif CONFLICT_LABEL in labels_low:
             conflicts_cleared.append(iid)
             if not dry_run:
@@ -465,8 +472,8 @@ def run_health_radar_tick(
                     client,
                     project_id,
                     iid,
-                    CONFLICT_NOTE_MARKER,
-                    f"{CONFLICT_NOTE_MARKER}\n### ✅ 合并冲突已解除（MR `!{iid}` 已恢复可合并状态）",
+                    cfg.conflict_marker,
+                    f"{cfg.conflict_marker}\n### ✅ 合并冲突已解除（MR `!{iid}` 已恢复可合并状态）",
                 )
 
         tgt_br = str(detail.get("target_branch") or default_branch)
@@ -482,8 +489,10 @@ def run_health_radar_tick(
                     client,
                     project_id,
                     iid,
-                    STACKED_TARGET_NOTE_MARKER,
-                    build_stacked_target_warning(detail, parent_mr, default_branch=default_branch, forge="gitlab"),
+                    cfg.stacked_target_marker,
+                    build_stacked_target_warning(
+                        detail, parent_mr, default_branch=default_branch, forge="gitlab", marker=cfg.stacked_target_marker
+                    ),
                 )
 
         if diag_parts:

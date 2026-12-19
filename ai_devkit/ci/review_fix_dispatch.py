@@ -53,26 +53,30 @@ def extract_unresolved_review_items(discussions: list[dict[str, Any]], review_ma
     return unresolved, cockpit_p1s
 
 
-def check_dispatch_circuit_breaker(
+def count_dispatch_window(
     issues: list[dict[str, Any]],
     project_id: str,
     item_num: str | int,
     *,
     max_per_day: int = DEFAULT_MAX_DISPATCHES_PER_DAY,
     max_per_item_day: int = DEFAULT_MAX_DISPATCHES_PER_ITEM_DAY,
+    marker_prefix: str = "",
     now: dt.datetime | None = None,
-) -> tuple[bool, str]:
-    """Rate-limit automated fix dispatches over a rolling 24-hour window."""
+) -> dict[str, int]:
+    """Count automated fix dispatches over a rolling 24-hour window (accepts `created_at` and `createdAt`)."""
+    prefix = marker_prefix or FIX_MARKER_PREFIX
     cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=24)
     total_recent = 0
     item_recent = 0
-    proj_prefix = f"<!-- {FIX_MARKER_PREFIX}:{project_id}:"
-    item_prefix = f"<!-- {FIX_MARKER_PREFIX}:{project_id}:{item_num}:"
-    for it in issues:
+    proj_prefix = f"<!-- {prefix}:{project_id}:"
+    item_prefix = f"<!-- {prefix}:{project_id}:{item_num}:"
+    for it in issues if isinstance(issues, list) else []:
+        if not isinstance(it, dict):
+            continue
         desc = str(it.get("description") or "")
         if proj_prefix not in desc:
             continue
-        ts_raw = str(it.get("created_at") or "")
+        ts_raw = str(it.get("created_at") or it.get("createdAt") or "")
         try:
             ts = dt.datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
             if ts.tzinfo is None:
@@ -84,9 +88,39 @@ def check_dispatch_circuit_breaker(
         total_recent += 1
         if item_prefix in desc:
             item_recent += 1
-    if item_recent >= max_per_item_day:
+    return {
+        "global_24h": total_recent,
+        "item_24h": item_recent,
+        "max_per_day": max_per_day,
+        "max_per_item_day": max_per_item_day,
+    }
+
+
+def check_dispatch_circuit_breaker(
+    issues: list[dict[str, Any]],
+    project_id: str,
+    item_num: str | int,
+    *,
+    max_per_day: int = DEFAULT_MAX_DISPATCHES_PER_DAY,
+    max_per_item_day: int = DEFAULT_MAX_DISPATCHES_PER_ITEM_DAY,
+    marker_prefix: str = "",
+    now: dt.datetime | None = None,
+) -> tuple[bool, str]:
+    """Rate-limit automated fix dispatches over a rolling 24-hour window (<=0 disables the cap)."""
+    counts = count_dispatch_window(
+        issues,
+        project_id,
+        item_num,
+        max_per_day=max_per_day,
+        max_per_item_day=max_per_item_day,
+        marker_prefix=marker_prefix,
+        now=now,
+    )
+    item_recent = counts["item_24h"]
+    total_recent = counts["global_24h"]
+    if max_per_item_day > 0 and item_recent >= max_per_item_day:
         return False, f"circuit_breaker_item_limit ({item_recent}/{max_per_item_day} in 24h)"
-    if total_recent >= max_per_day:
+    if max_per_day > 0 and total_recent >= max_per_day:
         return False, f"circuit_breaker_daily_limit ({total_recent}/{max_per_day} in 24h)"
     return True, "ok"
 
@@ -191,7 +225,9 @@ def dispatch_fix_task(
         issues = fetch_all_issues(mc_url, mc_tok, mc_ws)
         if any(marker in str(it.get("description") or "") for it in issues):
             return {"ok": True, "action": "dedup_existing_multica_card", "marker": marker}
-        allowed, cb_reason = check_dispatch_circuit_breaker(issues, project_id, number)
+        allowed, cb_reason = check_dispatch_circuit_breaker(
+            issues, project_id, number, marker_prefix=cfg.fix_marker_prefix
+        )
         if not allowed:
             return {"ok": False, "action": "blocked", "reason": cb_reason}
         payload: dict[str, Any] = {"title": title, "description": desc, "status": "todo", "priority": "high"}

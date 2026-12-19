@@ -236,7 +236,7 @@ def evaluate_mr_candidate(
     if st in ("failed", "canceled"):
         return "dequeue", f"head pipeline is {st} ({pipe.get('web_url', '')})"
 
-    if (require_ai_zero_p1 or tier == "Tier-1") and ai_p1_count is not None and ai_p1_count > 0:
+    if require_ai_zero_p1 and ai_p1_count is not None and ai_p1_count > 0:
         return "dequeue", f"AI review reported {ai_p1_count} P1 blocker(s)"
 
     dms = str(mr.get("detailed_merge_status") or "").strip().lower()
@@ -254,7 +254,7 @@ def evaluate_mr_candidate(
     if st != "success":
         return "wait_ci", f"head pipeline status is {st or 'missing'}"
 
-    if require_ai_zero_p1 or tier == "Tier-1":
+    if require_ai_zero_p1:
         if ai_p1_count is None:
             return "wait_ci", "waiting for completed heterogeneous AI review before Tier-1 auto-merge"
         if ai_p1_count > 0:

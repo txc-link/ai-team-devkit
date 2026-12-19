@@ -92,6 +92,22 @@ class MulticaAndWipTests(unittest.TestCase):
         self.assertFalse(bad)
         self.assertIn("Project isolation violation", msg)
 
+        dual_cfg = DevKitConfig(
+            repo_root=Path("."),
+            project_slug="acme/demo",
+            github_repo="acme-gh/demo",
+            allowed_slugs=("mirror/demo",),
+            tier3_patterns=("migrations/",),
+            tier3_text_keywords=("alembic", "oidc"),
+        )
+        self.assertTrue(verify_repo_project_identity(dual_cfg, remote_url_override="https://github.com/acme-gh/demo.git")[0])
+        self.assertTrue(verify_repo_project_identity(dual_cfg, remote_url_override="https://gitlab.example.com/mirror/demo.git")[0])
+        self.assertFalse(verify_repo_project_identity(dual_cfg, remote_url_override="https://github.com/other/repo.git")[0])
+        kw_res = classify_execution_mode(
+            dual_cfg, title="Update OIDC callback", tier="Tier-2", background_requested=True, multica_configured=True
+        )
+        self.assertEqual((kw_res["mode"], kw_res["tier"]), ("mode_a", "Tier-3"))
+
     def test_wip_card_payload_and_branch_lookup_plus_mr_promotion_detection(self):
         payload = build_local_wip_card_payload(
             self.cfg,
