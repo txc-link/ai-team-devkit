@@ -23,6 +23,7 @@ import urllib.parse
 import urllib.request
 
 from .config import DevKitConfig
+from .forge.github import GitHubClient
 from .gates.engine import run_gates
 
 BLUEPRINTS: dict[str, dict[str, Any]] = {
@@ -190,14 +191,28 @@ def auto_commit_push_and_mr(
     if p_proc.returncode != 0:
         raise RuntimeError(f"git push failed: {p_proc.stderr.strip()}")
 
-    api_base, project_id, token = cfg.resolve_gitlab_auth(env)
-    if not (api_base and project_id and token):
-        return {"iid": None, "web_url": "", "action": "pushed_only_no_gitlab_token"}
-
     prefix = "Draft: " if draft else ""
     title = f"{prefix}{state['blueprint']}({state['work_item']}): {(state.get('goal') or state['blueprint'])[:65]}"
     pow_md = pow_path.read_text(encoding="utf-8") if pow_path.is_file() else ""
     desc = f"Work-Item: {state['work_item']}\nRisk Tier: {state['risk_tier']}\n\n{pow_md}"
+
+    eff_forge = cfg.detect_forge(env=env)
+    if eff_forge == "github":
+        gh_api, gh_repo, gh_tok = cfg.resolve_github_auth(env)
+        if not gh_repo:
+            return {"iid": None, "web_url": "", "action": "pushed_only_no_github_repo"}
+        gh = GitHubClient(gh_repo, gh_tok, api_url=gh_api)
+        return gh.create_or_update_pr(
+            source_branch=branch,
+            target_branch=cfg.default_branch,
+            title=title,
+            body=desc,
+            draft=draft,
+        )
+
+    api_base, project_id, token = cfg.resolve_gitlab_auth(env)
+    if not (api_base and project_id and token):
+        return {"iid": None, "web_url": "", "action": "pushed_only_no_gitlab_token"}
 
     q = urllib.parse.urlencode({"state": "opened", "source_branch": branch})
     existing = _gitlab_req(api_base, token, "GET", f"projects/{project_id}/merge_requests?{q}")
@@ -229,6 +244,27 @@ def watch_mr_pipeline(
     timeout_seconds: int = 600,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    eff_forge = cfg.detect_forge(env=env)
+    if eff_forge == "github":
+        gh_api, gh_repo, gh_tok = cfg.resolve_github_auth(env)
+        if not gh_repo:
+            return {"status": "skipped_no_repo", "failed_traces": []}
+        gh = GitHubClient(gh_repo, gh_tok, api_url=gh_api)
+        deadline = time.monotonic() + timeout_seconds
+        while time.monotonic() < deadline:
+            pr = gh.get_pull_request(mr_iid)
+            sha = str(((pr.get("head") or {}).get("sha")) or "")
+            if sha:
+                check = gh.get_commit_check_status(sha, html_url=str(pr.get("html_url") or ""))
+                st = str(check.get("status") or "")
+                if st == "success":
+                    return {"status": "success", "pipeline_id": check.get("id"), "web_url": check.get("web_url", ""), "failed_traces": []}
+                if st == "failed":
+                    traces = [f"[{j.get('name')}] conclusion={j.get('conclusion')} ({j.get('web_url', '')})" for j in (check.get("failed_jobs") or [])]
+                    return {"status": "failed", "pipeline_id": check.get("id"), "web_url": check.get("web_url", ""), "failed_traces": traces}
+            time.sleep(poll_seconds)
+        return {"status": "timeout", "failed_traces": []}
+
     api_base, project_id, token = cfg.resolve_gitlab_auth(env)
     if not (api_base and project_id and token):
         return {"status": "skipped_no_token", "failed_traces": []}

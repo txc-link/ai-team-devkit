@@ -64,6 +64,14 @@ def check_toolchain() -> list[dict[str, str]]:
             glab_out if glab_ok else "glab not installed (optional locally; recommended for GitLab MR workflow)",
         )
     )
+    gh_ok, gh_out = _cmd_version(["gh", "--version"])
+    results.append(
+        _result(
+            "gh_cli",
+            "PASS" if gh_ok else "WARN",
+            gh_out if gh_ok else "gh not installed (optional locally; recommended for GitHub PR workflow)",
+        )
+    )
     return results
 
 
