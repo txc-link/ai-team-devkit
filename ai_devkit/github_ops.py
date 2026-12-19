@@ -129,7 +129,12 @@ def render_install_guide(
     return "\n".join(lines)
 
 
-def fetch_runner_status(client: GitHubClient, *, default_runner: str = "ubuntu-latest") -> dict[str, Any]:
+def fetch_runner_status(
+    client: GitHubClient,
+    *,
+    default_runner: str = "ubuntu-latest",
+    var_name: str = RUNNER_VAR_NAME,
+) -> dict[str, Any]:
     raw_runners = client.req("GET", f"repos/{client.repo}/actions/runners")
     runners = [
         {
@@ -144,14 +149,14 @@ def fetch_runner_status(client: GitHubClient, *, default_runner: str = "ubuntu-l
     ]
     configured_var = ""
     try:
-        var_obj = client.req("GET", f"repos/{client.repo}/actions/variables/{RUNNER_VAR_NAME}")
+        var_obj = client.req("GET", f"repos/{client.repo}/actions/variables/{var_name}")
         if isinstance(var_obj, dict):
             configured_var = str(var_obj.get("value") or "").strip()
     except Exception:
         configured_var = ""
     return {
         "repo": client.repo,
-        "runner_var": RUNNER_VAR_NAME,
+        "runner_var": var_name,
         "configured_value": configured_var or f"(unset -> default: {default_runner})",
         "effective_runs_on": configured_var or default_runner,
         "total_runners": len(runners),

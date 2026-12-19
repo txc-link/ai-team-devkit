@@ -70,6 +70,27 @@ class RadarGithubOpsAndKbTests(unittest.TestCase):
         guide = github_ops.render_install_guide("acme/demo", os_tag, arch_tag)
         self.assertIn("https://github.com/acme/demo", guide)
 
+        class _FakeClient:
+            repo = "acme/demo"
+
+            def __init__(self):
+                self.paths: list[str] = []
+
+            def req(self, method: str, path: str):
+                self.paths.append(path)
+                if path.endswith("/runners"):
+                    return {"runners": [{"name": "r1", "status": "online", "busy": False, "os": "Linux", "labels": [{"name": "self-hosted"}]}]}
+                if path.endswith("/variables/CUSTOM_RUNNER"):
+                    return {"value": "self-hosted"}
+                raise KeyError(path)
+
+        client = _FakeClient()
+        status = github_ops.fetch_runner_status(client, default_runner="ubuntu-latest", var_name="CUSTOM_RUNNER")
+        self.assertEqual(status["runner_var"], "CUSTOM_RUNNER")
+        self.assertEqual(status["effective_runs_on"], "self-hosted")
+        self.assertEqual(status["online_runners"], 1)
+        self.assertIn("repos/acme/demo/actions/variables/CUSTOM_RUNNER", client.paths)
+
     def test_multica_kb_mirror_dry_run_and_harness_detection(self):
         self.assertEqual(multica.detect_worktree_harness(Path("/tmp/.t3/worktrees/abc"), env={}), "t3-code")
         self.assertEqual(multica.detect_worktree_harness(Path("/tmp/codex-wt"), env={}), "codex")

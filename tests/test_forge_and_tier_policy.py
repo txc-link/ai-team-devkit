@@ -9,7 +9,14 @@ import unittest
 
 from ai_devkit import tier_policy
 from ai_devkit.config import DevKitConfig, load_config, parse_simple_yaml
-from ai_devkit.forge.env import detect_forge, normalize_repo_slug, resolve_change_context
+from ai_devkit.forge.env import (
+    append_github_step_summary,
+    detect_forge,
+    normalize_repo_slug,
+    resolve_change_context,
+    resolve_github_base_sha,
+    resolve_github_pr_description,
+)
 from ai_devkit.forge.github import _aggregate_check_runs, is_github_bot, normalize_pr
 from ai_devkit.gates import anti_cheat, mr_hygiene
 from ai_devkit.gates.engine import run_gates
@@ -45,6 +52,26 @@ class ForgeAndTierPolicyTests(unittest.TestCase):
         self.assertTrue(ctx["draft"])
         self.assertEqual(ctx["labels"], ["tier:2", "mq:ready"])
         self.assertEqual(ctx["web_url"], "https://github.com/acme/demo/pull/12")
+
+    def test_github_event_helpers_and_step_summary(self):
+        import json
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ev_path = Path(tmp) / "event.json"
+            ev_path.write_text(
+                json.dumps({"pull_request": {"base": {"sha": "abc123def456"}, "body": "event body"}}),
+                encoding="utf-8",
+            )
+            env = {"GITHUB_EVENT_PATH": str(ev_path)}
+            self.assertEqual(resolve_github_base_sha(env), "abc123def456")
+            self.assertEqual(resolve_github_base_sha({**env, "GITHUB_PR_BASE_SHA": "override999"}), "override999")
+            self.assertEqual(resolve_github_pr_description(env), "event body")
+            self.assertEqual(resolve_github_pr_description({**env, "GITHUB_PR_BODY": ""}), "")
+
+            summary = Path(tmp) / "summary.md"
+            self.assertFalse(append_github_step_summary("### ok", {}))
+            self.assertTrue(append_github_step_summary("### ok", {"GITHUB_STEP_SUMMARY": str(summary)}))
+            self.assertEqual(summary.read_text(encoding="utf-8"), "### ok\n\n")
 
     def test_normalize_pr_and_check_run_aggregation(self):
         pr = normalize_pr(
