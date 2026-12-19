@@ -1,4 +1,4 @@
-"""Gate: Immutable-judge anti-cheat guard (blocks shrink-only baseline inflation & gate bypasses)."""
+"""Gate: Immutable-judge anti-cheat guard (dual-forge, fail-closed, topology-aware shrink-only ratchet)."""
 from __future__ import annotations
 
 import json
@@ -8,6 +8,7 @@ import subprocess
 from typing import Any
 
 from ..config import DevKitConfig
+from ..forge.env import is_github_pr_env, resolve_github_pr_payload
 
 FORBIDDEN_BYPASS_MARKERS = (
     "# noqa: gate",
@@ -15,6 +16,7 @@ FORBIDDEN_BYPASS_MARKERS = (
     "AI_DEVKIT_SKIP_GATES=1",
     "SKIP_MECHANICAL_GATES=1",
 )
+SOURCE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".cjs", ".mjs", ".yml", ".yaml", ".sh")
 
 
 def _git(repo_root: Path, *args: str) -> tuple[int, str]:
@@ -44,14 +46,96 @@ def compare_baseline_objects(old_obj: Any, new_obj: Any, prefix: str = "") -> li
     return violations
 
 
-def _resolve_base_ref(repo_root: Path) -> str:
-    for var in ("AI_DEVKIT_BASE_REF", "CI_MERGE_REQUEST_DIFF_BASE_SHA"):
-        val = os.environ.get(var, "").strip()
+def _current_branch(repo_root: Path) -> str:
+    ci_branch = (
+        os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME")
+        or os.environ.get("GITHUB_HEAD_REF")
+        or os.environ.get("CI_COMMIT_BRANCH")
+        or os.environ.get("GITHUB_REF_NAME")
+        or ""
+    ).strip()
+    if ci_branch:
+        return ci_branch
+    rc, out = _git(repo_root, "rev-parse", "--abbrev-ref", "HEAD")
+    return out.strip() if rc == 0 else ""
+
+
+def _resolve_base_ref(repo_root: Path) -> tuple[str, str | None]:
+    in_gitlab_mr = bool(os.environ.get("CI_MERGE_REQUEST_IID", "").strip())
+    in_github_pr = (not in_gitlab_mr) and is_github_pr_env()
+    in_mr = in_gitlab_mr or in_github_pr
+    gh_base = ""
+    if not in_gitlab_mr:
+        gh_base = os.environ.get("GITHUB_PR_BASE_SHA", "").strip()
+        if not gh_base and in_github_pr:
+            base_obj = resolve_github_pr_payload().get("base")
+            gh_base = str((base_obj or {}).get("sha") or "").strip() if isinstance(base_obj, dict) else ""
+    candidates = [
+        ("AI_DEVKIT_BASE_REF", os.environ.get("AI_DEVKIT_BASE_REF", "").strip()),
+        ("CI_MERGE_REQUEST_DIFF_BASE_SHA", os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", "").strip()),
+    ]
+    if not in_gitlab_mr:
+        candidates.append(("GITHUB_PR_BASE_SHA", gh_base))
+    for var, val in candidates:
         if val:
             rc, _ = _git(repo_root, "cat-file", "-e", f"{val}^{{commit}}")
             if rc == 0:
-                return val
-    return "HEAD"
+                return val, None
+            if in_mr:
+                return (
+                    "",
+                    f"{var}={val[:12]} is unreachable in shallow clone inside MR/PR pipeline "
+                    "(fail-closed; set GIT_DEPTH=0 / fetch-depth: 0)",
+                )
+    if in_mr:
+        missing = "GITHUB_PR_BASE_SHA" if in_github_pr and not in_gitlab_mr else "CI_MERGE_REQUEST_DIFF_BASE_SHA"
+        return "", f"{missing} missing inside MR/PR pipeline (fail-closed)"
+    return "HEAD", None
+
+
+def _resolve_merged_main_ref(repo_root: Path, resolved_base: str, default_branch: str = "main") -> str:
+    """Return merge-base(HEAD, origin/<default>) when HEAD merged newer default-branch commits absent from base."""
+    if not resolved_base or resolved_base == "HEAD":
+        return ""
+    target = (os.environ.get("CI_DEFAULT_BRANCH") or os.environ.get("GITHUB_BASE_REF") or default_branch or "main").strip()
+    candidates = (
+        os.environ.get("AI_DEVKIT_MAIN_REF", "").strip(),
+        f"refs/remotes/origin/{target}",
+        f"origin/{target}",
+        "origin/main",
+        target,
+    )
+    main_ref = ""
+    for cand in candidates:
+        if not cand:
+            continue
+        rc, _ = _git(repo_root, "cat-file", "-e", f"{cand}^{{commit}}")
+        if rc == 0:
+            main_ref = cand
+            break
+    if not main_ref:
+        return ""
+    rc_mb, out_mb = _git(repo_root, "merge-base", "HEAD", main_ref)
+    merged_main = out_mb.strip() if rc_mb == 0 else ""
+    if not merged_main:
+        return ""
+    rc_anc, _ = _git(repo_root, "merge-base", "--is-ancestor", merged_main, resolved_base)
+    if rc_anc == 0:
+        return ""
+    return merged_main
+
+
+def _changed_files_against(repo_root: Path, ref: str, *, three_dot: bool = True) -> list[str]:
+    if ref == "HEAD":
+        rc, out = _git(repo_root, "diff", "--name-only", "HEAD")
+        return sorted({ln.strip() for ln in out.splitlines() if ln.strip()}) if rc == 0 else []
+    sep = "..." if three_dot else ".."
+    rc, out = _git(repo_root, "diff", "--name-only", f"{ref}{sep}HEAD")
+    rc2, out2 = _git(repo_root, "diff", "--name-only")
+    combined = out if rc == 0 else ""
+    if rc2 == 0 and out2.strip():
+        combined = (combined + "\n" + out2).strip()
+    return sorted({ln.strip() for ln in combined.splitlines() if ln.strip()})
 
 
 def check(
@@ -63,51 +147,86 @@ def check(
 ) -> tuple[bool, str]:
     del write_baseline
     failures: list[str] = []
-    resolved_base = base_ref or _resolve_base_ref(cfg.repo_root)
-    active_branch = branch
-    if active_branch is None:
-        active_branch = (
-            os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME")
-            or os.environ.get("CI_COMMIT_BRANCH")
-            or _git(cfg.repo_root, "rev-parse", "--abbrev-ref", "HEAD")[1].strip()
-        )
-
-    changed: set[str] = set()
-    if resolved_base == "HEAD":
-        rc, out = _git(cfg.repo_root, "diff", "--name-only", "HEAD")
-        if rc == 0:
-            changed.update(ln.strip() for ln in out.splitlines() if ln.strip())
+    if base_ref:
+        resolved_base = base_ref
     else:
-        for diff_args in (["diff", "--name-only", f"{resolved_base}...HEAD"], ["diff", "--name-only"]):
-            rc, out = _git(cfg.repo_root, *diff_args)
-            if rc == 0:
-                changed.update(ln.strip() for ln in out.splitlines() if ln.strip())
+        resolved_base, base_err = _resolve_base_ref(cfg.repo_root)
+        if base_err:
+            return False, base_err
+    active_branch = branch if branch is not None else _current_branch(cfg.repo_root)
+
+    changed_vs_base = _changed_files_against(cfg.repo_root, resolved_base, three_dot=True)
+    merged_main = _resolve_merged_main_ref(cfg.repo_root, resolved_base, cfg.default_branch)
+    changed_vs_main = _changed_files_against(cfg.repo_root, merged_main, three_dot=False) if merged_main else []
+    changed = sorted(set(changed_vs_base) & set(changed_vs_main)) if merged_main else changed_vs_base
 
     baselines_prefix = cfg.baselines_dir.strip("/") + "/"
     allow_gate_edit = os.environ.get("AI_DEVKIT_ALLOW_AI_GATE_EDIT", "").strip() == "1"
+    protected_prefixes = tuple(p.strip("/") + "/" for p in (cfg.immutable_judge_paths or ("tools/gates/", "contracts/golden/")))
 
-    for rel in sorted(changed):
+    # 1. AI branch immutable judge guard (strict shrink-only baselines/*.json remain allowed and verified in #2).
+    if active_branch.startswith("ai/") and not allow_gate_edit:
+        protected = [
+            rel
+            for rel in changed
+            if any(rel.startswith(pfx) for pfx in protected_prefixes)
+            and not (rel.startswith(baselines_prefix) and rel.endswith(".json"))
+        ]
+        if protected:
+            failures.append(f"unauthorized gate edit on ai/* branch: {', '.join(protected[:6])}")
+
+    # 2. Strict shrink-only baseline check vs base ref.
+    for rel in changed:
+        if not (rel.startswith(baselines_prefix) and rel.endswith(".json")):
+            continue
         fp = cfg.repo_root / rel
-        if rel.startswith(baselines_prefix) and rel.endswith(".json"):
-            rc_old, old_raw = _git(cfg.repo_root, "show", f"{resolved_base}:{rel}")
-            if rc_old == 0 and fp.is_file():
-                try:
-                    old_obj = json.loads(old_raw)
-                    new_obj = json.loads(fp.read_text(encoding="utf-8"))
-                    for v in compare_baseline_objects(old_obj, new_obj):
-                        failures.append(f"baseline inflation in {rel}: {v}")
-                except Exception as exc:
-                    failures.append(f"unreadable baseline {rel}: {exc}")
-        elif active_branch.startswith("ai/") and not allow_gate_edit and rel.startswith("tools/gates/"):
-            failures.append(f"unauthorized gate edit on ai/* branch: {rel}")
+        rc_old, old_raw = _git(cfg.repo_root, "show", f"{resolved_base}:{rel}")
+        if rc_old != 0 or not fp.is_file():
+            if active_branch.startswith("ai/") and not allow_gate_edit:
+                failures.append(f"{rel}: ai/* branch may only shrink existing baseline JSON files")
+            continue
+        try:
+            old_obj = json.loads(old_raw)
+            new_obj = json.loads(fp.read_text(encoding="utf-8"))
+        except Exception as exc:
+            failures.append(f"unreadable baseline {rel}: {exc}")
+            continue
+        for v in compare_baseline_objects(old_obj, new_obj):
+            failures.append(f"baseline inflation in {rel}: {v}")
 
-        if fp.is_file() and fp.suffix.lower() in (".py", ".ts", ".tsx", ".js", ".yml", ".yaml", ".sh"):
-            if rel.endswith("anti_cheat.py"):
+    # 2b. Prevent `--ours` conflict resolution from reverting shrink-only improvements already on merged main.
+    if merged_main:
+        for rel in changed_vs_main:
+            if not (rel.startswith(baselines_prefix) and rel.endswith(".json")):
                 continue
-            txt = fp.read_text(encoding="utf-8", errors="ignore")
-            for marker in FORBIDDEN_BYPASS_MARKERS:
-                if marker in txt:
-                    failures.append(f"forbidden gate-bypass marker {marker!r} in {rel}")
+            fp = cfg.repo_root / rel
+            rc_main_old, main_old_raw = _git(cfg.repo_root, "show", f"{merged_main}:{rel}")
+            if rc_main_old != 0 or not fp.is_file():
+                continue
+            try:
+                main_obj = json.loads(main_old_raw)
+                new_obj = json.loads(fp.read_text(encoding="utf-8"))
+            except Exception as exc:
+                failures.append(f"unreadable baseline {rel}: {exc}")
+                continue
+            for v in compare_baseline_objects(main_obj, new_obj):
+                msg = f"baseline inflation in {rel} vs merged main: {v}"
+                if msg not in failures:
+                    failures.append(msg)
+
+    # 3. Forbidden gate-bypass markers in changed files.
+    for rel in changed:
+        if rel.endswith(("anti_cheat.py", "check_anti_cheat_guard.py")) or rel.startswith("tests/"):
+            continue
+        fp = cfg.repo_root / rel
+        if not fp.is_file() or fp.stat().st_size > cfg.max_blob_bytes:
+            continue
+        if not rel.lower().endswith(SOURCE_SUFFIXES):
+            continue
+        txt = fp.read_text(encoding="utf-8", errors="ignore")
+        for marker in FORBIDDEN_BYPASS_MARKERS:
+            if marker in txt:
+                failures.append(f"forbidden gate-bypass marker {marker!r} in {rel}")
 
     if failures:
         return False, "; ".join(failures[:8])

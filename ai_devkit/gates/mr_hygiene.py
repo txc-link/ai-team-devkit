@@ -1,4 +1,4 @@
-"""Gate: MR hygiene, Agent-Ready templates, Git trailers & `ai/*` diff budget ratchet."""
+"""Gate: MR/PR hygiene, Agent-Ready templates, Git trailers & `ai/*` diff budget ratchet."""
 from __future__ import annotations
 
 import os
@@ -7,13 +7,44 @@ import re
 import subprocess
 
 from ..config import DevKitConfig
+from ..forge.env import is_github_pr_env, resolve_github_pr_payload
 
-REQUIRED_TEMPLATES = {
+GITLAB_REQUIRED_TEMPLATES = {
     ".gitlab/issue_templates/agent_ready.md": ("Tier-1", "I/O"),
     ".gitlab/merge_request_templates/Default.md": ("Risk Tier", "Proof of Work", "Work-Item"),
 }
-NON_BUSINESS_PREFIXES = ("tests/", "docs/", ".gitlab/", ".agents/", "tools/gates/baselines/")
-NON_BUSINESS_SUFFIXES = (".md", ".lock", "package-lock.json", ".snap", ".json")
+GITHUB_REQUIRED_TEMPLATES = {
+    ".github/ISSUE_TEMPLATE/agent_ready.md": ("Tier-1", "I/O"),
+    ".github/PULL_REQUEST_TEMPLATE.md": ("Risk Tier", "Proof of Work", "Work-Item"),
+}
+REQUIRED_TEMPLATES = GITLAB_REQUIRED_TEMPLATES
+
+NON_BUSINESS_PREFIXES = (
+    "tests/",
+    "docs/",
+    ".gitlab/",
+    ".github/issue_template/",
+    ".agents/",
+    "tools/gates/baselines/",
+)
+NON_BUSINESS_EXACT = (".github/pull_request_template.md", ".github/labels.yml", ".github/codeowners")
+NON_BUSINESS_SUFFIXES = (
+    ".md",
+    ".lock",
+    "package-lock.json",
+    ".snap",
+    ".json",
+    ".test.ts",
+    ".test.tsx",
+    ".test.js",
+    ".test.cjs",
+    ".test.mjs",
+    ".spec.ts",
+    ".spec.tsx",
+    ".spec.js",
+    ".spec.cjs",
+    ".spec.mjs",
+)
 
 TRAILER_MODEL_RE = re.compile(r"^AI-Author-Model:\s*([a-zA-Z0-9._-]+)\s*$", re.M | re.I)
 TRAILER_WORK_RE = re.compile(r"^Work-Item:\s*(\S+)\s*$", re.M | re.I)
@@ -25,9 +56,12 @@ def _git(repo_root: Path, *args: str) -> tuple[int, str]:
 
 
 def _is_business_file(rel: str) -> bool:
-    if rel.startswith(NON_BUSINESS_PREFIXES):
+    low = rel.replace("\\", "/").lower()
+    if low in NON_BUSINESS_EXACT or low.startswith(NON_BUSINESS_PREFIXES):
         return False
-    if rel.endswith(NON_BUSINESS_SUFFIXES):
+    if "/tests/" in f"/{low}" or "/__tests__/" in f"/{low}":
+        return False
+    if low.endswith(NON_BUSINESS_SUFFIXES):
         return False
     return True
 
@@ -44,6 +78,35 @@ def check_commit_trailers(commit_messages: list[str]) -> list[str]:
     return missing
 
 
+def _numstat_effective_net(added_s: str, deleted_s: str) -> int:
+    if added_s.isdigit() and deleted_s.isdigit():
+        a, d = int(added_s), int(deleted_s)
+        return abs(a - d) if d > a else a
+    return 0
+
+
+def _parse_numstat_map(lines: list[str]) -> dict[str, tuple[str, str]]:
+    parsed: dict[str, tuple[str, str]] = {}
+    for line in lines:
+        parts = line.split("\t")
+        if len(parts) < 3:
+            continue
+        parsed[parts[2]] = (parts[0], parts[1])
+    return parsed
+
+
+def _intersect_numstat_excluding_main(base_lines: list[str], main_lines: list[str]) -> list[str]:
+    base_map = _parse_numstat_map(base_lines)
+    main_map = _parse_numstat_map(main_lines)
+    out: list[str] = []
+    for rel in sorted(set(base_map) & set(main_map)):
+        ba, bd = base_map[rel]
+        ma, md = main_map[rel]
+        chosen = (ba, bd) if _numstat_effective_net(ba, bd) <= _numstat_effective_net(ma, md) else (ma, md)
+        out.append(f"{chosen[0]}\t{chosen[1]}\t{rel}")
+    return out
+
+
 def check_ai_diff_budget(numstat_lines: list[str], *, max_files: int, max_lines: int) -> list[str]:
     files: set[str] = set()
     net_lines = 0
@@ -55,9 +118,7 @@ def check_ai_diff_budget(numstat_lines: list[str], *, max_files: int, max_lines:
         if not _is_business_file(rel):
             continue
         files.add(rel)
-        if added_s.isdigit() and deleted_s.isdigit():
-            a, d = int(added_s), int(deleted_s)
-            net_lines += abs(a - d) if d > a else a
+        net_lines += _numstat_effective_net(added_s, deleted_s)
     failures: list[str] = []
     if len(files) > max_files:
         failures.append(f"ai/* MR touches {len(files)} business files (limit <= {max_files})")
@@ -66,10 +127,57 @@ def check_ai_diff_budget(numstat_lines: list[str], *, max_files: int, max_lines:
     return failures
 
 
+def _resolve_merged_main_ref(repo_root: Path, base_sha: str, default_branch: str = "main") -> str:
+    if not base_sha or base_sha == "HEAD":
+        return ""
+    target = (os.environ.get("CI_DEFAULT_BRANCH") or os.environ.get("GITHUB_BASE_REF") or default_branch or "main").strip()
+    for cand in (
+        os.environ.get("AI_DEVKIT_MAIN_REF", "").strip(),
+        f"refs/remotes/origin/{target}",
+        f"origin/{target}",
+        "origin/main",
+        target,
+    ):
+        if not cand:
+            continue
+        rc, _ = _git(repo_root, "cat-file", "-e", f"{cand}^{{commit}}")
+        if rc == 0:
+            rc_mb, out_mb = _git(repo_root, "merge-base", "HEAD", cand)
+            merged_main = out_mb.strip() if rc_mb == 0 else ""
+            if merged_main:
+                rc_anc, _ = _git(repo_root, "merge-base", "--is-ancestor", merged_main, base_sha)
+                if rc_anc != 0:
+                    return merged_main
+            break
+    return ""
+
+
+def _required_templates(cfg: DevKitConfig, *, in_gitlab_mr: bool, in_github_pr: bool) -> dict[str, tuple[str, ...]]:
+    root = cfg.repo_root
+    has_gl = (root / ".gitlab").is_dir()
+    has_gh = (root / ".github").is_dir()
+    if cfg.forge_provider == "dual":
+        return {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
+    if cfg.forge_provider == "github" or (in_github_pr and not in_gitlab_mr):
+        return dict(GITHUB_REQUIRED_TEMPLATES)
+    if cfg.forge_provider == "gitlab" or in_gitlab_mr:
+        return dict(GITLAB_REQUIRED_TEMPLATES)
+    if has_gh and has_gl:
+        return {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
+    if has_gh and not has_gl:
+        return dict(GITHUB_REQUIRED_TEMPLATES)
+    return dict(GITLAB_REQUIRED_TEMPLATES)
+
+
 def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str]:
     del write_baseline
     failures: list[str] = []
-    for rel, needles in REQUIRED_TEMPLATES.items():
+    in_gitlab_mr = bool(os.environ.get("CI_MERGE_REQUEST_IID", "").strip())
+    in_github_pr = (not in_gitlab_mr) and is_github_pr_env()
+    in_mr = in_gitlab_mr or in_github_pr
+
+    tpl_specs = _required_templates(cfg, in_gitlab_mr=in_gitlab_mr, in_github_pr=in_github_pr)
+    for rel, needles in tpl_specs.items():
         fp = cfg.repo_root / rel
         if not fp.is_file():
             failures.append(f"missing template: {rel}")
@@ -81,35 +189,81 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
 
     branch = (
         os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME")
+        or os.environ.get("GITHUB_HEAD_REF")
         or os.environ.get("CI_COMMIT_BRANCH")
+        or os.environ.get("GITHUB_REF_NAME")
         or ""
     ).strip()
     if not branch:
         rc, out = _git(cfg.repo_root, "rev-parse", "--abbrev-ref", "HEAD")
         branch = out.strip() if rc == 0 else ""
 
-    base_sha = (os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA") or os.environ.get("AI_DEVKIT_BASE_REF") or "").strip()
-    in_mr = bool(os.environ.get("CI_MERGE_REQUEST_IID", "").strip())
+    gh_pr = resolve_github_pr_payload() if in_github_pr else {}
+    gh_base = ""
+    if not in_gitlab_mr:
+        gh_base = os.environ.get("GITHUB_PR_BASE_SHA", "").strip()
+        if not gh_base and isinstance(gh_pr.get("base"), dict):
+            gh_base = str(gh_pr["base"].get("sha") or "").strip()
+
+    base_sha = (
+        os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA")
+        or os.environ.get("AI_DEVKIT_BASE_REF")
+        or gh_base
+        or ""
+    ).strip()
     is_ai_branch = branch.startswith("ai/")
 
-    if base_sha and (in_mr or is_ai_branch):
+    if in_mr and not base_sha:
+        missing = "GITHUB_PR_BASE_SHA" if in_github_pr and not in_gitlab_mr else "CI_MERGE_REQUEST_DIFF_BASE_SHA"
+        failures.append(f"{missing} missing inside MR/PR pipeline (fail-closed)")
+    elif base_sha and (in_mr or is_ai_branch):
         rc_b, _ = _git(cfg.repo_root, "cat-file", "-e", f"{base_sha}^{{commit}}")
-        if rc_b == 0:
-            rev_range = f"{base_sha}..HEAD" if is_ai_branch else "-n 1 HEAD"
-            rc_log, log_out = (
-                _git(cfg.repo_root, "log", "--format=%B%x1e", rev_range)
-                if ".." in rev_range
-                else _git(cfg.repo_root, "log", "-n", "1", "--format=%B%x1e", "HEAD")
-            )
+        if rc_b != 0:
+            if in_mr:
+                failures.append(
+                    f"MR/PR base SHA={base_sha[:12]} is unreachable in shallow clone "
+                    "(fail-closed; set GIT_DEPTH=0 / fetch-depth: 0)"
+                )
+        else:
+            merged_main = _resolve_merged_main_ref(cfg.repo_root, base_sha, cfg.default_branch)
+            if is_ai_branch:
+                log_args = (
+                    ("log", "--format=%B%x1e", "HEAD", f"^{base_sha}", f"^{merged_main}")
+                    if merged_main
+                    else ("log", "--format=%B%x1e", f"{base_sha}..HEAD")
+                )
+                rc_log, log_out = _git(cfg.repo_root, *log_args)
+            else:
+                non_merge_args = ["log", "-n", "1", "--no-merges", "--format=%B%x1e", "HEAD", f"^{base_sha}"]
+                if merged_main:
+                    non_merge_args.append(f"^{merged_main}")
+                rc_log, log_out = _git(cfg.repo_root, *non_merge_args)
+                if rc_log != 0 or not log_out.strip():
+                    rc_log, log_out = _git(cfg.repo_root, "log", "-n", "1", "--format=%B%x1e", "HEAD")
+
             if rc_log == 0 and log_out.strip():
                 msgs = [m.strip() for m in log_out.split("\x1e") if m.strip()]
-                failures.extend(check_commit_trailers(msgs))
+                mr_desc = os.environ.get("CI_MERGE_REQUEST_DESCRIPTION", "")
+                if not mr_desc and in_github_pr:
+                    mr_desc = os.environ.get("GITHUB_PR_BODY", "") or str(gh_pr.get("body") or "")
+                if not (TRAILER_MODEL_RE.search(mr_desc) and TRAILER_WORK_RE.search(mr_desc)):
+                    failures.extend(check_commit_trailers(msgs))
+
             if is_ai_branch:
-                rc_num, num_out = _git(cfg.repo_root, "diff", "--numstat", f"{base_sha}...HEAD")
+                rc_num, ns_out = _git(cfg.repo_root, "diff", "--numstat", "--no-renames", f"{base_sha}...HEAD")
                 if rc_num == 0:
+                    if merged_main:
+                        rc_ms, ms_out = _git(cfg.repo_root, "diff", "--numstat", "--no-renames", f"{merged_main}..HEAD")
+                        eff_lines = (
+                            _intersect_numstat_excluding_main(ns_out.splitlines(), ms_out.splitlines())
+                            if rc_ms == 0
+                            else ns_out.splitlines()
+                        )
+                    else:
+                        eff_lines = ns_out.splitlines()
                     failures.extend(
                         check_ai_diff_budget(
-                            num_out.splitlines(),
+                            eff_lines,
                             max_files=cfg.max_ai_business_files,
                             max_lines=cfg.max_ai_net_lines,
                         )

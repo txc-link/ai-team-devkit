@@ -1,0 +1,2 @@
+{"id": "EVO-001", "defect_class": "architecture-cycle-and-bloat", "level": "E3", "gate_paths": [".ai-devkit.yml", "ai_devkit/gates"], "summary": "Shrink-only file size, cycle, undefined symbol, and anti-cheat guardrails."}
+{"id": "EVO-002", "defect_class": "internal-reference-leak", "level": "E2", "gate_paths": ["tests/test_onboard_and_skills.py"], "summary": "Zero hardcoded internal IPs, org slugs, or secrets."}

@@ -49,8 +49,11 @@ def _cmd_init(args: argparse.Namespace) -> int:
         project_slug=args.slug,
         default_branch=args.default_branch,
         work_item_prefix=args.prefix,
+        forge=args.forge,
         gitlab_host=args.gitlab_host,
         gitlab_project_id=args.gitlab_project_id,
+        github_repo=args.github_repo,
+        github_runner=args.github_runner,
         multica_url=args.multica_url,
         multica_workspace_id=args.multica_workspace_id,
         metamcp_url=args.metamcp_url,
@@ -313,8 +316,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--slug", default="", help="Canonical owner/repo slug for isolation guard")
     p_init.add_argument("--default-branch", default="main")
     p_init.add_argument("--prefix", default="TASK", help="Work item prefix, e.g. PROJ")
+    p_init.add_argument("--forge", choices=("gitlab", "github", "dual"), default="gitlab")
     p_init.add_argument("--gitlab-host", default="")
     p_init.add_argument("--gitlab-project-id", default="")
+    p_init.add_argument("--github-repo", default="")
+    p_init.add_argument("--github-runner", default="ubuntu-latest")
     p_init.add_argument("--multica-url", default="")
     p_init.add_argument("--multica-workspace-id", default="")
     p_init.add_argument("--metamcp-url", default="")

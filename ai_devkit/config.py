@@ -1,6 +1,6 @@
 """Zero-dependency configuration loader for `.ai-devkit.yml` / `.ai-devkit.json` + env overrides.
 
-All infrastructure endpoints (GitLab, Multica, MetaMCP, Langfuse, Team Skill Registry) and
+All infrastructure endpoints (GitLab, GitHub, Multica, MetaMCP, Langfuse, Team Skill Registry) and
 project boundaries are loaded from repo-local config and environment variables — zero hardcoded
 private IPs, company slugs, or secrets.
 """
@@ -19,12 +19,33 @@ DEFAULT_TIER3_PATTERNS = (
     "migrations/",
     "alembic",
     ".gitlab-ci.yml",
+    ".github/workflows/",
     "tools/gates/",
+    "tools/ci/",
+    "deploy/release/",
     "auth",
     "oidc",
     "session",
 )
-DEFAULT_TIER2_PREFIXES = ("src/", "packages/", "apps/", "services/", "tools/ci/", "tools/dev/")
+DEFAULT_TIER3_LOCKFILES = (
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "poetry.lock",
+    "requirements.lock",
+)
+DEFAULT_TIER3_TEXT_KEYWORDS = (
+    "alembic",
+    "migration",
+    "migrations/",
+    ".gitlab-ci.yml",
+    ".github/workflows/",
+    "tools/gates/",
+    "tools/ci/",
+    "oidc",
+    "session",
+)
+DEFAULT_TIER2_PREFIXES = ("src/", "packages/", "apps/", "services/", "contracts/", "tools/dev/", "tools/blueprints/")
 DEFAULT_GATES = (
     "file_sizes",
     "repo_hygiene",
@@ -41,6 +62,7 @@ DEFAULT_REQUIRED_SKILLS = (
     ".agents/skills/verify-repo/SKILL.md",
     ".agents/skills/incident-evolution/SKILL.md",
 )
+DEFAULT_IMMUTABLE_JUDGE_PATHS = ("tools/gates/", "contracts/golden/")
 
 
 def _strip_yaml_comment(line: str) -> str:
@@ -74,10 +96,13 @@ def _parse_scalar(raw: str) -> Any:
         return val[1:-1]
     if val.startswith("[") and val.endswith("]"):
         try:
-            return json.loads(val.replace("'", '"'))
+            return json.loads(val)
         except Exception:
-            inner = val[1:-1].strip()
-            return [_parse_scalar(part) for part in inner.split(",") if part.strip()] if inner else []
+            try:
+                return json.loads(val.replace("'", '"'))
+            except Exception:
+                inner = val[1:-1].strip()
+                return [_parse_scalar(part) for part in inner.split(",") if part.strip()] if inner else []
     if val.startswith("{") and val.endswith("}"):
         try:
             return json.loads(val)
@@ -91,7 +116,7 @@ def _parse_scalar(raw: str) -> Any:
 
 
 def parse_simple_yaml(text: str) -> dict[str, Any]:
-    """Parse standard config YAML (nested dicts, lists of scalars/dicts, inline JSON lists) with stdlib only."""
+    """Parse standard config YAML (nested dicts, lists of scalars/dicts, inline JSON arrays) with stdlib only."""
     cleaned_lines: list[tuple[int, str]] = []
     for raw_line in text.splitlines():
         stripped = _strip_yaml_comment(raw_line)
@@ -121,24 +146,34 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
                     key, _, vraw = rest.partition(":")
                     entry: dict[str, Any] = {}
                     vraw_s = vraw.strip()
+                    key_s = key.strip().strip("'\"")
                     if vraw_s:
-                        entry[key.strip()] = _parse_scalar(vraw_s)
+                        entry[key_s] = _parse_scalar(vraw_s)
                         index += 1
                     else:
-                        child, index = _parse_block(index + 1, ind + 2)
-                        entry[key.strip()] = child
+                        if index + 1 < len(cleaned_lines) and cleaned_lines[index + 1][0] > ind:
+                            child, index = _parse_block(index + 1, cleaned_lines[index + 1][0])
+                            entry[key_s] = child
+                        else:
+                            entry[key_s] = {}
+                            index += 1
                     while index < len(cleaned_lines) and cleaned_lines[index][0] > ind:
                         sub_ind, sub_txt = cleaned_lines[index]
                         if sub_txt.startswith("- ") or ":" not in sub_txt:
                             break
                         sk, _, sv = sub_txt.partition(":")
+                        sk_s = sk.strip().strip("'\"")
                         sv_s = sv.strip()
                         if sv_s:
-                            entry[sk.strip()] = _parse_scalar(sv_s)
+                            entry[sk_s] = _parse_scalar(sv_s)
                             index += 1
                         else:
-                            sub_child, index = _parse_block(index + 1, sub_ind + 1)
-                            entry[sk.strip()] = sub_child
+                            if index + 1 < len(cleaned_lines) and cleaned_lines[index + 1][0] > sub_ind:
+                                sub_child, index = _parse_block(index + 1, cleaned_lines[index + 1][0])
+                                entry[sk_s] = sub_child
+                            else:
+                                entry[sk_s] = {}
+                                index += 1
                     items.append(entry)
                 else:
                     items.append(_parse_scalar(rest))
@@ -214,17 +249,26 @@ class DevKitConfig:
     work_item_prefix: str = "TASK"
     env_prefix: str = "AI_DEVKIT"
 
+    forge_provider: str = "auto"
+
     gitlab_host: str = ""
     gitlab_api_url: str = ""
     gitlab_project_id: str = ""
     gitlab_ci_python_image: str = "python:3.12-slim"
     gitlab_runner_tags: tuple[str, ...] = ("docker", "linux")
 
+    github_repo: str = ""
+    github_api_url: str = "https://api.github.com"
+    github_runner: str = "ubuntu-latest"
+    github_labels_path: str = ".github/labels.yml"
+
     multica_url: str = ""
     multica_workspace_slug: str = ""
     multica_workspace_id: str = ""
     multica_sandbox_agent: str = "sandbox-agent"
     multica_ignore_work_items: tuple[str, ...] = ()
+    multica_kb_root_folder_id: str = ""
+    multica_kb_mirrors: list[dict[str, Any]] = field(default_factory=list)
 
     metamcp_url: str = ""
     metamcp_default_namespace: str = "default-readonly"
@@ -242,9 +286,15 @@ class DevKitConfig:
     max_gc_diff_lines: int = 200
     max_repair_rounds: int = 2
     tier3_patterns: tuple[str, ...] = DEFAULT_TIER3_PATTERNS
+    tier3_lockfiles: tuple[str, ...] = DEFAULT_TIER3_LOCKFILES
+    tier3_auth_paths: tuple[str, ...] = ()
+    tier3_text_keywords: tuple[str, ...] = DEFAULT_TIER3_TEXT_KEYWORDS
     tier2_prefixes: tuple[str, ...] = DEFAULT_TIER2_PREFIXES
 
     enabled_gates: tuple[str, ...] = DEFAULT_GATES
+    gate_workers: int = 0
+    custom_gates: list[dict[str, Any]] = field(default_factory=list)
+    immutable_judge_paths: tuple[str, ...] = DEFAULT_IMMUTABLE_JUDGE_PATHS
     max_file_lines: int = 800
     max_root_agents_lines: int = 120
     max_blob_bytes: int = 1024 * 1024
@@ -254,7 +304,15 @@ class DevKitConfig:
     required_skills: tuple[str, ...] = DEFAULT_REQUIRED_SKILLS
     boundary_rules: list[dict[str, Any]] = field(default_factory=list)
 
+    ci_reuse_domains: dict[str, list[str]] = field(default_factory=dict)
+    ci_npm_registry: str = ""
+    ci_pip_index_url: str = ""
+    ci_cache_dir: str = ""
+
     review_marker: str = "<!-- ai-devkit-review -->"
+    review_artifact_path: str = "artifacts/mr-review.json"
+    review_fix_agent: str = ""
+    review_domain_contracts: list[dict[str, Any]] = field(default_factory=list)
     large_mr_logic_lines: int = 600
     large_mr_logic_files: int = 12
     chunk_char_limit: int = 18000
@@ -291,6 +349,40 @@ class DevKitConfig:
         )
         return api, proj, tok
 
+    def resolve_github_auth(self, env: Mapping[str, str] | None = None) -> tuple[str, str, str]:
+        p = self.env_prefix.upper().strip("_")
+        api = get_env(
+            (f"{p}_GITHUB_API_URL", "AI_DEVKIT_GITHUB_API_URL", "GITHUB_API_URL"),
+            env,
+            self.github_api_url or "https://api.github.com",
+        ).rstrip("/")
+        repo = get_env(
+            (f"{p}_GITHUB_REPO", "AI_DEVKIT_GITHUB_REPO", "GITHUB_REPOSITORY"),
+            env,
+            self.github_repo or self.project_slug,
+        ).strip("/")
+        tok = get_env(
+            (f"{p}_GITHUB_TOKEN", "AI_DEVKIT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REVIEW_TOKEN", "GITHUB_MQ_TOKEN"),
+            env,
+            "",
+        )
+        return api, repo, tok
+
+    def detect_forge(self, explicit: str = "", env: Mapping[str, str] | None = None) -> str:
+        from .forge.env import detect_forge as _detect_forge
+
+        exp = (explicit or "").strip().lower()
+        if exp in ("github", "gitlab"):
+            return exp
+        if self.forge_provider in ("github", "gitlab"):
+            return self.forge_provider
+        return _detect_forge(
+            repo_root=self.repo_root,
+            explicit="",
+            env=env,
+            env_prefix=self.env_prefix,
+        )
+
 
 def find_repo_root(start: Path | None = None) -> Path:
     cur = (start or Path.cwd()).resolve()
@@ -320,13 +412,16 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             raw = parse_simple_yaml(text)
 
     proj = raw.get("project") if isinstance(raw.get("project"), dict) else {}
+    fg = raw.get("forge") if isinstance(raw.get("forge"), dict) else {}
     gl = raw.get("gitlab") if isinstance(raw.get("gitlab"), dict) else {}
+    gh = raw.get("github") if isinstance(raw.get("github"), dict) else {}
     mc = raw.get("multica") if isinstance(raw.get("multica"), dict) else {}
     mm = raw.get("metamcp") if isinstance(raw.get("metamcp"), dict) else {}
     sk = raw.get("skills") if isinstance(raw.get("skills"), dict) else {}
     obs = raw.get("observability") if isinstance(raw.get("observability"), dict) else {}
     rt = raw.get("risk_tiers") if isinstance(raw.get("risk_tiers"), dict) else {}
     gt = raw.get("gates") if isinstance(raw.get("gates"), dict) else {}
+    ci_sec = raw.get("ci") if isinstance(raw.get("ci"), dict) else {}
     rv = raw.get("review") if isinstance(raw.get("review"), dict) else {}
 
     def _tup(val: Any, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -334,13 +429,29 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             return tuple(str(x).strip() for x in val if str(x).strip())
         return default
 
+    def _list_of_dicts(val: Any) -> list[dict[str, Any]]:
+        if not isinstance(val, list):
+            return []
+        return [dict(item) for item in val if isinstance(item, dict)]
+
     proj_name = str(proj.get("name") or root.name).strip()
     env_prefix = str(proj.get("env_prefix") or "AI_DEVKIT").strip().upper()
+    forge_provider = str(fg.get("provider") or "auto").strip().lower()
+    if forge_provider not in ("auto", "github", "gitlab", "dual"):
+        forge_provider = "auto"
+
     gl_host = str(gl.get("host") or "").strip()
     gl_api = str(gl.get("api_url") or (f"https://{gl_host}/api/v4" if gl_host else "")).strip()
 
     ns_raw = mm.get("namespaces") if isinstance(mm.get("namespaces"), dict) else {}
     namespaces = {str(k): str(v) for k, v in ns_raw.items()}
+
+    domains_raw = ci_sec.get("reuse_domains") if isinstance(ci_sec.get("reuse_domains"), dict) else {}
+    reuse_domains = {
+        str(k): [str(p).strip() for p in v if str(p).strip()]
+        for k, v in domains_raw.items()
+        if isinstance(v, list)
+    }
 
     return DevKitConfig(
         repo_root=root,
@@ -350,16 +461,23 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         default_branch=str(proj.get("default_branch") or "main").strip(),
         work_item_prefix=str(proj.get("work_item_prefix") or "TASK").strip().upper(),
         env_prefix=env_prefix,
+        forge_provider=forge_provider,
         gitlab_host=gl_host,
         gitlab_api_url=gl_api,
         gitlab_project_id=str(gl.get("project_id") or "").strip(),
         gitlab_ci_python_image=str(gl.get("ci_python_image") or "python:3.12-slim").strip(),
         gitlab_runner_tags=_tup(gl.get("runner_tags"), ("docker", "linux")),
+        github_repo=str(gh.get("repo") or "").strip(),
+        github_api_url=str(gh.get("api_url") or "https://api.github.com").strip().rstrip("/"),
+        github_runner=str(gh.get("runner") or "ubuntu-latest").strip(),
+        github_labels_path=str(gh.get("labels_path") or ".github/labels.yml").strip(),
         multica_url=str(mc.get("url") or "").strip().rstrip("/"),
         multica_workspace_slug=str(mc.get("workspace_slug") or proj_name).strip(),
         multica_workspace_id=str(mc.get("workspace_id") or "").strip(),
         multica_sandbox_agent=str(mc.get("sandbox_agent") or f"{proj_name}-sandbox-agent").strip(),
         multica_ignore_work_items=_tup(mc.get("ignore_work_items"), ()),
+        multica_kb_root_folder_id=str(mc.get("kb_root_folder_id") or "").strip(),
+        multica_kb_mirrors=_list_of_dicts(mc.get("kb_mirrors")),
         metamcp_url=str(mm.get("url") or "").strip().rstrip("/"),
         metamcp_default_namespace=str(mm.get("default_namespace") or f"{proj_name}-readonly").strip(),
         metamcp_server_name=str(mm.get("server_name") or f"{proj_name}-mcp").strip(),
@@ -373,8 +491,14 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         max_gc_diff_lines=int(rt.get("max_gc_diff_lines") or 200),
         max_repair_rounds=int(rt.get("max_repair_rounds") or 2),
         tier3_patterns=_tup(rt.get("tier3_patterns"), DEFAULT_TIER3_PATTERNS),
+        tier3_lockfiles=_tup(rt.get("tier3_lockfiles"), DEFAULT_TIER3_LOCKFILES),
+        tier3_auth_paths=_tup(rt.get("tier3_auth_paths"), ()),
+        tier3_text_keywords=_tup(rt.get("tier3_text_keywords"), DEFAULT_TIER3_TEXT_KEYWORDS),
         tier2_prefixes=_tup(rt.get("tier2_prefixes"), DEFAULT_TIER2_PREFIXES),
         enabled_gates=_tup(gt.get("enabled"), DEFAULT_GATES),
+        gate_workers=int(gt.get("workers") or 0),
+        custom_gates=_list_of_dicts(gt.get("custom_gates")),
+        immutable_judge_paths=_tup(gt.get("immutable_judge_paths"), DEFAULT_IMMUTABLE_JUDGE_PATHS),
         max_file_lines=int(gt.get("max_file_lines") or 800),
         max_root_agents_lines=int(gt.get("max_root_agents_lines") or 120),
         max_blob_bytes=int(gt.get("max_blob_bytes") or 1024 * 1024),
@@ -382,8 +506,15 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         ledger_path=str(gt.get("ledger_path") or "tools/evolution/ledger.jsonl").strip(),
         required_agents=_tup(gt.get("required_agents"), ("AGENTS.md",)),
         required_skills=_tup(gt.get("required_skills"), DEFAULT_REQUIRED_SKILLS),
-        boundary_rules=list(gt.get("boundary_rules") or []) if isinstance(gt.get("boundary_rules"), list) else [],
+        boundary_rules=_list_of_dicts(gt.get("boundary_rules")),
+        ci_reuse_domains=reuse_domains,
+        ci_npm_registry=str(ci_sec.get("npm_registry") or "").strip(),
+        ci_pip_index_url=str(ci_sec.get("pip_index_url") or "").strip(),
+        ci_cache_dir=str(ci_sec.get("cache_dir") or "").strip(),
         review_marker=str(rv.get("marker") or "<!-- ai-devkit-review -->").strip(),
+        review_artifact_path=str(rv.get("artifact_path") or "artifacts/mr-review.json").strip(),
+        review_fix_agent=str(rv.get("fix_agent") or "").strip(),
+        review_domain_contracts=_list_of_dicts(rv.get("domain_contracts")),
         large_mr_logic_lines=int(rv.get("large_mr_logic_lines") or 600),
         large_mr_logic_files=int(rv.get("large_mr_logic_files") or 12),
         chunk_char_limit=int(rv.get("chunk_char_limit") or 18000),

@@ -1,0 +1,26 @@
+---
+name: 3-Minute Agent-Ready Task
+about: 边界清晰的 Tier-1 / Tier-2 可派单任务契约
+labels: agent-ready
+---
+
+# 3-Minute Agent-Ready Task Contract
+
+## 1. 模块边界（Single-Module Scope）
+- **允许修改目录 / 文件**：`<e.g., src/parser/>`
+- **严禁触碰目录 / 文件**：`tools/gates/`, `tools/gates/baselines/`, `migrations/` (unless explicitly Tier-3)
+- **目标 Diff 预算**：净业务代码 `<= 350` 行、`<= 8` 个文件
+
+## 2. I/O 与行为契约（I/O Contract）
+- **输入 / 触发路径**：`<HTTP route / CLI / function signature>`
+- **期望输出 / 不变量**：`<exact status code, schema, invariants>`
+
+## 3. 机器可验断言（2–3 Machine-Verifiable Assertions）
+- [ ] `ai-devkit gates --format agent` 全绿
+- [ ] `ai-devkit onboard --skip-gates` 全绿
+- [ ] `<exact test command + expected result>`
+
+## 4. 风险分级（Risk Tier）
+- [ ] `Tier-1`（低风险可逆：文档 / 单测 / 模板 / 单债清理）
+- [ ] `Tier-2`（常规模块 / 工具代码）
+- [ ] `Tier-3`（不可逆单向门：迁移 / 鉴权 / CI / 门禁 — 须架构师评审 + 回滚方案）
