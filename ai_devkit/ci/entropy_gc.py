@@ -45,7 +45,8 @@ def summarize_debt_inventory(cfg: DevKitConfig) -> list[dict[str, Any]]:
             }
         )
 
-    sizes = _load_json(bdir / "file-sizes-baseline.json").get("files") or {}
+    sizes_payload = _load_json(bdir / "file-sizes-baseline.json")
+    sizes = sizes_payload.get("oversized_files") or sizes_payload.get("files") or {}
     if isinstance(sizes, dict) and sizes:
         smallest_over = sorted(sizes.items(), key=lambda kv: (kv[1], kv[0]))[0]
         inventory.append(
@@ -75,6 +76,24 @@ def summarize_debt_inventory(cfg: DevKitConfig) -> list[dict[str, Any]]:
                 "reverify_cmd": "ai-devkit gates --only py_cycles",
             }
         )
+
+    filenames_payload = _load_json(bdir / "filenames-baseline.json")
+    for category in ("versioned_py_files", "dated_code_files", "backup_artifact_files", "hardcoded_local_paths"):
+        items = filenames_payload.get(category) or []
+        if isinstance(items, list) and items:
+            first_item = str(items[0])
+            inventory.append(
+                {
+                    "priority": 4,
+                    "debt_class": f"filenames:{category}",
+                    "baseline_file": f"{cfg.baselines_dir}/filenames-baseline.json",
+                    "remaining_count": len(items),
+                    "next_atomic_target": first_item,
+                    "detail": f"{len(items)} {category} item(s); first candidate: {first_item}.",
+                    "reverify_cmd": "ai-devkit gates --only filenames",
+                }
+            )
+            break
 
     return inventory
 

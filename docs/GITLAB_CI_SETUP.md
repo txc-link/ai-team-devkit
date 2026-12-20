@@ -43,3 +43,18 @@ ai-devkit ci merge-queue --auto-tier1 --watch --poll-seconds 30
 ai-devkit ci northstar --days 7
 ai-devkit ci entropy-gc
 ```
+
+## 5. Loader CI 硬锁与通用 CI 工具
+
+- **Loader CI 硬锁**：`ai-devkit init --with-loader` 可生成参数化 `tools/ci/_devkit_loader.py`（模板 `ai_devkit/templates/devkit_loader.py.tmpl`）。当 `CI`、`GITHUB_ACTIONS` 或 `GITLAB_CI` 为真值时，严禁设置 `AI_DEVKIT_ALLOW_DEV_VERSION=1/true/yes`，CLI 与 loader 均会 fail-closed 退出。
+- **并行 pytest 分库分片**：
+
+```bash
+ai-devkit ci parallel-pytest tests/unit --workers 4 -- -k smoke
+```
+
+- **前端无头 Chromium 冒烟 QA**：
+
+```bash
+ai-devkit ci frontend-smoke-qa --forge gitlab --frontend-dir frontend --routes /,/health
+```

@@ -4,11 +4,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from typing import Any
 
 from ..config import DevKitConfig
 from ..forge.env import is_github_pr_env, resolve_github_pr_payload
+from ..loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_bypass
 
 FORBIDDEN_BYPASS_MARKERS = (
     "# noqa: gate",
@@ -16,6 +18,7 @@ FORBIDDEN_BYPASS_MARKERS = (
     "AI_DEVKIT_SKIP_GATES=1",
     "SKIP_MECHANICAL_GATES=1",
 )
+CI_ALLOW_DEV_VERSION_RE = re.compile(r"AI_DEVKIT_ALLOW_DEV_VERSION\s*[:=]\s*['\"]?(?:1|true|yes)\b", re.I)
 SOURCE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".cjs", ".mjs", ".yml", ".yaml", ".sh")
 
 
@@ -60,7 +63,8 @@ def _current_branch(repo_root: Path) -> str:
     return out.strip() if rc == 0 else ""
 
 
-def _resolve_base_ref(repo_root: Path) -> tuple[str, str | None]:
+def _resolve_base_ref(repo_root: Path, env_prefix: str = "AI_DEVKIT") -> tuple[str, str | None]:
+    p = env_prefix.upper().strip("_")
     in_gitlab_mr = bool(os.environ.get("CI_MERGE_REQUEST_IID", "").strip())
     in_github_pr = (not in_gitlab_mr) and is_github_pr_env()
     in_mr = in_gitlab_mr or in_github_pr
@@ -70,10 +74,10 @@ def _resolve_base_ref(repo_root: Path) -> tuple[str, str | None]:
         if not gh_base and in_github_pr:
             base_obj = resolve_github_pr_payload().get("base")
             gh_base = str((base_obj or {}).get("sha") or "").strip() if isinstance(base_obj, dict) else ""
-    candidates = [
-        ("AI_DEVKIT_BASE_REF", os.environ.get("AI_DEVKIT_BASE_REF", "").strip()),
-        ("CI_MERGE_REQUEST_DIFF_BASE_SHA", os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", "").strip()),
-    ]
+    candidates = [("AI_DEVKIT_BASE_REF", os.environ.get("AI_DEVKIT_BASE_REF", "").strip())]
+    if p and p != "AI_DEVKIT":
+        candidates.append((f"{p}_GATE_BASE_REF", os.environ.get(f"{p}_GATE_BASE_REF", "").strip()))
+    candidates.append(("CI_MERGE_REQUEST_DIFF_BASE_SHA", os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA", "").strip()))
     if not in_gitlab_mr:
         candidates.append(("GITHUB_PR_BASE_SHA", gh_base))
     for var, val in candidates:
@@ -93,18 +97,15 @@ def _resolve_base_ref(repo_root: Path) -> tuple[str, str | None]:
     return "HEAD", None
 
 
-def _resolve_merged_main_ref(repo_root: Path, resolved_base: str, default_branch: str = "main") -> str:
-    """Return merge-base(HEAD, origin/<default>) when HEAD merged newer default-branch commits absent from base."""
+def _resolve_merged_main_ref(repo_root: Path, resolved_base: str, default_branch: str = "main", env_prefix: str = "AI_DEVKIT") -> str:
     if not resolved_base or resolved_base == "HEAD":
         return ""
+    p = env_prefix.upper().strip("_")
     target = (os.environ.get("CI_DEFAULT_BRANCH") or os.environ.get("GITHUB_BASE_REF") or default_branch or "main").strip()
-    candidates = (
-        os.environ.get("AI_DEVKIT_MAIN_REF", "").strip(),
-        f"refs/remotes/origin/{target}",
-        f"origin/{target}",
-        "origin/main",
-        target,
-    )
+    candidates = [os.environ.get("AI_DEVKIT_MAIN_REF", "").strip()]
+    if p and p != "AI_DEVKIT":
+        candidates.append(os.environ.get(f"{p}_GATE_MAIN_REF", "").strip())
+    candidates.extend((f"refs/remotes/origin/{target}", f"origin/{target}", "origin/main", target))
     main_ref = ""
     for cand in candidates:
         if not cand:
@@ -138,6 +139,11 @@ def _changed_files_against(repo_root: Path, ref: str, *, three_dot: bool = True)
     return sorted({ln.strip() for ln in combined.splitlines() if ln.strip()})
 
 
+def _is_ci_workflow_file(rel: str) -> bool:
+    norm = rel.replace("\\", "/")
+    return norm == ".gitlab-ci.yml" or (norm.startswith(".github/workflows/") and norm.endswith((".yml", ".yaml")))
+
+
 def check(
     cfg: DevKitConfig,
     *,
@@ -147,22 +153,47 @@ def check(
 ) -> tuple[bool, str]:
     del write_baseline
     failures: list[str] = []
+    try:
+        assert_no_ci_dev_version_bypass()
+    except DevKitLoaderPolicyError as exc:
+        failures.append(str(exc))
+
+    p = cfg.env_prefix.upper().strip("_")
     if base_ref:
         resolved_base = base_ref
     else:
-        resolved_base, base_err = _resolve_base_ref(cfg.repo_root)
+        resolved_base, base_err = _resolve_base_ref(cfg.repo_root, p)
         if base_err:
-            return False, base_err
+            return False, "; ".join([*failures, base_err])
     active_branch = branch if branch is not None else _current_branch(cfg.repo_root)
 
     changed_vs_base = _changed_files_against(cfg.repo_root, resolved_base, three_dot=True)
-    merged_main = _resolve_merged_main_ref(cfg.repo_root, resolved_base, cfg.default_branch)
+    merged_main = _resolve_merged_main_ref(cfg.repo_root, resolved_base, cfg.default_branch, p)
     changed_vs_main = _changed_files_against(cfg.repo_root, merged_main, three_dot=False) if merged_main else []
     changed = sorted(set(changed_vs_base) & set(changed_vs_main)) if merged_main else changed_vs_base
 
     baselines_prefix = cfg.baselines_dir.strip("/") + "/"
-    allow_gate_edit = os.environ.get("AI_DEVKIT_ALLOW_AI_GATE_EDIT", "").strip() == "1"
-    protected_prefixes = tuple(p.strip("/") + "/" for p in (cfg.immutable_judge_paths or ("tools/gates/", "contracts/golden/")))
+    allow_env_vars = ["AI_DEVKIT_ALLOW_AI_GATE_EDIT"]
+    if p and p != "AI_DEVKIT":
+        allow_env_vars.append(f"{p}_ALLOW_AI_GATE_EDIT")
+    raw_allow_vars = cfg.gate_option("anti_cheat", "allow_edit_env_vars", [])
+    if isinstance(raw_allow_vars, (list, tuple)):
+        allow_env_vars.extend(str(v).strip() for v in raw_allow_vars if str(v).strip())
+    allow_gate_edit = any(os.environ.get(var, "").strip() == "1" for var in allow_env_vars)
+
+    bypass_markers = list(FORBIDDEN_BYPASS_MARKERS)
+    if p and p != "AI_DEVKIT":
+        prefixed_skip = f"{p}_SKIP_GATES=1"
+        if prefixed_skip not in bypass_markers:
+            bypass_markers.append(prefixed_skip)
+    raw_extra = cfg.gate_option("anti_cheat", "extra_bypass_markers", [])
+    if isinstance(raw_extra, (list, tuple)):
+        for m in raw_extra:
+            s = str(m).strip()
+            if s and s not in bypass_markers:
+                bypass_markers.append(s)
+
+    protected_prefixes = tuple(p_item.strip("/") + "/" for p_item in (cfg.immutable_judge_paths or ("tools/gates/", "contracts/golden/")))
 
     # 1. AI branch immutable judge guard (strict shrink-only baselines/*.json remain allowed and verified in #2).
     if active_branch.startswith("ai/") and not allow_gate_edit:
@@ -214,7 +245,7 @@ def check(
                 if msg not in failures:
                     failures.append(msg)
 
-    # 3. Forbidden gate-bypass markers in changed files.
+    # 3. Forbidden gate-bypass markers & CI dev-version bypass assignments in changed files.
     for rel in changed:
         if rel.endswith(("anti_cheat.py", "check_anti_cheat_guard.py")) or rel.startswith("tests/"):
             continue
@@ -224,9 +255,11 @@ def check(
         if not rel.lower().endswith(SOURCE_SUFFIXES):
             continue
         txt = fp.read_text(encoding="utf-8", errors="ignore")
-        for marker in FORBIDDEN_BYPASS_MARKERS:
+        for marker in bypass_markers:
             if marker in txt:
                 failures.append(f"forbidden gate-bypass marker {marker!r} in {rel}")
+        if _is_ci_workflow_file(rel) and CI_ALLOW_DEV_VERSION_RE.search(txt):
+            failures.append(f"forbidden AI_DEVKIT_ALLOW_DEV_VERSION bypass in CI workflow {rel}")
 
     if failures:
         return False, "; ".join(failures[:8])

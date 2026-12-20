@@ -17,6 +17,7 @@ from typing import Any
 
 from .config import load_config
 from .gates.engine import run_gates
+from .loader_guard import render_devkit_loader_template
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 
@@ -149,6 +150,7 @@ def init_repository(
     ci_python_image: str = "python:3.12-slim",
     runner_tags: list[str] | None = None,
     with_ci: bool = True,
+    with_loader: bool = False,
     force: bool = False,
 ) -> dict[str, Any]:
     root = target_dir.resolve()
@@ -288,6 +290,14 @@ def init_repository(
         actions["tools/evolution/ledger.jsonl"] = "skipped"
 
     actions[".gitignore"] = _ensure_gitignore(root)
+
+    if with_loader:
+        loader_src = render_devkit_loader_template()
+        actions["tools/ci/_devkit_loader.py"] = _write_if_needed(
+            root / "tools" / "ci" / "_devkit_loader.py",
+            loader_src,
+            force=force,
+        )
 
     cfg = load_config(root)
     gate_init = run_gates(cfg, write_baselines=True)

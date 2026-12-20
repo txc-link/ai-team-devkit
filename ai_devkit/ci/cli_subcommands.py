@@ -17,6 +17,7 @@ from . import (
     dep_cache,
     entropy_gc,
     failure_diagnoser,
+    frontend_smoke_qa,
     github_merge_queue,
     health_radar,
     merge_queue,
@@ -24,6 +25,7 @@ from . import (
     multica_notify,
     northstar,
     overlap_notifier,
+    parallel_pytest,
     radar_daemon,
     rebase_reuse,
     review_fix_dispatch,
@@ -412,6 +414,55 @@ def register_ci_subcommands(
         radar_daemon.run_daemon(dcfg, once=args.once, emit_json=args.json)
         return 0
 
+    def _cmd_parallel_pytest(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        targets = list(args.targets) if args.targets else ["tests"]
+        extra_args = list(args.pytest_arg or [])
+        if args.pytest_args:
+            import shlex
+
+            extra_args.extend(shlex.split(args.pytest_args))
+        extra_args.extend(list(getattr(args, "passthrough_args", []) or []))
+        patterns = [*cfg.ci_pytest_db_patterns, *(args.db_pattern or [])]
+        pg_keys = [*cfg.ci_pytest_pg_env_keys, *(args.pg_env_key or [])]
+        return parallel_pytest.run_parallel_pytest(
+            targets,
+            workers=args.workers,
+            extra_args=extra_args,
+            shard_timeout=args.shard_timeout,
+            db_prefix=args.db_prefix,
+            db_patterns=patterns,
+            pg_env_keys=pg_keys,
+            env_prefix=cfg.env_prefix,
+            disable_pg_shards=args.disable_pg_shards,
+            require_pg_shards=args.require_pg_shards,
+        )
+
+    def _cmd_frontend_smoke_qa(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        routes = [r.strip() for r in args.routes.split(",") if r.strip()] if args.routes else None
+        allow_statuses = [int(x.strip()) for x in args.allow_status.split(",") if x.strip().isdigit()]
+        return frontend_smoke_qa.run_frontend_smoke_qa(
+            cfg,
+            forge=args.forge,
+            frontend_dir=args.frontend_dir,
+            routes=routes,
+            base_url=args.base_url,
+            port=args.port,
+            output_dir=args.output_dir,
+            allow_statuses=allow_statuses,
+            ready_timeout=args.ready_timeout,
+            qa_marker=args.marker,
+            prebaked_node_modules=args.prebaked_node_modules,
+            require_build=args.require_build,
+            post_comment=not args.no_post,
+            dry_run=args.dry_run,
+            api_url=args.api_url,
+            project_id=args.project_id,
+            repo_slug=args.repo_slug,
+            mr_number=args.number,
+        )
+
     p_ci = sub.add_parser("ci", help="Dual-forge CI & continuous engineering automation subcommands")
     csub = p_ci.add_subparsers(dest="ci_cmd", required=True)
 
@@ -589,3 +640,36 @@ def register_ci_subcommands(
     crd.add_argument("--dry-run", action="store_true")
     crd.add_argument("--json", action="store_true")
     crd.set_defaults(func=_cmd_radar_daemon)
+
+    cpp = csub.add_parser("parallel-pytest", help="Run pytest files in PG-isolated or DB-serial parallel shards")
+    cpp.add_argument("targets", nargs="*", default=[], help="Test directories or files (default: tests)")
+    cpp.add_argument("--workers", type=int, default=None)
+    cpp.add_argument("--shard-timeout", type=int, default=None)
+    cpp.add_argument("--db-prefix", default="devkit_ps")
+    cpp.add_argument("--db-pattern", action="append", default=[])
+    cpp.add_argument("--pg-env-key", action="append", default=[])
+    cpp.add_argument("--disable-pg-shards", action="store_true")
+    cpp.add_argument("--require-pg-shards", action="store_true")
+    cpp.add_argument("--pytest-arg", action="append", default=[])
+    cpp.add_argument("--pytest-args", default="")
+    cpp.set_defaults(func=_cmd_parallel_pytest)
+
+    cqa = csub.add_parser("frontend-smoke-qa", help="Run headless Chromium Playwright smoke QA and post PR/MR report")
+    cqa.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
+    cqa.add_argument("--frontend-dir", default="")
+    cqa.add_argument("--routes", default="")
+    cqa.add_argument("--base-url", default="")
+    cqa.add_argument("--port", type=int, default=3011)
+    cqa.add_argument("--output-dir", default="artifacts/qa-screenshots")
+    cqa.add_argument("--allow-status", default="")
+    cqa.add_argument("--ready-timeout", type=int, default=35)
+    cqa.add_argument("--marker", default="")
+    cqa.add_argument("--prebaked-node-modules", default="")
+    cqa.add_argument("--require-build", action="store_true")
+    cqa.add_argument("--no-post", action="store_true")
+    cqa.add_argument("--dry-run", action="store_true")
+    cqa.add_argument("--api-url", default="")
+    cqa.add_argument("--project-id", default="")
+    cqa.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    cqa.add_argument("--mr", "--pr", dest="number", default="")
+    cqa.set_defaults(func=_cmd_frontend_smoke_qa)

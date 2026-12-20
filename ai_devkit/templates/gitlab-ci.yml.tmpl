@@ -58,6 +58,14 @@ mechanical-gates-and-secrets:
           git fetch --no-tags origin "+refs/heads/${{CI_DEFAULT_BRANCH}}:refs/remotes/origin/${{CI_DEFAULT_BRANCH}}" || true
         fi
       fi
+    - |
+      set -eu
+      case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes)
+          echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+          exit 1
+          ;;
+      esac
     - python3 -m ai_devkit gates --format agent
     - python3 -m ai_devkit onboard --skip-gates
     - mkdir -p artifacts

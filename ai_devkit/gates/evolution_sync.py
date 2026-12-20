@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 from ..config import DevKitConfig
 
@@ -23,8 +22,13 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
         lines = agents_text.splitlines()
         if len(lines) > cfg.max_root_agents_lines:
             failures.append(f"AGENTS.md has {len(lines)} lines (limit <= {cfg.max_root_agents_lines})")
+        for marker in PRIVATE_PATH_MARKERS:
+            if marker in agents_text:
+                failures.append(f"AGENTS.md leaks private home path {marker!r}")
 
     for rel in cfg.required_agents:
+        if rel == "AGENTS.md":
+            continue
         fp = root / rel
         if not fp.is_file():
             failures.append(f"missing required agents contract: {rel}")
@@ -44,12 +48,31 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
                 if marker in txt:
                     failures.append(f"{rel} leaks private home path {marker!r}")
 
+    raw_gi = cfg.gate_option("evolution_sync", "required_gitignore", [])
+    req_gi = [str(x).strip() for x in raw_gi if str(x).strip()] if isinstance(raw_gi, (list, tuple)) else []
+    if req_gi:
+        gitignore = root / ".gitignore"
+        gi_lines = (
+            {ln.strip() for ln in gitignore.read_text(encoding="utf-8", errors="ignore").splitlines()}
+            if gitignore.is_file()
+            else set()
+        )
+        for entry in req_gi:
+            if entry not in gi_lines:
+                failures.append(f".gitignore missing required entry: {entry}")
+
+    require_non_empty = bool(cfg.gate_option("evolution_sync", "require_non_empty_ledger", False))
     ledger = root / cfg.ledger_path
-    if ledger.is_file():
+    if not ledger.is_file():
+        if require_non_empty:
+            failures.append(f"missing required ledger: {cfg.ledger_path}")
+    else:
+        entries = 0
         for lineno, raw in enumerate(ledger.read_text(encoding="utf-8").splitlines(), start=1):
             stripped = raw.strip()
             if not stripped:
                 continue
+            entries += 1
             try:
                 entry = json.loads(stripped)
             except json.JSONDecodeError as exc:
@@ -63,6 +86,8 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
             for gp in entry.get("gate_paths") or []:
                 if not (root / str(gp)).exists():
                     failures.append(f"{cfg.ledger_path}:{lineno} missing gate_path '{gp}'")
+        if require_non_empty and entries == 0:
+            failures.append(f"{cfg.ledger_path} contains 0 entries")
 
     if failures:
         return False, "; ".join(failures[:8])
