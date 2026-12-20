@@ -63,6 +63,7 @@ jobs:
       - name: Secret scan (gitleaks fail-closed)
         env:
           BASE_SHA: ${{{{ github.event.pull_request.base.sha || '' }}}}
+          HEAD_SHA: ${{{{ github.event.pull_request.head.sha || github.sha }}}}
           EVENT_NAME: ${{{{ github.event_name }}}}
         run: |
           set -euo pipefail
@@ -75,11 +76,13 @@ jobs:
             export PATH="${{GL_DIR}}:$PATH"
           fi
           if [ "${{EVENT_NAME}}" = "pull_request" ]; then
-            if [ -z "${{BASE_SHA}}" ] || ! git cat-file -e "${{BASE_SHA}}^{{commit}}" 2>/dev/null; then
-              echo "[gitleaks] ERROR: PR base SHA missing or unreachable (fail-closed)" >&2
+            if [ -z "${{BASE_SHA}}" ] || [ -z "${{HEAD_SHA}}" ] \
+              || ! git cat-file -e "${{BASE_SHA}}^{{commit}}" 2>/dev/null \
+              || ! git cat-file -e "${{HEAD_SHA}}^{{commit}}" 2>/dev/null; then
+              echo "[gitleaks] ERROR: PR base/head SHA missing or unreachable (fail-closed)" >&2
               exit 1
             fi
-            gitleaks git -v --no-banner --redact --log-opts="${{BASE_SHA}}..HEAD" .
+            gitleaks git -v --no-banner --redact --log-opts="${{BASE_SHA}}..${{HEAD_SHA}}" .
           else
             gitleaks git -v --no-banner --redact --log-opts="-n 5" .
           fi

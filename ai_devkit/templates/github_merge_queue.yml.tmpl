@@ -21,15 +21,17 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  checks: read
-  actions: read
+  contents: read
 
 jobs:
   merge-queue-and-radar:
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+      actions: read
     if: >-
       (github.event_name != 'issue_comment'
         && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
