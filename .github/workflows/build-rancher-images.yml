@@ -1,0 +1,125 @@
+name: Build & Push Rancher CI Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      devkit_version:
+        description: "ai-team-devkit semver to bake (e.g. 2.2.0)"
+        required: true
+        type: string
+      runner_version:
+        description: "GitHub actions-runner image version"
+        required: false
+        default: "2.339.1"
+        type: string
+      agent_tag:
+        description: "Tag suffix for multica-agent-runtime (when build context exists)"
+        required: false
+        default: "v5"
+        type: string
+      push_images:
+        description: "Push built images to configured registry"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-arc-runner:
+    runs-on: ${{ vars.AI_DEVKIT_IMAGE_BUILDER_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+    env:
+      DEVKIT_VER: ${{ inputs.devkit_version }}
+      RUNNER_VER: ${{ inputs.runner_version }}
+      AGENT_TAG: ${{ inputs.agent_tag }}
+      PUSH_IMAGES: ${{ inputs.push_images }}
+      HARBOR_REGISTRY: ${{ vars.AI_DEVKIT_HARBOR_REGISTRY }}
+      PIP_INDEX_URL: ${{ vars.AI_DEVKIT_PIP_INDEX_URL }}
+      BUILD_CONTEXT_DIR: ${{ vars.AI_DEVKIT_BUILD_CONTEXT_DIR || '/opt/arc-config/build' }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      HARBOR_USERNAME: ${{ secrets.AI_DEVKIT_HARBOR_USERNAME }}
+      HARBOR_PASSWORD: ${{ secrets.AI_DEVKIT_HARBOR_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Validate inputs and prepare build context
+        id: prep
+        run: |
+          set -euo pipefail
+          if [[ ! "${DEVKIT_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "[build-images] ERROR: invalid devkit_version '${DEVKIT_VER}'" >&2
+            exit 1
+          fi
+          if [[ ! "${RUNNER_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "[build-images] ERROR: invalid runner_version '${RUNNER_VER}'" >&2
+            exit 1
+          fi
+          if [[ ! "${AGENT_TAG}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "[build-images] ERROR: invalid agent_tag '${AGENT_TAG}'" >&2
+            exit 1
+          fi
+          if [ -z "${HARBOR_REGISTRY}" ]; then
+            echo "[build-images] ERROR: vars.AI_DEVKIT_HARBOR_REGISTRY is required" >&2
+            exit 1
+          fi
+          if [ ! -d "${BUILD_CONTEXT_DIR}" ]; then
+            echo "[build-images] ERROR: BUILD_CONTEXT_DIR '${BUILD_CONTEXT_DIR}' not found" >&2
+            exit 1
+          fi
+          STAGE="${RUNNER_TEMP:-/tmp}/arc-build-ctx"
+          rm -rf "${STAGE}"
+          cp -a "${BUILD_CONTEXT_DIR}" "${STAGE}"
+          WHL_NAME="ai_team_devkit-${DEVKIT_VER}-py3-none-any.whl"
+          PKG_VER="$(python -c 'import ai_devkit; print(ai_devkit.__version__)')"
+          if gh release download "v${DEVKIT_VER}" --pattern "${WHL_NAME}" --pattern "SHA256SUMS.txt" --dir "${STAGE}" --clobber; then
+            (cd "${STAGE}" && grep "  ${WHL_NAME}$" SHA256SUMS.txt | sha256sum -c -)
+          elif [ "${PKG_VER}" = "${DEVKIT_VER}" ]; then
+            python -c "import setuptools, wheel" >/dev/null 2>&1 || python -m pip install --quiet setuptools wheel
+            python -m pip wheel --no-deps --no-build-isolation -w "${STAGE}" .
+          else
+            echo "[build-images] ERROR: release v${DEVKIT_VER} missing and HEAD is ${PKG_VER}" >&2
+            exit 1
+          fi
+          IMAGE_TAG="${HARBOR_REGISTRY}/ci/arc-runner:${RUNNER_VER}-devkit${DEVKIT_VER}"
+          echo "stage=${STAGE}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+      - name: Build and smoke-test arc-runner image
+        env:
+          STAGE: ${{ steps.prep.outputs.stage }}
+          IMAGE_TAG: ${{ steps.prep.outputs.image }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --build-arg "RUNNER_VERSION=${RUNNER_VER}" \
+            --build-arg "AI_DEVKIT_VERSION=${DEVKIT_VER}" \
+            --build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}" \
+            -f deploy/rancher/arc/Dockerfile.arc-runner \
+            -t "${IMAGE_TAG}" \
+            "${STAGE}"
+          docker run --rm -e "EXPECTED_VER=${DEVKIT_VER}" "${IMAGE_TAG}" \
+            bash -c 'py="$(echo /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3)"; LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -c "import os, ai_devkit, setuptools, wheel; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]"'
+      - name: Push image and record digest
+        if: env.PUSH_IMAGES == 'true'
+        env:
+          IMAGE_TAG: ${{ steps.prep.outputs.image }}
+        run: |
+          set -euo pipefail
+          if [ -z "${HARBOR_USERNAME}" ] || [ -z "${HARBOR_PASSWORD}" ]; then
+            echo "[build-images] ERROR: registry push secrets missing" >&2
+            exit 1
+          fi
+          printf '%s' "${HARBOR_PASSWORD}" | docker login "${HARBOR_REGISTRY}" -u "${HARBOR_USERNAME}" --password-stdin
+          docker push "${IMAGE_TAG}"
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_TAG}")"
+          echo "### Published Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "- \`${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+      - name: Logout from registry
+        if: always() && env.PUSH_IMAGES == 'true' && env.HARBOR_REGISTRY != ''
+        run: docker logout "${HARBOR_REGISTRY}" || true

@@ -3,11 +3,14 @@ FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
 
 ARG AI_DEVKIT_VERSION=2.1.0
 ARG GITLEAKS_VERSION=8.24.2
+ARG GITLEAKS_SHA256=fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e
+ARG PIP_INDEX_URL=""
 
 USER root
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 ENV RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
+    AI_DEVKIT_VERSION=${AI_DEVKIT_VERSION} \
     AI_DEVKIT_PATH=/opt/ai-devkit \
     AI_DEVKIT_WHEEL_PATH=/opt/ai-devkit-wheels/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl
 
@@ -18,7 +21,7 @@ RUN apt-get update && \
 
 # Pre-install gitleaks (provide local binary in build context or download during build).
 COPY gitleaks /usr/local/bin/gitleaks
-RUN chmod +x /usr/local/bin/gitleaks
+RUN chmod +x /usr/local/bin/gitleaks && gitleaks version
 
 # Pre-install offline Python toolcache archives (py311.tar.gz, py312.tar.gz) & Node 22.
 COPY py311.tar.gz py312.tar.gz /tmp/py-tc/
@@ -37,16 +40,23 @@ RUN touch /opt/hostedtoolcache/node/22.24.0/x64.complete
 
 COPY ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl /opt/ai-devkit-wheels/
 RUN set -euo pipefail && \
+    idx_args=() && \
+    if [ -n "${PIP_INDEX_URL}" ]; then idx_args=(--index-url "${PIP_INDEX_URL}"); fi && \
     for p in /opt/hostedtoolcache/Python/*/x64; do \
       LD_LIBRARY_PATH="${p}/lib" PIP_ROOT_USER_ACTION=ignore \
+        "${p}/bin/python3" -m pip install --no-cache-dir "${idx_args[@]}" setuptools wheel build && \
+      LD_LIBRARY_PATH="${p}/lib" PIP_ROOT_USER_ACTION=ignore \
         "${p}/bin/python3" -m pip install --no-cache-dir --no-deps \
-        "/opt/ai-devkit-wheels/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl"; \
+        "/opt/ai-devkit-wheels/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl" && \
+      LD_LIBRARY_PATH="${p}/lib" "${p}/bin/python3" -c \
+        "import os, ai_devkit, setuptools, wheel; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']"; \
     done && \
     python3 - << "PY"
 import os, shutil, zipfile
 from pathlib import Path
-ver = os.environ.get("AI_DEVKIT_VERSION", "2.1.0")
-whl = next(Path("/opt/ai-devkit-wheels").glob("ai_team_devkit-*.whl"))
+ver = os.environ["AI_DEVKIT_VERSION"]
+whl = Path("/opt/ai-devkit-wheels") / f"ai_team_devkit-{ver}-py3-none-any.whl"
+assert whl.is_file(), f"missing wheel: {whl}"
 dest_root = Path("/opt/ai-devkit")
 dest_root.mkdir(parents=True, exist_ok=True)
 with zipfile.ZipFile(whl, "r") as zf:
