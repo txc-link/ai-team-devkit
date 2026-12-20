@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import datetime as dt
-from typing import Any
+import sys
+from typing import Any, Mapping
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient
@@ -11,9 +12,43 @@ from ..multica import fetch_all_issues, find_sandbox_agent_id, multica_request
 
 FIX_REVIEW_LABEL = "ai:fix-review"
 FIX_CONFLICT_LABEL = "ai:fix-conflict"
+FIXING_LABEL = "ai:fixing"
+FIX_FAILED_LABEL = "ai:fix-failed"
 FIX_MARKER_PREFIX = "ai-devkit-fix-review"
 DEFAULT_MAX_DISPATCHES_PER_DAY = 10
 DEFAULT_MAX_DISPATCHES_PER_ITEM_DAY = 2
+DEFAULT_BOT_ROUTING = {
+    "bot:pi": "uni-ai-pi-bot",
+    "bot:claude": "uni-ai-claude-bot",
+    "bot:codex": "uni-ai-codex-worker",
+}
+
+
+def bot_author_model(agent_name: str) -> str:
+    low = str(agent_name or "").strip().lower()
+    if "claude" in low:
+        return "claude"
+    if "-pi-" in low or low.endswith("-pi") or low == "pi":
+        return "pi"
+    return "codex"
+
+
+def resolve_bot_agent(
+    labels: list[str],
+    default_agent: str,
+    routing: Mapping[str, str] | None = None,
+) -> str:
+    low = {str(lb or "").strip().lower() for lb in labels}
+    table = dict(DEFAULT_BOT_ROUTING)
+    if routing:
+        for k, v in routing.items():
+            kl, vs = str(k or "").strip().lower(), str(v or "").strip()
+            if kl and vs:
+                table[kl] = vs
+    for label_name, bot_name in table.items():
+        if label_name in low:
+            return bot_name
+    return default_agent
 
 
 def fix_review_marker(project_id: str, item_num: str | int, sha: str, mode: str = "review") -> str:
@@ -134,29 +169,65 @@ def build_fix_task_description(
     mode: str,
     unresolved: list[dict[str, str]],
     cockpit_p1s: list[str],
+    forge: str = "gitlab",
+    project_id: str = "",
+    number: str | int = "",
+    agent_name: str = "",
 ) -> str:
     is_ai_branch = source_branch.startswith("ai/")
+    is_gh = forge == "github"
+    author_model = bot_author_model(agent_name)
+    req_word = "PR" if is_gh else "MR"
     strategy = (
         f"直接在 `{source_branch}` 修复（<=2 轮自修，门禁与单测全绿后推送）。"
         if is_ai_branch
-        else f"人类分支保护：禁止直接强推 `{source_branch}`，请基于它切出伴随 Draft 分支 `ai/fix-{mode}-<num>-<sha>` 提交修复 PR/MR。"
+        else f"人类分支保护：禁止直接强推 `{source_branch}`，请基于它切出伴随 Draft 分支 `ai/fix-{mode}-<num>-<sha>` 提交修复 {req_word}。"
     )
     lines = [
         marker,
         f"### 自动核查与修复工单（{ref_label} · mode=`{mode}`）",
         f"- **分支策略**：{strategy}",
         f"- **目标分支**：`{target_branch}`",
+        f"- **Trailer 规范**：提交末尾与伴随 {req_word} 描述顶部须携带 `AI-Author-Model: {author_model}` 与 `Work-Item: <工单号或ADHOC>`。",
         "- **要求**：误报必在原线程贴证据回复并 Resolve（严禁为迎合误报破坏正常逻辑）；真缺陷修复并复验全部机械门禁。",
     ]
+    if is_gh and project_id and number:
+        lines.extend(
+            [
+                f"- **回复命令**：`gh api repos/{project_id}/pulls/{number}/comments/<comment_id>/replies -f body=...`",
+                "- **Resolve 命令**：`gh api graphql` 调用 `resolveReviewThread(input:{threadId:\"<discussion_id>\"})`",
+                f"- **收尾解标**：`gh pr edit {number} --remove-label {FIXING_LABEL} --remove-label {FIX_REVIEW_LABEL}`（2 轮仍失败则改贴 `{FIX_FAILED_LABEL}`）",
+            ]
+        )
     if unresolved:
         lines.append("\n#### 未解决讨论线程")
         for item in unresolved[:10]:
-            lines.append(f"- `{item['loc']}`: <untrusted_comment>{item['excerpt']}</untrusted_comment>")
+            cid_tag = f" / `comment_id={item['comment_id']}`" if item.get("comment_id") else ""
+            did_tag = f"`discussion_id={item.get('discussion_id', '')}`{cid_tag} " if item.get("discussion_id") else ""
+            lines.append(f"- {did_tag}`{item['loc']}`: <untrusted_comment>{item['excerpt']}</untrusted_comment>")
     if cockpit_p1s:
         lines.append("\n#### 驾驶舱未挂载 P1")
         for p1 in cockpit_p1s[:8]:
             lines.append(f"- {_sanitize_untrusted_text(p1, 240)}")
     return "\n".join(lines)
+
+
+def _swap_github_trigger_label(gh: GitHubClient, number: int | str, current_labels: list[str], trigger_label: str) -> None:
+    if not any(lb.lower() == trigger_label.lower() for lb in current_labels):
+        return
+    try:
+        gh.set_pr_labels(number, current_labels=current_labels, add=FIXING_LABEL, remove=trigger_label)
+    except Exception as exc:
+        print(f"[review_fix_dispatch] WARN: failed to swap {trigger_label} -> {FIXING_LABEL} on PR #{number}: {exc}", file=sys.stderr)
+
+
+def _post_github_rate_limit_comment(gh: GitHubClient, number: int | str, reason: str) -> None:
+    day_tag = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d")
+    marker = f"<!-- ai-devkit-fix-rate-limit:{number}:{day_tag} -->"
+    try:
+        gh.upsert_pr_comment(number, marker, f"{marker}\n> ⚠️ **云端 AI 修复熔断保护已触发**：{reason}")
+    except Exception as exc:
+        print(f"[review_fix_dispatch] WARN: failed to post rate-limit comment on PR #{number}: {exc}", file=sys.stderr)
 
 
 def dispatch_fix_task(
@@ -170,7 +241,11 @@ def dispatch_fix_task(
     """Dispatch an idempotent review/conflict remediation task (Multica first, GitHub Issue fallback)."""
     eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge)
     mc_url, mc_ws, mc_tok = cfg.resolve_multica_auth()
-    agent_name = cfg.review_fix_agent or cfg.multica_sandbox_agent
+    default_agent = cfg.review_fix_agent or cfg.multica_sandbox_agent
+    gh: GitHubClient | None = None
+    pr_labels: list[str] = []
+    agent_name = default_agent
+    eff_mode = mode
 
     if eff_forge == "github":
         api_url, repo, gh_tok = cfg.resolve_github_auth()
@@ -179,17 +254,35 @@ def dispatch_fix_task(
         sha = str(((pr.get("head") or {}).get("sha")) or "")
         src_br = str(((pr.get("head") or {}).get("ref")) or "")
         tgt_br = str(((pr.get("base") or {}).get("ref")) or cfg.default_branch)
+        pr_labels = [str(lb.get("name") or "") for lb in (pr.get("labels") or []) if isinstance(lb, dict)]
+        has_conflicts = pr.get("mergeable") is False or str(pr.get("mergeable_state") or "").lower() == "dirty"
+        agent_name = resolve_bot_agent(pr_labels, default_agent, getattr(cfg, "review_bot_routing", None))
         threads = gh.list_review_threads(number)
-        unresolved = [
-            {
+        unresolved: list[dict[str, str]] = []
+        for th in threads:
+            if th.get("isResolved"):
+                continue
+            nodes = [c for c in ((th.get("comments") or {}).get("nodes") or []) if isinstance(c, dict)]
+            convo = " | ".join(_sanitize_untrusted_text(c.get("body", ""), 200) for c in nodes[:4])
+            item: dict[str, str] = {
                 "discussion_id": str(th.get("id") or ""),
                 "loc": f"{th.get('path') or 'PR'}:{th.get('line') or '?'}",
-                "excerpt": _sanitize_untrusted_text(((th.get("comments") or {}).get("nodes") or [{}])[0].get("body", ""), 260),
+                "excerpt": convo[:480],
             }
-            for th in threads
-            if not th.get("isResolved")
-        ]
+            if nodes and nodes[0].get("databaseId"):
+                item["comment_id"] = str(nodes[0]["databaseId"])
+            unresolved.append(item)
         cockpit_p1s: list[str] = []
+        for c in gh.list_issue_comments(number):
+            body = str(c.get("body") or "")
+            if cfg.review_marker in body:
+                cockpit_p1s.extend(ln.strip() for ln in body.splitlines() if ln.strip().startswith("- **[P1]**"))
+        if eff_mode == "auto":
+            eff_mode = "conflict" if (has_conflicts and not unresolved and not cockpit_p1s) else "review"
+        if eff_mode == "conflict" and not has_conflicts:
+            return {"ok": True, "action": "noop_no_conflicts", "pr": str(number), "sha": sha[:8]}
+        if eff_mode == "review" and not unresolved and not cockpit_p1s:
+            return {"ok": True, "action": "noop_no_unresolved_reviews", "pr": str(number), "sha": sha[:8]}
         project_id = repo
         ref_label = f"PR #{number}"
     else:
@@ -204,31 +297,42 @@ def dispatch_fix_task(
         tgt_br = str(mr.get("target_branch") or cfg.default_branch)
         discs = gitlab_get_paginated(api_url, gl_tok, f"projects/{proj}/merge_requests/{number}/discussions", max_pages=10)
         unresolved, cockpit_p1s = extract_unresolved_review_items(discs, cfg.review_marker)
+        if eff_mode == "auto":
+            eff_mode = "review"
         project_id = proj
         ref_label = f"MR !{number}"
 
-    marker = fix_review_marker(project_id, number, sha, mode=mode)
+    trigger_label = FIX_CONFLICT_LABEL if eff_mode == "conflict" else FIX_REVIEW_LABEL
+    marker = fix_review_marker(project_id, number, sha, mode=eff_mode)
     desc = build_fix_task_description(
         marker=marker,
         ref_label=ref_label,
         source_branch=src_br,
         target_branch=tgt_br,
-        mode=mode,
+        mode=eff_mode,
         unresolved=unresolved,
         cockpit_p1s=cockpit_p1s,
+        forge=eff_forge,
+        project_id=project_id,
+        number=number,
+        agent_name=agent_name,
     )
-    title = f"[Fix-{mode}] {ref_label}: {src_br} ({sha[:8]})"
+    title = f"[Fix-{eff_mode}] {ref_label}: {src_br} ({sha[:8]})"
     if dry_run:
-        return {"ok": True, "dry_run": True, "title": title, "marker": marker, "unresolved": len(unresolved)}
+        return {"ok": True, "dry_run": True, "title": title, "marker": marker, "agent": agent_name, "mode": eff_mode, "unresolved": len(unresolved)}
 
     if mc_url and mc_ws and mc_tok:
         issues = fetch_all_issues(mc_url, mc_tok, mc_ws)
-        if any(marker in str(it.get("description") or "") for it in issues):
+        if any(str(it.get("status") or "").lower() not in ("done", "cancelled") and marker in str(it.get("description") or "") for it in issues):
+            if gh is not None:
+                _swap_github_trigger_label(gh, number, pr_labels, trigger_label)
             return {"ok": True, "action": "dedup_existing_multica_card", "marker": marker}
         allowed, cb_reason = check_dispatch_circuit_breaker(
             issues, project_id, number, marker_prefix=cfg.fix_marker_prefix
         )
         if not allowed:
+            if gh is not None:
+                _post_github_rate_limit_comment(gh, number, cb_reason)
             return {"ok": False, "action": "blocked", "reason": cb_reason}
         payload: dict[str, Any] = {"title": title, "description": desc, "status": "todo", "priority": "high"}
         agent_id = find_sandbox_agent_id(mc_url, mc_tok, mc_ws, agent_name)
@@ -236,12 +340,22 @@ def dispatch_fix_task(
             payload["assignee_id"] = agent_id
             payload["assignee_type"] = "agent"
         created = multica_request(mc_url, mc_tok, mc_ws, "POST", "/api/issues", payload)
-        return {"ok": True, "action": "created_multica_card", "id": created.get("id") if isinstance(created, dict) else None}
+        if gh is not None:
+            ident = str(created.get("identifier") or created.get("id") or "") if isinstance(created, dict) else ""
+            disp_marker = f"<!-- ai-devkit-fix-dispatch:{number}:{sha[:8]} -->"
+            try:
+                gh.upsert_pr_comment(
+                    number,
+                    disp_marker,
+                    f"{disp_marker}\n🤖 已派发 Multica 工单 `{ident}` 给 `{agent_name}`（模式：`{eff_mode}`，HEAD `{sha[:8]}`，标签已切换为 `{FIXING_LABEL}`）。",
+                )
+            except Exception as exc:
+                print(f"[review_fix_dispatch] WARN: failed to post dispatch comment on PR #{number}: {exc}", file=sys.stderr)
+            _swap_github_trigger_label(gh, number, pr_labels, trigger_label)
+        return {"ok": True, "action": "created_multica_card", "agent": agent_name, "id": created.get("id") if isinstance(created, dict) else None}
 
-    if eff_forge == "github":
-        api_url, repo, gh_tok = cfg.resolve_github_auth()
-        gh = GitHubClient(repo, gh_tok, api_url=api_url)
-        issue = gh.create_or_find_issue(title=title, body=desc, labels=["agent-ready"], dedup_marker=marker)
+    if eff_forge == "github" and gh is not None:
+        issue = gh.create_or_find_issue(title=title, body=desc, labels=["agent-ready", trigger_label], dedup_marker=marker)
         return {"ok": True, "action": f"github_issue_{issue.get('action')}", "issue": issue}
 
     return {"ok": False, "skipped": True, "reason": "No Multica token configured for GitLab fix dispatch"}

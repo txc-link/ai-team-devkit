@@ -52,18 +52,29 @@ def register_ci_subcommands(
 
     def _cmd_multica_notify(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
-        mr_iid = args.mr_iid or (
-            int(os.environ["CI_MERGE_REQUEST_IID"]) if os.environ.get("CI_MERGE_REQUEST_IID", "").isdigit() else None
-        )
+        forge = args.forge
+        mr_iid = args.mr_iid if args.mr_iid is not None else args.pr
+        if mr_iid is None:
+            raw = os.environ.get("CI_MERGE_REQUEST_IID") or os.environ.get("GITHUB_PR_NUMBER") or ""
+            mr_iid = int(raw) if raw.isdigit() else None
         title = args.mr_title or os.environ.get("CI_MERGE_REQUEST_TITLE", "")
-        src_branch = args.source_branch or os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") or os.environ.get("CI_COMMIT_BRANCH", "")
+        src_branch = (
+            args.source_branch
+            or os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME")
+            or os.environ.get("GITHUB_HEAD_REF")
+            or os.environ.get("CI_COMMIT_BRANCH")
+            or os.environ.get("GITHUB_REF_NAME")
+            or ""
+        )
         res = multica_notify.sync_ci_event_to_multica(
             cfg,
+            forge=forge,
             mr_iid=mr_iid,
+            pr_number=args.pr,
             mr_title=title,
             mr_url=args.mr_url or os.environ.get("CI_MERGE_REQUEST_URL", ""),
             source_branch=src_branch,
-            target_branch=args.target_branch or os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") or cfg.default_branch,
+            target_branch=args.target_branch or os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") or os.environ.get("GITHUB_BASE_REF") or cfg.default_branch,
             commit_message=args.commit_message or os.environ.get("CI_COMMIT_MESSAGE", ""),
             pipeline_url=args.pipeline_url or os.environ.get("CI_PIPELINE_URL", ""),
             pipeline_status=args.pipeline_status,
@@ -90,9 +101,17 @@ def register_ci_subcommands(
                         auto_tier1=args.auto_tier1, dry_run=args.dry_run, merge_method=args.merge_method,
                     )
                 if not args.queue_only:
+                    disable_dispatch = args.no_dispatch_fixes or (
+                        os.environ.get("AI_DEVKIT_EXTERNAL_RADAR_DISPATCH", "").strip() == "1"
+                    )
                     out["radar"] = github_merge_queue.run_github_health_radar(
-                        cfg, gh, dry_run=args.dry_run,
-                        fix_dispatcher_fn=lambda num, mode: review_fix_dispatch.dispatch_fix_task(cfg, forge="github", number=num, mode=mode),
+                        cfg,
+                        gh,
+                        dry_run=args.dry_run,
+                        dispatch_fixes=not disable_dispatch,
+                        fix_dispatcher_fn=None
+                        if disable_dispatch
+                        else (lambda num, mode: review_fix_dispatch.dispatch_fix_task(cfg, forge="github", number=num, mode=mode)),
                     )
             print(json.dumps(out, indent=2, ensure_ascii=False))
             return 0
@@ -216,8 +235,10 @@ def register_ci_subcommands(
     cmr.add_argument("--json-meta", action="store_true")
     cmr.set_defaults(func=_cmd_mr_review)
 
-    cmn = csub.add_parser("multica-notify", help="Sync CI/MR status to Multica board")
+    cmn = csub.add_parser("multica-notify", help="Sync CI/MR/PR status to Multica board")
+    cmn.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     cmn.add_argument("--mr-iid", type=int, default=None)
+    cmn.add_argument("--pr", type=int, default=None)
     cmn.add_argument("--mr-title", default="")
     cmn.add_argument("--mr-url", default="")
     cmn.add_argument("--source-branch", default="")
@@ -239,6 +260,7 @@ def register_ci_subcommands(
     cmq.add_argument("--auto-tier1", action="store_true")
     cmq.add_argument("--radar-only", action="store_true")
     cmq.add_argument("--queue-only", action="store_true")
+    cmq.add_argument("--no-dispatch-fixes", action="store_true")
     cmq.add_argument("--slash-command", default="")
     cmq.add_argument("--pr", default="")
     cmq.add_argument("--actor", default="")
@@ -288,7 +310,7 @@ def register_ci_subcommands(
     cfd = csub.add_parser("fix-dispatch", help="Dispatch ai:fix-review / ai:fix-conflict remediation task")
     cfd.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     cfd.add_argument("--number", required=True)
-    cfd.add_argument("--mode", choices=("review", "conflict"), default="review")
+    cfd.add_argument("--mode", choices=("auto", "review", "conflict"), default="review")
     cfd.add_argument("--dry-run", action="store_true")
     cfd.set_defaults(func=_cmd_fix_dispatch)
 
