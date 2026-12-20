@@ -135,8 +135,10 @@ def _upsert_gitlab_sibling_note(
     current_branch: str,
     shared_files: list[str],
     default_branch: str,
+    note_prefix: str = OVERLAP_NOTE_PREFIX,
 ) -> str:
-    marker = f"<!-- {OVERLAP_NOTE_PREFIX}:{current_iid} -->"
+    eff_prefix = note_prefix or OVERLAP_NOTE_PREFIX
+    marker = f"<!-- {eff_prefix}:{current_iid} -->"
     files_str = ", ".join(f"`{f}`" for f in shared_files[:6])
     mr_ref = f"[MR !{current_iid}]({current_url})" if current_url else f"MR `!{current_iid}`"
     branch_txt = f" (`{current_branch}`)" if current_branch else ""
@@ -174,6 +176,7 @@ def notify_bidirectional_overlaps(
     current_url: str = "",
     current_branch: str = "",
     default_branch: str = "main",
+    note_prefix: str = OVERLAP_NOTE_PREFIX,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     if not targets:
@@ -200,6 +203,7 @@ def notify_bidirectional_overlaps(
             current_branch=current_branch,
             shared_files=list(tgt["files"]),
             default_branch=default_branch,
+            note_prefix=note_prefix,
         )
         notified.append({"sibling_iid": sib, "action": act, "files": tgt["files"]})
     return {"ok": True, "overlaps": len(targets), "labeled": labeled, "notified": notified}
@@ -213,6 +217,7 @@ def notify_bidirectional_overlaps_github(
     current_url: str = "",
     current_branch: str = "",
     default_branch: str = "main",
+    note_prefix: str = OVERLAP_NOTE_PREFIX,
     dry_run: bool = False,
 ) -> dict[str, Any]:
     if not targets:
@@ -223,7 +228,8 @@ def notify_bidirectional_overlaps_github(
     notified: list[dict[str, Any]] = []
     if client.set_pr_labels(current_pr_number, add=OVERLAP_LABEL):
         labeled.append(current_pr_number)
-    marker = f"<!-- {OVERLAP_NOTE_PREFIX}:{current_pr_number} -->"
+    eff_prefix = note_prefix or OVERLAP_NOTE_PREFIX
+    marker = f"<!-- {eff_prefix}:{current_pr_number} -->"
     for tgt in targets[:MAX_SIBLINGS]:
         sib = int(tgt["iid"])
         if sib == current_pr_number:
@@ -295,6 +301,7 @@ def run_overlap_notify(
             current_url=str(ctx.get("web_url") or ""),
             current_branch=str(ctx.get("source_branch") or ""),
             default_branch=cfg.default_branch,
+            note_prefix=cfg.overlap_note_prefix or OVERLAP_NOTE_PREFIX,
             dry_run=dry_run,
         )
 
@@ -319,5 +326,6 @@ def run_overlap_notify(
         current_url=str(ctx.get("web_url") or ""),
         current_branch=str(ctx.get("source_branch") or ""),
         default_branch=cfg.default_branch,
+        note_prefix=cfg.overlap_note_prefix or OVERLAP_NOTE_PREFIX,
         dry_run=dry_run,
     )

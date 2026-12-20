@@ -254,6 +254,12 @@ class GatesPr1bTests(unittest.TestCase):
             self.assertIn("required entry", msg)
             self.assertIn("0 entries", msg)
 
+            # Even when >8 skills are missing, critical ledger errors are still prioritized and never truncated out.
+            cfg.required_skills = tuple(f".agents/skills/missing-{i}/SKILL.md" for i in range(12))
+            ok_many, msg_many = evolution_sync.check(cfg)
+            self.assertFalse(ok_many)
+            self.assertIn("0 entries", msg_many)
+
     def test_anti_cheat_ci_lock_and_workflow_bypass_guard(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -307,10 +313,16 @@ class GatesPr1bTests(unittest.TestCase):
             root = Path(tmp)
             init_repository(root, project_name="demo")
             cfg = load_config(root)
-            cfg.gate_options["mr_hygiene"] = {"required_templates": {"custom/tpl.md": ["MARKER"]}}
+            cfg.gate_options["mr_hygiene"] = {
+                "required_templates": {
+                    "custom/tpl.md": ["MARKER"],
+                    ".github/extra.md": ["GH_ONLY"],
+                }
+            }
             ok, msg = mr_hygiene.check(cfg)
             self.assertFalse(ok)
             self.assertIn("custom/tpl.md", msg)
+            self.assertNotIn(".github/extra.md", msg)
             self.assertEqual(
                 mr_hygiene.check_ai_diff_budget(
                     ["500\t0\tgenerated/out.py"],

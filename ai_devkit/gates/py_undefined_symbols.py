@@ -25,6 +25,7 @@ BUILTIN_NAMES = frozenset(dir(builtins)) | {
     "__class__",
     "__qualname__",
     "__module__",
+    "WindowsError",
 }
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "__pycache__", ".agent-state", "dist", "build"})
 

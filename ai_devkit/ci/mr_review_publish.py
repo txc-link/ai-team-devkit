@@ -107,7 +107,7 @@ def merge_chunk_reviews(
     if contract_names:
         coverage += " | Contracts: " + ", ".join(dict.fromkeys(contract_names))
     if any_err and not any_ok:
-        status = "partial_llm_error"
+        status = "error"
     elif any_err:
         status = "partial_llm_error"
     else:
@@ -372,7 +372,17 @@ def sync_github_pr_review_labels(
                 elif not isinstance(threads, list):
                     nxt = [lb for lb in nxt if lb.lower() != "ai:fix-review"]
         if [x.lower() for x in nxt] != [x.lower() for x in cur]:
-            gh_client.req("PUT", f"repos/{gh_client.repo}/issues/{pr_num}/labels", {"labels": nxt})
+            if hasattr(gh_client, "req"):
+                gh_client.req("PUT", f"repos/{gh_client.repo}/issues/{pr_num}/labels", {"labels": nxt})
+            else:
+                cur_low = {x.lower() for x in cur}
+                nxt_low = {x.lower() for x in nxt}
+                for lb in cur:
+                    if lb.lower() not in nxt_low:
+                        gh_client.set_pr_labels(pr_num, current_labels=cur, remove=lb)
+                for lb in nxt:
+                    if lb.lower() not in cur_low:
+                        gh_client.set_pr_labels(pr_num, current_labels=cur, add=lb)
             return {"updated": True, "labels": nxt}
         return {"updated": False, "labels": cur}
     except Exception as exc:

@@ -184,9 +184,15 @@ def _required_templates(cfg: DevKitConfig, *, in_gitlab_mr: bool, in_github_pr: 
 
     extra_tpls = cfg.gate_option("mr_hygiene", "required_templates", {})
     if isinstance(extra_tpls, dict):
+        allow_gh = has_gh or in_github_pr or cfg.forge_provider in ("github", "dual")
+        allow_gl = has_gl or in_gitlab_mr or cfg.forge_provider in ("gitlab", "dual")
         for rel, markers in extra_tpls.items():
             rel_s = str(rel).strip()
             if not rel_s:
+                continue
+            if rel_s.startswith(".github/") and not allow_gh:
+                continue
+            if rel_s.startswith(".gitlab/") and not allow_gl:
                 continue
             if isinstance(markers, (list, tuple)):
                 specs[rel_s] = tuple(str(m) for m in markers if str(m))

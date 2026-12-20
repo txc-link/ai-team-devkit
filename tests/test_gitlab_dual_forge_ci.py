@@ -17,6 +17,7 @@ from ai_devkit.ci import (
     mr_review_publish,
     multica_notify,
     northstar,
+    overlap_notifier,
     rebase_reuse,
     review_feedback,
     review_fix_dispatch,
@@ -552,6 +553,98 @@ class GitLabDualForgeCiTests(unittest.TestCase):
         for argv in cases:
             ns = parser.parse_args(argv)
             self.assertTrue(callable(ns.func), argv)
+
+    def test_pr19_regression_fixes_reachability_overlap_prefix_error_status_and_fake_gh(self):
+        # 1. northstar reachability baseline reads unreachable_count instead of recursive sum.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bdir = root / "tools" / "gates" / "baselines"
+            bdir.mkdir(parents=True)
+            (bdir / "reachability-baseline.json").write_text(
+                json.dumps(
+                    {
+                        "entrypoints": ["a", "b"],
+                        "static_reachable_count": 500,
+                        "combined_reachable_count": 520,
+                        "unreachable_count": 75,
+                        "static_reachable": ["x"] * 500,
+                        "dynamic_only_reachable": ["y"] * 20,
+                        "unreachable": ["z"] * 75,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = DevKitConfig(repo_root=root)
+            snap = northstar._baseline_snapshot(cfg)
+            self.assertEqual(snap["reachability"], 75)
+
+        # 2. overlap_notifier forwards cfg.overlap_note_prefix to both GitHub and GitLab markers.
+        class _FakeGHNoReq:
+            def __init__(self):
+                self.labels_calls: list[tuple[str, str]] = []
+                self.comments: list[tuple[str, str]] = []
+
+            def set_pr_labels(self, number, *, current_labels=None, add="", remove=""):
+                self.labels_calls.append((add, remove))
+                return True
+
+            def upsert_pr_comment(self, number, marker, body):
+                self.comments.append((marker, body))
+                return "created"
+
+            def get_pull_request(self, number):
+                return {"labels": [{"name": "tier:2"}]}
+
+            def list_review_threads(self, number):
+                return []
+
+        gh_fake = _FakeGHNoReq()
+        overlap_notifier.notify_bidirectional_overlaps_github(
+            gh_fake,  # type: ignore[arg-type]
+            10,
+            [{"iid": 11, "files": ["a.py"]}],
+            note_prefix="custom-overlap",
+        )
+        self.assertEqual(gh_fake.comments[0][0], "<!-- custom-overlap:10 -->")
+        self.assertIn("<!-- custom-overlap:10 -->", gh_fake.comments[0][1])
+
+        with (
+            mock.patch.object(overlap_notifier, "gitlab_get_paginated", return_value=[]),
+            mock.patch.object(overlap_notifier, "gitlab_request", return_value={"id": 1}) as m_gl,
+        ):
+            overlap_notifier._upsert_gitlab_sibling_note(
+                "https://gl/api/v4", "42", 11, "tok",
+                current_iid=10, current_url="", current_branch="feat/a",
+                shared_files=["a.py"], default_branch="main", note_prefix="custom-overlap",
+            )
+        self.assertIn("<!-- custom-overlap:10 -->", m_gl.call_args.kwargs["body"]["body"])
+
+        # 3. merge_chunk_reviews returns "error" when all chunks fail, "partial_llm_error" on mixed.
+        all_err = mr_review_publish.merge_chunk_reviews(
+            [{"status": "error", "error": "boom"}],
+            reviewed_files=[],
+            omitted_files=[],
+        )
+        self.assertEqual(all_err["status"], "error")
+        mixed = mr_review_publish.merge_chunk_reviews(
+            [{"status": "completed", "p1_findings": []}, {"status": "error", "error": "timeout"}],
+            reviewed_files=["a.py"],
+            omitted_files=[],
+        )
+        self.assertEqual(mixed["status"], "partial_llm_error")
+
+        # 4. sync_github_pr_review_labels falls back to set_pr_labels when client lacks .req().
+        res_lbl = mr_review_publish.sync_github_pr_review_labels(
+            gh_fake,  # type: ignore[arg-type]
+            10,
+            "Tier-1",
+            [{"file": "a.py", "line": 1, "issue": "bug"}],
+            "completed",
+        )
+        self.assertTrue(res_lbl["updated"])
+        self.assertIn(("", "tier:2"), gh_fake.labels_calls)
+        self.assertIn(("tier:1", ""), gh_fake.labels_calls)
+        self.assertIn(("ai:fix-review", ""), gh_fake.labels_calls)
 
 
 if __name__ == "__main__":

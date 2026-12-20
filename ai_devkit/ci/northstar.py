@@ -64,7 +64,15 @@ def _baseline_snapshot(cfg: DevKitConfig) -> dict[str, int]:
         "py-cycles-baseline.json",
         "repo-hygiene-baseline.json",
         "file-sizes-baseline.json",
+        "reachability-baseline.json",
     }
+    reach_path = bdir / "reachability-baseline.json"
+    if reach_path.is_file():
+        reach = _load("reachability-baseline.json")
+        if isinstance(reach.get("unreachable_count"), int):
+            snap["reachability"] = int(reach["unreachable_count"])
+        else:
+            snap["reachability"] = len(reach.get("unreachable") or [])
     for fp in sorted(bdir.glob("*.json")):
         if fp.name in known:
             continue
