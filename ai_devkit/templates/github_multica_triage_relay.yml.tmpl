@@ -1,0 +1,40 @@
+name: Multica Triage Relay (Internal K3s)
+
+on:
+  issues:
+    types: [labeled]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  relay-to-multica-autopilot:
+    name: relay-to-multica-autopilot
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    continue-on-error: true
+    if: >-
+      (github.event_name == 'issues'
+        && contains(fromJSON('["agent:auto","bug"]'), github.event.label.name))
+      || (github.event_name == 'workflow_run'
+        && github.event.workflow_run.head_branch == '{default_branch}'
+        && github.event.workflow_run.conclusion == 'failure')
+    env:
+      MULTICA_TRIAGE_WEBHOOK_URL: ${{{{ secrets.MULTICA_TRIAGE_WEBHOOK_URL }}}}
+      GH_EVENT_NAME: ${{{{ github.event_name }}}}
+      GH_DELIVERY_ID: ${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}
+    steps:
+      - name: Forward filtered event to private Multica Autopilot webhook
+        run: |
+          if [ -z "${{MULTICA_TRIAGE_WEBHOOK_URL:-}}" ]; then
+            echo "[multica-relay] SKIP: MULTICA_TRIAGE_WEBHOOK_URL unset"
+            exit 0
+          fi
+          curl -fsS -o /dev/null -w "[multica-relay] HTTP %{{http_code}}\n" --max-time 10 \
+            -X POST "${{MULTICA_TRIAGE_WEBHOOK_URL}}" \
+            -H "Content-Type: application/json" \
+            -H "X-GitHub-Event: ${{GH_EVENT_NAME}}" \
+            -H "X-GitHub-Delivery: ${{GH_DELIVERY_ID}}" \
+            --data-binary "@${{GITHUB_EVENT_PATH}}"

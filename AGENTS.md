@@ -5,6 +5,7 @@
 - Keep every Python module strictly `<= 800` lines, zero circular imports, and zero undefined symbols.
 - All commits and PRs include Git trailers: `AI-Author-Model: <claude|codex|gemini|human>` and `Work-Item: <ID>`.
 - Never inflate shrink-only baselines or bypass mechanical gates. Never auto-merge without explicit user approval.
+- Follow Three-Tier PR Cadence (**Tier A** reuse open PR, **Tier B** batch micro-edits or keep `--draft` until ready, **Tier C** immediate Ready PR for bugfixes/milestones/Tier-3) and Upstream-First: universal workflow, template, and SDK changes land in `ai-team-devkit` first.
 
 ## Verification Commands
 

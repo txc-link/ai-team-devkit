@@ -103,7 +103,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   pr-ai-review:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
     needs: [conflict-fast-fail, mechanical-gates-and-secrets]
     permissions:
@@ -170,3 +170,25 @@ jobs:
             failure|cancelled|timed_out) STATUS="failed" ;;
           esac
           python -m ai_devkit ci multica-notify --forge github --pipeline-status "${{STATUS}}"
+
+  multica-kb-sync:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/{default_branch}'
+    needs: [mechanical-gates-and-secrets]
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    continue-on-error: true
+    env:
+      AI_DEVKIT_MULTICA_URL: ${{{{ secrets.AI_DEVKIT_MULTICA_URL }}}}
+      AI_DEVKIT_MULTICA_WORKSPACE_ID: ${{{{ secrets.AI_DEVKIT_MULTICA_WORKSPACE_ID }}}}
+      AI_DEVKIT_MULTICA_TOKEN: ${{{{ secrets.AI_DEVKIT_MULTICA_TOKEN }}}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Sync configured Git docs to Multica Knowledge Base
+        run: |
+          if [ -z "${{AI_DEVKIT_MULTICA_TOKEN:-}}" ]; then
+            echo "[multica-kb-sync] SKIP: token unset"
+            exit 0
+          fi
+          python -m ai_devkit kb-sync sync-git

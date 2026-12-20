@@ -4,7 +4,7 @@ on:
   push:
     branches: [{default_branch}]
   pull_request:
-    types: [labeled, ready_for_review, closed]
+    types: [opened, reopened, labeled, ready_for_review, converted_to_draft, closed]
   pull_request_review:
     types: [submitted]
   workflow_run:
@@ -66,9 +66,19 @@ jobs:
           --pr "$PR_NUMBER"
           --slash-command "$COMMENT_BODY"
           --actor "$COMMENT_ACTOR"
+      - name: Sync PR/merge state to Multica board (instant)
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        continue-on-error: true
+        run: |
+          if [ -z "${{AI_DEVKIT_MULTICA_TOKEN:-}}" ]; then
+            echo "[multica-notify] SKIP: token unset"
+            exit 0
+          fi
+          python -m ai_devkit ci multica-notify --forge github --pipeline-status success
       - name: Run conflict radar & tiered serial merge queue
         if: >-
-          github.event_name != 'issue_comment'
+          (github.event_name != 'issue_comment'
+            && !(github.event_name == 'pull_request' && contains(fromJSON('["opened","reopened","converted_to_draft"]'), github.event.action)))
           || (github.event.issue.pull_request != null
               && (startsWith(github.event.comment.body, '/enqueue')
                   || startsWith(github.event.comment.body, '/approve-tier3')

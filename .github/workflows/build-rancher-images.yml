@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       devkit_version:
-        description: "ai-team-devkit semver to bake (e.g. 2.2.0)"
+        description: "ai-team-devkit semver to bake (e.g. 2.2.1)"
         required: true
         type: string
       runner_version:
@@ -15,7 +15,7 @@ on:
       agent_tag:
         description: "Tag suffix for multica-agent-runtime (when build context exists)"
         required: false
-        default: "v5"
+        default: "v6"
         type: string
       push_images:
         description: "Push built images to configured registry"
@@ -104,7 +104,7 @@ jobs:
             -t "${IMAGE_TAG}" \
             "${STAGE}"
           docker run --rm -e "EXPECTED_VER=${DEVKIT_VER}" "${IMAGE_TAG}" \
-            bash -c 'py="$(echo /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3)"; LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -c "import os, ai_devkit, setuptools, wheel; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]"'
+            bash -c 'gh --version && py="$(echo /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3)"; LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -c "import os, ai_devkit, setuptools, wheel; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]"'
       - name: Push image and record digest
         if: env.PUSH_IMAGES == 'true'
         env:

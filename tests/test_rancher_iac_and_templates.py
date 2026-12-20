@@ -66,6 +66,8 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         dockerfile = (REPO_ROOT / "deploy" / "rancher" / "arc" / "Dockerfile.arc-runner").read_text(encoding="utf-8")
         self.assertIn("setuptools wheel build", dockerfile)
         self.assertIn("gitleaks version", dockerfile)
+        self.assertIn("COPY gh /usr/local/bin/gh", dockerfile)
+        self.assertIn("gh --version", dockerfile)
         self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", dockerfile)
 
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
@@ -74,6 +76,41 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         self.assertIsNone(re.search(r"run:.*\$\{\{\s*inputs\.", build_wf, re.S))
         for run_block in re.findall(r"run:\s*\|?\n((?:[ ]{10,}.*\n)+)", build_wf):
             self.assertNotIn("${{ inputs.", run_block)
+
+    def test_v221_backport_templates_relay_and_pr_cadence(self):
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci_tmpl_raw = (REPO_ROOT / "ai_devkit" / "templates" / "github_ci.yml.tmpl").read_text(encoding="utf-8")
+        ci_tmpl = ci_tmpl_raw.format(default_branch="main", github_runner="ubuntu-latest")
+        for text in (ci_yml, ci_tmpl):
+            self.assertIn("github.event.pull_request.draft != true", text)
+        self.assertIn("multica-kb-sync:", ci_tmpl)
+        self.assertIn("python -m ai_devkit kb-sync sync-git", ci_tmpl)
+
+        mq_tmpl_raw = (REPO_ROOT / "ai_devkit" / "templates" / "github_merge_queue.yml.tmpl").read_text(encoding="utf-8")
+        mq_tmpl = mq_tmpl_raw.format(default_branch="main", github_runner="ubuntu-latest")
+        self.assertIn("converted_to_draft", mq_tmpl)
+        self.assertIn("multica-notify --forge github --pipeline-status success", mq_tmpl)
+
+        relay_tmpl_raw = (REPO_ROOT / "ai_devkit" / "templates" / "github_multica_triage_relay.yml.tmpl").read_text(
+            encoding="utf-8"
+        )
+        relay_rendered = relay_tmpl_raw.format(default_branch="main", github_runner="ubuntu-latest")
+        relay_wf = (REPO_ROOT / ".github" / "workflows" / "multica-triage-relay.yml").read_text(encoding="utf-8")
+        self.assertEqual(relay_rendered, relay_wf)
+        self.assertIn("permissions:\n  contents: read", relay_wf)
+        self.assertIn("MULTICA_TRIAGE_WEBHOOK_URL", relay_wf)
+        self.assertIn("%{http_code}", relay_wf)
+        for run_block in re.findall(r"run:\s*\|?\n((?:[ ]{10,}.*\n)+)", relay_wf):
+            self.assertNotIn("${{ github.event.", run_block)
+
+        agents_tmpl = (REPO_ROOT / "ai_devkit" / "templates" / "AGENTS.md.tmpl").read_text(encoding="utf-8")
+        autopilot_skill = (
+            REPO_ROOT / "ai_devkit" / "templates" / "skills" / "ai-autopilot" / "SKILL.md"
+        ).read_text(encoding="utf-8")
+        for text in (agents_tmpl, autopilot_skill):
+            self.assertIn("Tier A", text)
+            self.assertIn("Tier B", text)
+            self.assertIn("Tier C", text)
 
 
 if __name__ == "__main__":
