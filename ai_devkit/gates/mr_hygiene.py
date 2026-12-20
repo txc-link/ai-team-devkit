@@ -171,9 +171,13 @@ def _required_templates(cfg: DevKitConfig, *, in_gitlab_mr: bool, in_github_pr: 
     has_gh = (root / ".github").is_dir()
     if cfg.forge_provider == "dual":
         specs = {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
-    elif cfg.forge_provider == "github" or (in_github_pr and not in_gitlab_mr):
+    elif cfg.forge_provider == "github":
         specs = dict(GITHUB_REQUIRED_TEMPLATES)
-    elif cfg.forge_provider == "gitlab" or in_gitlab_mr:
+    elif cfg.forge_provider == "gitlab":
+        specs = dict(GITLAB_REQUIRED_TEMPLATES)
+    elif in_github_pr and not in_gitlab_mr:
+        specs = dict(GITHUB_REQUIRED_TEMPLATES)
+    elif in_gitlab_mr:
         specs = dict(GITLAB_REQUIRED_TEMPLATES)
     elif has_gh and has_gl:
         specs = {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
@@ -184,8 +188,15 @@ def _required_templates(cfg: DevKitConfig, *, in_gitlab_mr: bool, in_github_pr: 
 
     extra_tpls = cfg.gate_option("mr_hygiene", "required_templates", {})
     if isinstance(extra_tpls, dict):
-        allow_gh = has_gh or in_github_pr or cfg.forge_provider in ("github", "dual")
-        allow_gl = has_gl or in_gitlab_mr or cfg.forge_provider in ("gitlab", "dual")
+        if cfg.forge_provider == "dual":
+            allow_gh, allow_gl = True, True
+        elif cfg.forge_provider == "github":
+            allow_gh, allow_gl = True, has_gl
+        elif cfg.forge_provider == "gitlab":
+            allow_gh, allow_gl = has_gh, True
+        else:
+            allow_gh = has_gh or in_github_pr
+            allow_gl = has_gl or in_gitlab_mr
         for rel, markers in extra_tpls.items():
             rel_s = str(rel).strip()
             if not rel_s:

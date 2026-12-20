@@ -319,10 +319,28 @@ class GatesPr1bTests(unittest.TestCase):
                     ".github/extra.md": ["GH_ONLY"],
                 }
             }
-            ok, msg = mr_hygiene.check(cfg)
+            clean_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k != "CI" and not k.startswith(("GITHUB_", "GITLAB_", "CI_", "AI_DEVKIT_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                ok, msg = mr_hygiene.check(cfg)
             self.assertFalse(ok)
             self.assertIn("custom/tpl.md", msg)
             self.assertNotIn(".github/extra.md", msg)
+
+            with mock.patch.dict(os.environ, {**clean_env, "GITHUB_EVENT_NAME": "pull_request"}, clear=True):
+                ok_gh_env, msg_gh_env = mr_hygiene.check(cfg)
+            self.assertFalse(ok_gh_env)
+            self.assertIn("custom/tpl.md", msg_gh_env)
+            self.assertNotIn(".github/extra.md", msg_gh_env)
+
+            (root / ".github").mkdir()
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                ok_with_gh, msg_with_gh = mr_hygiene.check(cfg)
+            self.assertFalse(ok_with_gh)
+            self.assertIn(".github/extra.md", msg_with_gh)
             self.assertEqual(
                 mr_hygiene.check_ai_diff_budget(
                     ["500\t0\tgenerated/out.py"],
