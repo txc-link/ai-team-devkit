@@ -22,6 +22,7 @@ from ai_devkit.ci.github_merge_queue import (
 )
 from ai_devkit.ci.review_fix_dispatch import (
     build_fix_task_description,
+    dispatch_fix_task,
     extract_previous_dispatch_agents,
     resolve_bot_agent,
 )
@@ -125,9 +126,55 @@ class TestRoutingAndEscalation(unittest.TestCase):
         )
         self.assertIn("<!-- ai-devkit-fix-agent:uni-ai-claude-bot -->", desc)
         prev = extract_previous_dispatch_agents(
-            [{"description": desc, "created_at": now.isoformat()}], "org/repo", 11, now=now,
+            [
+                {"description": desc, "created_at": now.isoformat(), "status": "todo"},
+                {"description": desc.replace("uni-ai-claude-bot", "evil-bot"), "created_at": now.isoformat(), "status": "todo"},
+                {"description": desc.replace("uni-ai-claude-bot", "uni-ai-pi-bot"), "created_at": now.isoformat(), "status": "cancelled"},
+            ],
+            "org/repo", 11, allowed_agents={"uni-ai-claude-bot", "uni-ai-pi-bot"}, now=now,
         )
         self.assertEqual(prev, ["uni-ai-claude-bot"])
+
+    def test_dispatch_round2_escalation_after_timeout_updates_title_and_marker(self) -> None:
+        stale_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=45)).isoformat()
+        fresh_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).isoformat()
+        prior_desc = "<!-- ai-devkit-fix-review:org/repo:7:aaaa1111 -->\n<!-- ai-devkit-fix-agent:uni-ai-codex-worker -->"
+        created_payloads: list[dict] = []
+
+        class _GH:
+            def __init__(self, *_a, **_kw):
+                pass
+            def get_pull_request(self, _n):
+                return {"number": 7, "head": {"sha": "aaaa1111bbbb", "ref": "ai/feat"}, "base": {"ref": "main"}, "labels": [{"name": "ai:fix-review"}]}
+            def list_pr_files(self, _n):
+                return ["src/app.py"]
+            def list_review_threads(self, _n):
+                return [{"id": "t1", "isResolved": False, "path": "src/app.py", "line": 1, "comments": {"nodes": [{"databaseId": 9, "body": "fix"}]}}]
+            def list_issue_comments(self, _n):
+                return []
+            def upsert_pr_comment(self, *_a, **_kw):
+                return "ok"
+            def set_pr_labels(self, *_a, **_kw):
+                return True
+
+        cfg = DevKitConfig(repo_root=Path("."), review_fix_agent="uni-ai-codex-worker", fixing_timeout_minutes=30)
+        with (
+            patch.object(DevKitConfig, "resolve_github_auth", return_value=("https://api.github.com", "org/repo", "tok")),
+            patch.object(DevKitConfig, "resolve_multica_auth", return_value=("http://mc", "ws", "tok")),
+            patch("ai_devkit.ci.review_fix_dispatch.GitHubClient", _GH),
+            patch("ai_devkit.ci.review_fix_dispatch.find_sandbox_agent_id", return_value="agent-id"),
+            patch("ai_devkit.ci.review_fix_dispatch.multica_request", side_effect=lambda *a: created_payloads.append(a[5]) or {"identifier": "UNIA-99"}),
+        ):
+            # Fresh card dedups
+            with patch("ai_devkit.ci.review_fix_dispatch.fetch_all_issues", return_value=[{"status": "in_progress", "created_at": fresh_ts, "description": prior_desc}]):
+                r_dedup = dispatch_fix_task(cfg, forge="github", number=7, mode="review")
+            self.assertEqual(r_dedup["action"], "dedup_existing_multica_card")
+            # Stale card escalates to Round 2 with updated title/marker
+            with patch("ai_devkit.ci.review_fix_dispatch.fetch_all_issues", return_value=[{"status": "in_progress", "created_at": stale_ts, "description": prior_desc}]):
+                r_esc = dispatch_fix_task(cfg, forge="github", number=7, mode="review")
+        self.assertEqual(r_esc["agent"], "uni-ai-claude-bot")
+        self.assertIn("[Fix-review R2]", created_payloads[0]["title"])
+        self.assertIn(":r2 -->", created_payloads[0]["description"])
 
     def test_config_loads_routing_and_watchdog_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -231,11 +278,18 @@ class TestWatchdogAndAntiHoLMQ(unittest.TestCase):
         cli.events[5] = [{"event": "labeled", "label": {"name": FIXING_LABEL}, "created_at": (now - dt.timedelta(minutes=10)).isoformat()}]
         self.assertIsNone(check_fixing_watchdog(cfg, cli, pr, now=now))
 
-        # >=30m unchanged SHA => requeued_round2
+        # >=30m unchanged SHA in dry_run does NOT mutate pr['labels']
         cli.events[5] = [{"event": "labeled", "label": {"name": FIXING_LABEL}, "created_at": (now - dt.timedelta(minutes=35)).isoformat()}]
+        r_dry = check_fixing_watchdog(cfg, cli, pr, dry_run=True, now=now)
+        self.assertEqual(r_dry["action"], "requeued_round2")
+        self.assertEqual(pr["labels"], [FIXING_LABEL])
+
+        # >=30m unchanged SHA => requeued_round2 and syncs pr['labels'] in place
         r1 = check_fixing_watchdog(cfg, cli, pr, now=now)
         self.assertEqual(r1["action"], "requeued_round2")
         self.assertEqual(cli.label_calls[-1], (5, FIX_REVIEW_LABEL, FIXING_LABEL))
+        self.assertEqual(pr["labels"], [FIX_REVIEW_LABEL])
+        pr["labels"] = [FIXING_LABEL]
 
         # 2nd timeout on same SHA => escalated_fix_failed
         cli.comments[5] = [{"body": f"<!-- {WATCHDOG_MARKER_PREFIX}:5:aaaa1111 -->"}]
@@ -244,6 +298,7 @@ class TestWatchdogAndAntiHoLMQ(unittest.TestCase):
         self.assertEqual(cli.label_calls[-1], (5, FIX_FAILED_LABEL, FIXING_LABEL))
 
         # Pushed new SHA => cleared_after_push
+        pr["labels"] = [FIXING_LABEL]
         cli.comments[5] = [{"body": "<!-- ai-devkit-fix-dispatch:5:00001111 -->"}]
         r3 = check_fixing_watchdog(cfg, cli, pr, now=now)
         self.assertEqual(r3["action"], "cleared_after_push")

@@ -278,14 +278,11 @@ class GitHubClient:
                 self.last_rate_limit[key] = int(val)
 
     def _rate_limit_wait(self, exc: urllib.error.HTTPError, attempt: int) -> float | None:
-        if exc.code not in (403, 429):
+        hdrs = exc.headers or {}
+        ra, rem, rst = str(hdrs.get("Retry-After") or "").strip(), str(hdrs.get("X-RateLimit-Remaining") or "").strip(), str(hdrs.get("X-RateLimit-Reset") or "").strip()
+        if exc.code not in (403, 429) or (exc.code == 403 and not ra and rem != "0"):
             return None
-        retry_after = str((exc.headers or {}).get("Retry-After") or "").strip()
-        remaining = str((exc.headers or {}).get("X-RateLimit-Remaining") or "").strip()
-        reset = str((exc.headers or {}).get("X-RateLimit-Reset") or "").strip()
-        if exc.code == 403 and not retry_after and remaining != "0":
-            return None
-        wait = float(retry_after) if retry_after.isdigit() else (float(max(1, int(reset) - int(time.time()))) if reset.isdigit() else float(2 ** attempt))
+        wait = float(ra) if ra.isdigit() else (float(max(1, int(rst) - int(time.time()))) if rst.isdigit() else float(2 ** attempt))
         return min(max(0.0, wait), self._max_backoff_s)
 
     def _headers(self, *, accept: str = "application/vnd.github+json", content_type: str = "") -> dict[str, str]:
@@ -327,8 +324,7 @@ class GitHubClient:
         return proc.stdout
 
     def _open_response(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> tuple[bytes, Any]:
-        refreshed = False
-        rl_retries = 0
+        refreshed, rl_retries = False, 0
         for _ in range(4):
             try:
                 with self._opener.open(make_req(), timeout=timeout) as resp:
@@ -338,8 +334,7 @@ class GitHubClient:
             except urllib.error.HTTPError as exc:
                 self._record_rate_limit(exc.headers)
                 if exc.code == 401 and not refreshed and self._token_provider is not None:
-                    self.token = self._token_provider().strip()
-                    refreshed = True
+                    self.token, refreshed = self._token_provider().strip(), True
                     continue
                 wait = self._rate_limit_wait(exc, rl_retries) if rl_retries < 2 else None
                 if wait is not None:
@@ -350,21 +345,18 @@ class GitHubClient:
         raise RuntimeError("GitHub request retry exhausted")
 
     def _open_with_refresh(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> bytes:
-        data, _ = self._open_response(make_req, timeout)
-        return data
+        return self._open_response(make_req, timeout)[0]
 
     def req_conditional(self, path: str, params: dict[str, Any] | None = None) -> tuple[Any, bool]:
         if not self.token:
             return self.req("GET", path, params=params), False
         url = self._build_url(path, params)
         cached = self._etag_cache.get(url)
-        def _make_req() -> urllib.request.Request:
-            hdrs = self._headers()
-            if isinstance(cached, dict) and cached.get("etag"):
-                hdrs["If-None-Match"] = str(cached["etag"])
-            return urllib.request.Request(url, method="GET", headers=hdrs)
         try:
-            raw_bytes, hdrs = self._open_response(_make_req, timeout=25)
+            raw_bytes, hdrs = self._open_response(
+                lambda: urllib.request.Request(url, method="GET", headers={**self._headers(), **({"If-None-Match": str(cached["etag"])} if isinstance(cached, dict) and cached.get("etag") else {})}),
+                timeout=25,
+            )
         except urllib.error.HTTPError as exc:
             if exc.code == 304 and isinstance(cached, dict) and "body" in cached:
                 return cached["body"], True

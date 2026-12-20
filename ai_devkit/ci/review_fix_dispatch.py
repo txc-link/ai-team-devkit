@@ -38,60 +38,50 @@ def bot_author_model(agent_name: str) -> str:
     return "codex"
 
 
+def _is_card_fresh(item: dict[str, Any], needle: str, cutoff: dt.datetime) -> bool:
+    if str(item.get("status") or "").lower() in ("done", "cancelled") or needle not in str(item.get("description") or ""):
+        return False
+    try:
+        ts = dt.datetime.fromisoformat(str(item.get("created_at") or item.get("createdAt") or "").replace("Z", "+00:00"))
+        return (ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts) >= cutoff
+    except ValueError:
+        return True
+
+
 def _matches_routing_rule(rule: Mapping[str, Any], *, changed_files: list[str], tier: str, mode: str, labels_low: set[str]) -> bool:
     if not isinstance(rule, Mapping) or not str(rule.get("agent") or "").strip():
         return False
-    r_mode = str(rule.get("mode") or "").strip().lower()
-    if r_mode and r_mode != mode.lower():
-        return False
-    r_tier = str(rule.get("tier") or "").strip().lower()
-    if r_tier and r_tier != tier.lower():
+    r_mode, r_tier = str(rule.get("mode") or "").strip().lower(), str(rule.get("tier") or "").strip().lower()
+    if (r_mode and r_mode != mode.lower()) or (r_tier and r_tier != tier.lower()):
         return False
     r_labels = [str(x).strip().lower() for x in (rule.get("labels") or []) if str(x).strip()]
     if r_labels and not any(lb in labels_low for lb in r_labels):
         return False
     r_paths = [str(x).strip() for x in (rule.get("paths") or []) if str(x).strip()]
-    if r_paths:
-        if not changed_files:
-            return False
-        if not any(fp.startswith(pat) or fnmatch.fnmatch(fp, pat) for fp in changed_files for pat in r_paths):
-            return False
+    if r_paths and not any(fp.startswith(p) or fnmatch.fnmatch(fp, p) for fp in changed_files for p in r_paths):
+        return False
     return bool(r_mode or r_tier or r_labels or r_paths)
 
 
 def resolve_bot_agent(
-    labels: list[str],
-    default_agent: str,
-    routing: Mapping[str, str] | None = None,
-    *,
-    changed_files: list[str] | None = None,
-    tier: str = "",
-    mode: str = "",
-    routing_rules: list[dict[str, Any]] | None = None,
-    previous_agents: list[str] | None = None,
+    labels: list[str], default_agent: str, routing: Mapping[str, str] | None = None, *,
+    changed_files: list[str] | None = None, tier: str = "", mode: str = "",
+    routing_rules: list[dict[str, Any]] | None = None, previous_agents: list[str] | None = None,
     escalation_order: tuple[str, ...] | list[str] | None = None,
 ) -> str:
     low = {str(lb or "").strip().lower() for lb in labels}
-    table = dict(DEFAULT_BOT_ROUTING)
-    if routing:
-        for k, v in routing.items():
-            kl, vs = str(k or "").strip().lower(), str(v or "").strip()
-            if kl and vs:
-                table[kl] = vs
+    table = {**DEFAULT_BOT_ROUTING, **{str(k).strip().lower(): str(v).strip() for k, v in (routing or {}).items() if str(k).strip() and str(v).strip()}}
     for label_name, bot_name in table.items():
         if label_name in low:
             return bot_name
-    selected = default_agent
-    for rule in routing_rules or ():
-        if _matches_routing_rule(rule, changed_files=changed_files or [], tier=tier, mode=mode, labels_low=low):
-            selected = str(rule["agent"]).strip()
-            break
+    selected = next(
+        (str(r["agent"]).strip() for r in (routing_rules or ()) if _matches_routing_rule(r, changed_files=changed_files or [], tier=tier, mode=mode, labels_low=low)),
+        default_agent,
+    )
     prev = [str(a).strip() for a in (previous_agents or []) if str(a).strip()]
     if prev and selected in prev:
         order = tuple(str(a).strip() for a in (escalation_order or DEFAULT_BOT_ESCALATION_ORDER) if str(a).strip())
-        for cand in order:
-            if cand not in prev:
-                return cand
+        return next((c for c in order if c not in prev), selected)
     return selected
 
 
@@ -101,17 +91,20 @@ def extract_previous_dispatch_agents(
     item_num: str | int,
     *,
     marker_prefix: str = "",
+    allowed_agents: set[str] | None = None,
     now: dt.datetime | None = None,
 ) -> list[str]:
-    """Return agents already dispatched for `(project_id, item_num)` inside the rolling 24h window."""
+    """Return trusted agents dispatched for `(project_id, item_num)` within 24h (skips cancelled)."""
     prefix = marker_prefix or FIX_MARKER_PREFIX
     item_prefix = f"<!-- {prefix}:{project_id}:{item_num}:"
     cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=24)
     seen: list[str] = []
     for it in issues if isinstance(issues, list) else []:
-        if not isinstance(it, dict) or item_prefix not in str(it.get("description") or ""):
+        if not isinstance(it, dict) or str(it.get("status") or "").lower() == "cancelled":
             continue
         desc = str(it.get("description") or "")
+        if item_prefix not in desc:
+            continue
         try:
             ts = dt.datetime.fromisoformat(str(it.get("created_at") or it.get("createdAt") or "").replace("Z", "+00:00"))
             if (ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts) < cutoff:
@@ -119,7 +112,7 @@ def extract_previous_dispatch_agents(
         except ValueError:
             continue
         m = FIX_AGENT_MARKER_RE.search(desc)
-        if m and m.group(1) not in seen:
+        if m and (allowed_agents is None or m.group(1) in allowed_agents) and m.group(1) not in seen:
             seen.append(m.group(1))
     return seen
 
@@ -391,56 +384,49 @@ def dispatch_fix_task(
 
     trigger_label = FIX_CONFLICT_LABEL if eff_mode == "conflict" else FIX_REVIEW_LABEL
     marker = fix_review_marker(project_id, number, sha, mode=eff_mode)
-    desc = build_fix_task_description(
-        marker=marker,
-        ref_label=ref_label,
-        source_branch=src_br,
-        target_branch=tgt_br,
-        mode=eff_mode,
-        unresolved=unresolved,
-        cockpit_p1s=cockpit_p1s,
-        forge=eff_forge,
-        project_id=project_id,
-        number=number,
-        agent_name=agent_name,
-    )
+    eff_marker, round_num, escalated_from = marker, 1, ""
     title = f"[Fix-{eff_mode}] {ref_label}: {src_br} ({sha[:8]})"
     if dry_run:
         return {"ok": True, "dry_run": True, "title": title, "marker": marker, "agent": agent_name, "mode": eff_mode, "unresolved": len(unresolved)}
 
+    def _mk_desc() -> str:
+        return build_fix_task_description(
+            marker=eff_marker, ref_label=ref_label, source_branch=src_br, target_branch=tgt_br,
+            mode=eff_mode, unresolved=unresolved, cockpit_p1s=cockpit_p1s, forge=eff_forge,
+            project_id=project_id, number=number, agent_name=agent_name,
+            round_num=round_num, escalated_from=escalated_from,
+        )
+
     if mc_url and mc_ws and mc_tok:
         issues = fetch_all_issues(mc_url, mc_tok, mc_ws)
-        if any(str(it.get("status") or "").lower() not in ("done", "cancelled") and marker in str(it.get("description") or "") for it in issues):
+        now = dt.datetime.now(dt.timezone.utc)
+        stale_cutoff = now - dt.timedelta(minutes=max(1, int(getattr(cfg, "fixing_timeout_minutes", 30) or 30)))
+        if any(_is_card_fresh(it, marker, stale_cutoff) for it in issues):
             if gh is not None:
                 _swap_github_trigger_label(gh, number, pr_labels, trigger_label)
             return {"ok": True, "action": "dedup_existing_multica_card", "marker": marker}
-        allowed, cb_reason = check_dispatch_circuit_breaker(
-            issues, project_id, number, marker_prefix=cfg.fix_marker_prefix
-        )
+        allowed, cb_reason = check_dispatch_circuit_breaker(issues, project_id, number, marker_prefix=cfg.fix_marker_prefix, now=now)
         if not allowed:
             if gh is not None:
                 _post_github_rate_limit_comment(gh, number, cb_reason)
             return {"ok": False, "action": "blocked", "reason": cb_reason}
-        prev_agents = extract_previous_dispatch_agents(issues, project_id, number, marker_prefix=cfg.fix_marker_prefix)
-        escalated_from = ""
+        esc_order = getattr(cfg, "review_bot_escalation_order", None)
+        allowed_agents = {default_agent, *DEFAULT_BOT_ROUTING.values(), *DEFAULT_BOT_ESCALATION_ORDER, *(esc_order or ()), *((getattr(cfg, "review_bot_routing", None) or {}).values())}
+        prev_agents = extract_previous_dispatch_agents(issues, project_id, number, marker_prefix=cfg.fix_marker_prefix, allowed_agents=allowed_agents, now=now)
         if prev_agents:
             nxt_agent = resolve_bot_agent(
                 pr_labels, default_agent, getattr(cfg, "review_bot_routing", None),
                 changed_files=changed_files, tier=pr_tier, mode=eff_mode,
                 routing_rules=getattr(cfg, "review_bot_routing_rules", None),
-                previous_agents=prev_agents,
-                escalation_order=getattr(cfg, "review_bot_escalation_order", None),
+                previous_agents=prev_agents, escalation_order=esc_order,
             )
             if nxt_agent != agent_name:
-                escalated_from = prev_agents[-1]
-                agent_name = nxt_agent
-                desc = build_fix_task_description(
-                    marker=marker, ref_label=ref_label, source_branch=src_br, target_branch=tgt_br,
-                    mode=eff_mode, unresolved=unresolved, cockpit_p1s=cockpit_p1s, forge=eff_forge,
-                    project_id=project_id, number=number, agent_name=agent_name,
-                    round_num=len(prev_agents) + 1, escalated_from=escalated_from,
-                )
-        payload: dict[str, Any] = {"title": title, "description": desc, "status": "todo", "priority": "high"}
+                escalated_from, agent_name, round_num = prev_agents[-1], nxt_agent, len(prev_agents) + 1
+                eff_marker = marker.replace(" -->", f":r{round_num} -->")
+                title = f"[Fix-{eff_mode} R{round_num}] {ref_label}: {src_br} ({sha[:8]})"
+                if any(_is_card_fresh(it, eff_marker, stale_cutoff) for it in issues):
+                    return {"ok": True, "action": "dedup_existing_multica_card", "marker": eff_marker}
+        payload: dict[str, Any] = {"title": title, "description": _mk_desc(), "status": "todo", "priority": "high"}
         agent_id = find_sandbox_agent_id(mc_url, mc_tok, mc_ws, agent_name)
         if agent_id:
             payload["assignee_id"] = agent_id
@@ -461,7 +447,7 @@ def dispatch_fix_task(
         return {"ok": True, "action": "created_multica_card", "agent": agent_name, "id": created.get("id") if isinstance(created, dict) else None}
 
     if eff_forge == "github" and gh is not None:
-        issue = gh.create_or_find_issue(title=title, body=desc, labels=["agent-ready", trigger_label], dedup_marker=marker)
+        issue = gh.create_or_find_issue(title=title, body=_mk_desc(), labels=["agent-ready", trigger_label], dedup_marker=eff_marker)
         return {"ok": True, "action": f"github_issue_{issue.get('action')}", "issue": issue}
 
     return {"ok": False, "skipped": True, "reason": "No Multica token configured for GitLab fix dispatch"}

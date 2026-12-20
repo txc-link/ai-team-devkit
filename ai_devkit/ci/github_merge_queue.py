@@ -263,7 +263,7 @@ def process_github_queue(
             continue
         if waiting_head is not None:
             file_set = set(files)
-            if decision != "merge" or not file_set or not file_set.isdisjoint(blocked_files):
+            if decision != "merge" or not file_set or not blocked_files or not file_set.isdisjoint(blocked_files):
                 blocked_files.update(file_set)
                 bypassed_prs.append(num)
                 continue
@@ -321,30 +321,28 @@ def process_github_queue(
     return {"queue_length": 0, "action": "idle", "detail": "All candidate PRs skipped by safety rules"}
 
 
+def _parse_iso_utc(raw: str) -> dt.datetime | None:
+    try:
+        ts = dt.datetime.fromisoformat(str(raw or "").replace("Z", "+00:00"))
+        return ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts
+    except ValueError:
+        return None
+
+
 def check_fixing_watchdog(
-    cfg: DevKitConfig,
-    client: GitHubClient,
-    pr: dict[str, Any],
-    *,
-    dry_run: bool = False,
-    now: dt.datetime | None = None,
+    cfg: DevKitConfig, client: GitHubClient, pr: dict[str, Any], *, dry_run: bool = False, now: dt.datetime | None = None
 ) -> dict[str, Any] | None:
     """Recover stale `ai:fixing` PRs after `cfg.fixing_timeout_minutes`."""
-    labels_low = {lb.lower() for lb in pr["labels"]}
-    if FIXING_LABEL not in labels_low:
+    if FIXING_LABEL not in {lb.lower() for lb in pr["labels"]}:
         return None
-    num = int(pr["number"])
-    sha8 = str(pr.get("sha") or "")[:8]
-    cur_now = now or dt.datetime.now(dt.timezone.utc)
+    num, sha8, cur_now = int(pr["number"]), str(pr.get("sha") or "")[:8], now or dt.datetime.now(dt.timezone.utc)
     timeout_m = max(1, int(getattr(cfg, "fixing_timeout_minutes", 30) or 30))
-    labeled_at: dt.datetime | None = None
-    for ev in client.list_issue_events(num):
-        if str(ev.get("event") or "").lower() == "labeled" and str(((ev.get("label") or {}).get("name")) or "").lower() == FIXING_LABEL:
-            try:
-                ts = dt.datetime.fromisoformat(str(ev.get("created_at") or "").replace("Z", "+00:00"))
-                labeled_at = ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts
-            except ValueError:
-                pass
+    ev_ts = [
+        _parse_iso_utc(ev.get("created_at", ""))
+        for ev in client.list_issue_events(num)
+        if str(ev.get("event") or "").lower() == "labeled" and str(((ev.get("label") or {}).get("name")) or "").lower() == FIXING_LABEL
+    ]
+    labeled_at = next((t for t in reversed(ev_ts) if t is not None), None)
     if labeled_at is None or (cur_now - labeled_at) < dt.timedelta(minutes=timeout_m):
         return None
     comments = client.list_issue_comments(num)
@@ -360,6 +358,10 @@ def check_fixing_watchdog(
         action, msg = "requeued_round2", f"{wd_marker}\n⏱️ Watchdog 检测到 `{FIXING_LABEL}` 超时（>{timeout_m}m，SHA `{sha8}` 未推进），已释放并重挂 `{add_lbl}` 触发跨 Bot 第 2 轮升级。"
     if not dry_run:
         client.set_pr_labels(num, current_labels=pr["labels"], add=add_lbl, remove=FIXING_LABEL)
+        nxt = [lb for lb in pr["labels"] if lb.lower() != FIXING_LABEL]
+        if add_lbl and add_lbl.lower() not in {lb.lower() for lb in nxt}:
+            nxt.append(add_lbl)
+        pr["labels"] = nxt
         client.upsert_pr_comment(num, wd_marker, msg)
     return {"pr": num, "action": action, "sha": sha8, "elapsed_minutes": round((cur_now - labeled_at).total_seconds() / 60.0, 1)}
 
@@ -401,7 +403,7 @@ def run_github_health_radar(
         wd = check_fixing_watchdog(cfg, client, pr, dry_run=dry_run)
         if wd is not None:
             watchdog_recovered.append(wd)
-            labels_low = {lb.lower() for lb in pr["labels"]} if dry_run else (labels_low - {FIXING_LABEL})
+            labels_low = {lb.lower() for lb in pr["labels"]}
         if pr["has_conflicts"]:
             conflicts_flagged.append(num)
             tgt = pr["target_branch"]
