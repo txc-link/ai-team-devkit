@@ -35,5 +35,46 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
                 self.assertIsNone(pat.search(txt), f"{fp} matched forbidden pattern {name}")
 
 
+    def test_workflows_and_templates_supply_chain_hardening(self):
+        expected_sha = "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+        ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        ci_tmpl_raw = (REPO_ROOT / "ai_devkit" / "templates" / "github_ci.yml.tmpl").read_text(encoding="utf-8")
+        ci_tmpl = ci_tmpl_raw.format(default_branch="main", github_runner="ubuntu-latest")
+        for text in (ci_yml, ci_tmpl):
+            self.assertIn(expected_sha, text)
+            self.assertIn("sha256sum -c -", text)
+            self.assertIn("failure|cancelled|timed_out", text)
+            self.assertNotIn("--forge support pending PR #7", text)
+        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", ci_tmpl)
+        self.assertEqual(ci_tmpl.count("head.repo.full_name == github.repository"), 2)
+
+        rel_yml = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", rel_yml)
+        self.assertIn("permissions:\n      contents: write", rel_yml)
+        self.assertIn("setuptools wheel", rel_yml)
+        self.assertIn("devkit-release-smoke", rel_yml)
+        self.assertIn("SHA256SUMS.txt", rel_yml)
+
+        mq_yml = (REPO_ROOT / ".github" / "workflows" / "pr-merge-queue-and-radar.yml").read_text(encoding="utf-8")
+        mq_tmpl_raw = (REPO_ROOT / "ai_devkit" / "templates" / "github_merge_queue.yml.tmpl").read_text(encoding="utf-8")
+        mq_tmpl = mq_tmpl_raw.format(default_branch="main", github_runner="ubuntu-latest")
+        for text in (mq_yml, mq_tmpl):
+            self.assertIn('"ai:fix-failed"', text)
+            self.assertIn("github.event.action == 'labeled'", text)
+            self.assertNotIn("--help 2>&1 | grep -q -- '--no-dispatch-fixes'", text)
+
+        dockerfile = (REPO_ROOT / "deploy" / "rancher" / "arc" / "Dockerfile.arc-runner").read_text(encoding="utf-8")
+        self.assertIn("setuptools wheel build", dockerfile)
+        self.assertIn("gitleaks version", dockerfile)
+        self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", dockerfile)
+
+        build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", build_wf)
+        self.assertNotIn("sleepnow.top", build_wf)
+        self.assertIsNone(re.search(r"run:.*\$\{\{\s*inputs\.", build_wf, re.S))
+        for run_block in re.findall(r"run:\s*\|?\n((?:[ ]{10,}.*\n)+)", build_wf):
+            self.assertNotIn("${{ inputs.", run_block)
+
+
 if __name__ == "__main__":
     unittest.main()
