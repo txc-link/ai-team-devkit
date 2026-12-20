@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
 import os
 from pathlib import Path
 import sys
 from typing import Any, Callable
 
-from ..forge.env import resolve_change_context
+from ..forge.env import append_github_step_summary, resolve_change_context
 from ..forge.github import GitHubClient
 from . import (
     autofix,
@@ -40,7 +41,14 @@ def register_ci_subcommands(
             raw = os.environ.get("CI_MERGE_REQUEST_IID") or os.environ.get("GITHUB_PR_NUMBER") or ""
             mr_iid = int(raw) if raw.isdigit() else None
         cockpit, meta = mr_review.run_mr_review(
-            cfg, base_ref=args.base_ref, mr_iid=mr_iid, post_comment=args.post, forge=args.forge
+            cfg,
+            base_ref=args.base_ref,
+            mr_iid=mr_iid,
+            post_comment=(args.post and not args.dry_run),
+            forge=args.forge,
+            no_inline=args.no_inline,
+            artifact_path=args.output,
+            write_artifact=bool(args.output or not args.dry_run),
         )
         if args.out:
             out_path = Path(args.out)
@@ -49,11 +57,12 @@ def register_ci_subcommands(
         print(cockpit)
         if args.json_meta:
             print(json.dumps(meta, indent=2, ensure_ascii=False), file=sys.stderr)
+        if args.fail_on_p1 and int(meta.get("p1_count") or 0) > 0:
+            return 2
         return 0
 
     def _cmd_multica_notify(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
-        forge = args.forge
         mr_iid = args.mr_iid if args.mr_iid is not None else args.pr
         if mr_iid is None:
             raw = os.environ.get("CI_MERGE_REQUEST_IID") or os.environ.get("GITHUB_PR_NUMBER") or ""
@@ -69,7 +78,7 @@ def register_ci_subcommands(
         )
         res = multica_notify.sync_ci_event_to_multica(
             cfg,
-            forge=forge,
+            forge=args.forge,
             mr_iid=mr_iid,
             pr_number=args.pr,
             mr_title=title,
@@ -81,6 +90,9 @@ def register_ci_subcommands(
             pipeline_status=args.pipeline_status,
             is_draft=args.draft or title.lower().startswith(("draft:", "wip:")),
             is_default_branch_merge=args.default_merge or (not mr_iid and src_branch == cfg.default_branch),
+            work_item_override=args.work_item,
+            mode=args.mode,
+            auto_mirror=not args.no_auto_mirror,
             dry_run=args.dry_run,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -89,22 +101,22 @@ def register_ci_subcommands(
     def _cmd_merge_queue(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
         forge = cfg.detect_forge(explicit="" if args.forge == "auto" else args.forge)
+        disable_dispatch = args.no_dispatch_fixes or (
+            os.environ.get("AI_DEVKIT_EXTERNAL_RADAR_DISPATCH", "").strip() == "1"
+        )
         if forge == "github":
             api_url, repo, tok = cfg.resolve_github_auth()
-            gh = GitHubClient(args.repo_slug or repo, tok, api_url=api_url)
+            gh = GitHubClient(args.repo_slug or repo, tok, api_url=args.api_url or api_url)
             if args.slash_command:
                 out = github_merge_queue.handle_slash_command(gh, args.pr, args.slash_command, args.actor, dry_run=args.dry_run)
             else:
-                out = {}
+                out: dict[str, Any] = {}
                 if not args.radar_only:
                     out["queue"] = github_merge_queue.process_github_queue(
                         cfg, gh, label=args.label, accept_upvotes=not args.no_upvotes,
                         auto_tier1=args.auto_tier1, dry_run=args.dry_run, merge_method=args.merge_method,
                     )
                 if not args.queue_only:
-                    disable_dispatch = args.no_dispatch_fixes or (
-                        os.environ.get("AI_DEVKIT_EXTERNAL_RADAR_DISPATCH", "").strip() == "1"
-                    )
                     out["radar"] = github_merge_queue.run_github_health_radar(
                         cfg,
                         gh,
@@ -116,10 +128,50 @@ def register_ci_subcommands(
                     )
             print(json.dumps(out, indent=2, ensure_ascii=False))
             return 0
+        gl_dispatch = (
+            None
+            if disable_dispatch
+            else (
+                lambda iid, mode: review_fix_dispatch.dispatch_fix_task(
+                    cfg, forge="gitlab", number=iid, mode=mode, api_url=args.api_url, project_id=args.project_id
+                )
+            )
+        )
         if args.watch or args.daemon:
-            merge_queue.watch_merge_queue(cfg, poll_seconds=args.poll_seconds, auto_tier1=args.auto_tier1, accept_upvotes=not args.no_upvotes, dry_run=args.dry_run)
+            merge_queue.watch_merge_queue(
+                cfg,
+                label=args.label,
+                api_url=args.api_url,
+                project_id=args.project_id,
+                poll_seconds=args.poll_seconds,
+                auto_tier1=args.auto_tier1,
+                accept_upvotes=not args.no_upvotes,
+                radar_only=args.radar_only,
+                queue_only=args.queue_only,
+                fix_dispatcher_fn=gl_dispatch,
+                dry_run=args.dry_run,
+            )
             return 0
-        res = merge_queue.process_gitlab_queue(cfg, label=args.label, auto_tier1=args.auto_tier1, accept_upvotes=not args.no_upvotes, dry_run=args.dry_run)
+        if args.radar_only or args.queue_only:
+            out = {}
+            if not args.radar_only:
+                out["queue"] = merge_queue.process_gitlab_queue(
+                    cfg, label=args.label, auto_tier1=args.auto_tier1, accept_upvotes=not args.no_upvotes,
+                    api_url=args.api_url, project_id=args.project_id, dry_run=args.dry_run,
+                )
+            if not args.queue_only:
+                api, proj, tok = merge_queue._resolve_mq_gitlab_auth(cfg, api_url=args.api_url, project_id=args.project_id)
+                client = merge_queue.GitLabMergeQueueClient(api, tok)
+                out["radar"] = health_radar.run_health_radar_tick(
+                    cfg, client, proj, state=health_radar.RadarState(),
+                    fetch_files_fn=merge_queue._fetch_mr_changes_cached, fix_dispatcher_fn=gl_dispatch, dry_run=args.dry_run,
+                )
+            print(json.dumps(out, indent=2, ensure_ascii=False))
+            return 0
+        res = merge_queue.process_gitlab_queue(
+            cfg, label=args.label, auto_tier1=args.auto_tier1, accept_upvotes=not args.no_upvotes,
+            api_url=args.api_url, project_id=args.project_id, dry_run=args.dry_run,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
@@ -132,22 +184,49 @@ def register_ci_subcommands(
     def _cmd_health_radar(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
         forge = cfg.detect_forge(explicit="" if args.forge == "auto" else args.forge)
+        disable_dispatch = args.no_dispatch_fixes or (
+            os.environ.get("AI_DEVKIT_EXTERNAL_RADAR_DISPATCH", "").strip() == "1"
+        )
         if forge == "github":
             api_url, repo, tok = cfg.resolve_github_auth()
-            gh = GitHubClient(args.repo_slug or repo, tok, api_url=api_url)
-            res = github_merge_queue.run_github_health_radar(cfg, gh, dry_run=args.dry_run)
+            gh = GitHubClient(args.repo_slug or repo, tok, api_url=args.api_url or api_url)
+            res = github_merge_queue.run_github_health_radar(
+                cfg,
+                gh,
+                dry_run=args.dry_run,
+                dispatch_fixes=not disable_dispatch,
+                fix_dispatcher_fn=None
+                if disable_dispatch
+                else (lambda num, mode: review_fix_dispatch.dispatch_fix_task(cfg, forge="github", number=num, mode=mode)),
+            )
         else:
-            api, proj, tok = cfg.resolve_gitlab_auth()
+            api, proj, tok = merge_queue._resolve_mq_gitlab_auth(cfg, api_url=args.api_url, project_id=args.project_id)
             client = merge_queue.GitLabMergeQueueClient(api, tok)
+            gl_dispatch = (
+                None
+                if disable_dispatch
+                else (
+                    lambda iid, mode: review_fix_dispatch.dispatch_fix_task(
+                        cfg, forge="gitlab", number=iid, mode=mode, api_url=args.api_url, project_id=args.project_id
+                    )
+                )
+            )
             res = health_radar.run_health_radar_tick(
-                cfg, client, proj, state=health_radar.RadarState(), fetch_files_fn=merge_queue._fetch_mr_changes_cached, dry_run=args.dry_run
+                cfg, client, proj, state=health_radar.RadarState(),
+                fetch_files_fn=merge_queue._fetch_mr_changes_cached, fix_dispatcher_fn=gl_dispatch, dry_run=args.dry_run,
             )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
     def _cmd_overlap_notify(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
-        print(json.dumps(overlap_notifier.run_overlap_notify(cfg, forge=args.forge, number=args.number, review_json=args.review_json, dry_run=args.dry_run), indent=2, ensure_ascii=False))
+        cfg_run = dataclasses.replace(
+            cfg,
+            github_repo=args.repo_slug or cfg.github_repo,
+            gitlab_api_url=args.api_url or cfg.gitlab_api_url,
+            gitlab_project_id=args.project_id or cfg.gitlab_project_id,
+        )
+        print(json.dumps(overlap_notifier.run_overlap_notify(cfg_run, forge=args.forge, number=args.number, review_json=args.review_json, dry_run=args.dry_run), indent=2, ensure_ascii=False))
         return 0
 
     def _cmd_rebase_reuse(args: argparse.Namespace) -> int:
@@ -156,16 +235,42 @@ def register_ci_subcommands(
             ok, msg = rebase_reuse.check_job_reusable(cfg.repo_root, Path(args.plan_file), args.check, Path(args.output) if args.output else None)
             print(f"[rebase-reuse] {msg}")
             return 0 if ok else 1
+        if args.emit_verdict:
+            if not args.output:
+                print("[rebase-reuse] ERROR: --output is required with --emit-verdict", file=sys.stderr)
+                return 2
+            res = rebase_reuse.emit_job_verdict(
+                cfg.repo_root,
+                Path(args.plan_file),
+                args.emit_verdict,
+                Path(args.output),
+                base_ref=args.base,
+                project_id=args.project_id or args.repo_slug,
+                mr_iid=args.mr,
+            )
+            print(json.dumps(res, indent=2, ensure_ascii=False))
+            return 0
         ctx = resolve_change_context(repo_root=cfg.repo_root, explicit_forge="" if args.forge == "auto" else args.forge, env_prefix=cfg.env_prefix)
         gh_client = None
         if ctx["forge"] == "github":
             api, repo, tok = cfg.resolve_github_auth()
-            if repo and tok:
-                gh_client = GitHubClient(repo, tok, api_url=api)
+            eff_repo = args.repo_slug or repo
+            if eff_repo and tok:
+                gh_client = GitHubClient(eff_repo, tok, api_url=args.api_url or api)
+            eff_proj = args.repo_slug or ctx["repo"] or repo
+        else:
+            eff_proj = args.project_id or cfg.resolve_gitlab_auth()[1]
         plan = rebase_reuse.plan_rebase_reuse(
-            cfg, base_ref=args.base or ctx["base_sha"], forge=ctx["forge"], github_client=gh_client,
-            project_id=ctx["repo"] if ctx["forge"] == "github" else cfg.gitlab_project_id,
-            mr_iid=ctx["number"], source_branch=ctx["source_branch"], labels=ctx["labels"], is_draft=bool(ctx["draft"]),
+            cfg,
+            base_ref=args.base or ctx["base_sha"],
+            forge=ctx["forge"],
+            github_client=gh_client,
+            project_id=eff_proj,
+            mr_iid=args.mr or ctx["number"],
+            source_branch=ctx["source_branch"],
+            labels=ctx["labels"],
+            is_draft=bool(ctx["draft"]),
+            api_url=args.api_url,
         )
         if args.output:
             out_p = Path(args.output)
@@ -177,15 +282,38 @@ def register_ci_subcommands(
     def _cmd_diagnose(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
         res = failure_diagnoser.run_diagnose_and_post(
-            cfg, forge=args.forge, number=args.number, run_id=args.run_id,
-            verdict=args.verdict, pipeline_url=args.pipeline_url, dry_run=args.dry_run,
+            cfg,
+            forge=args.forge,
+            number=args.number,
+            run_id=args.run_id,
+            verdict=args.verdict,
+            pipeline_url=args.pipeline_url,
+            repo_slug=args.repo_slug,
+            project_id=args.project_id,
+            api_url=args.api_url,
+            only_if_exists_on_pass=not args.always_post,
+            dry_run=args.dry_run,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
     def _cmd_fix_dispatch(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
-        res = review_fix_dispatch.dispatch_fix_task(cfg, forge=args.forge, number=args.number, mode=args.mode, dry_run=args.dry_run)
+        num = str(args.number or os.environ.get("CI_MERGE_REQUEST_IID") or os.environ.get("GITHUB_PR_NUMBER") or "").strip().lstrip("#!")
+        if not num:
+            print("[fix-dispatch] ERROR: --number / --mr / --pr is required", file=sys.stderr)
+            return 2
+        res = review_fix_dispatch.dispatch_fix_task(
+            cfg,
+            forge=args.forge,
+            number=num,
+            mode=args.mode,
+            agent_override=args.agent,
+            api_url=args.api_url,
+            project_id=args.project_id,
+            repo_slug=args.repo_slug,
+            dry_run=args.dry_run,
+        )
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
@@ -212,15 +340,51 @@ def register_ci_subcommands(
         return autofix.generate_patch(cfg, patch_out=Path(args.patch_out), report_out=Path(args.report_out))
 
     def _cmd_entropy_gc(args: argparse.Namespace) -> int:
-        print(json.dumps(entropy_gc.plan_next_gc_item(load_cfg_fn(args)), indent=2, ensure_ascii=False))
+        cfg = load_cfg_fn(args)
+        if args.verify_shrink:
+            ok, payload = entropy_gc.verify_strict_shrink(cfg, base_ref=args.base)
+            text = json.dumps(payload, indent=2, ensure_ascii=False)
+            if args.output:
+                out_p = Path(args.output)
+                out_p.parent.mkdir(parents=True, exist_ok=True)
+                out_p.write_text(text + "\n", encoding="utf-8")
+            print(text)
+            return 0 if ok else 1
+        payload = entropy_gc.plan_next_gc_item(cfg)
+        text = json.dumps(payload, indent=2, ensure_ascii=False)
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(text + "\n", encoding="utf-8")
+        print(text)
         return 0
 
     def _cmd_northstar(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
-        digest = northstar.build_weekly_digest(cfg, days=args.days, forge=args.forge)
-        if args.post_issue and digest.get("forge") == "github":
-            digest["posted_issue"] = northstar.post_northstar_github_issue(cfg, digest)
-        print(json.dumps(digest, indent=2, ensure_ascii=False) if args.json else northstar.render_weekly_markdown(digest))
+        digest = northstar.build_weekly_digest(
+            cfg,
+            days=args.days,
+            forge=args.forge,
+            offline=args.offline,
+            api_url=args.api_url,
+            project_id=args.project_id,
+            repo_slug=args.repo_slug,
+            langfuse_url=args.langfuse_url,
+        )
+        md = northstar.render_weekly_markdown(digest)
+        if args.output_json:
+            pj = Path(args.output_json)
+            pj.parent.mkdir(parents=True, exist_ok=True)
+            pj.write_text(json.dumps(digest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if args.output_md:
+            pm = Path(args.output_md)
+            pm.parent.mkdir(parents=True, exist_ok=True)
+            pm.write_text(md, encoding="utf-8")
+        if digest.get("forge") == "github":
+            append_github_step_summary(md)
+            if args.post_issue and not args.offline:
+                digest["posted_issue"] = northstar.post_northstar_github_issue(cfg, digest)
+        print(json.dumps(digest, indent=2, ensure_ascii=False) if args.json else md)
         return 0
 
     def _cmd_radar_daemon(args: argparse.Namespace) -> int:
@@ -253,11 +417,15 @@ def register_ci_subcommands(
 
     cmr = csub.add_parser("mr-review", help="Run two-stage heterogeneous P1-only PR/MR review cockpit")
     cmr.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
-    cmr.add_argument("--base-ref", default="")
+    cmr.add_argument("--base-ref", "--base", dest="base_ref", default="")
     cmr.add_argument("--mr-iid", type=int, default=None)
     cmr.add_argument("--pr", type=int, default=None)
     cmr.add_argument("--post", action="store_true")
+    cmr.add_argument("--dry-run", action="store_true")
+    cmr.add_argument("--no-inline", action="store_true")
+    cmr.add_argument("--fail-on-p1", action="store_true")
     cmr.add_argument("--out", default="")
+    cmr.add_argument("--output", default="", help="JSON review artifact output path")
     cmr.add_argument("--json-meta", action="store_true")
     cmr.set_defaults(func=_cmd_mr_review)
 
@@ -265,13 +433,16 @@ def register_ci_subcommands(
     cmn.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     cmn.add_argument("--mr-iid", type=int, default=None)
     cmn.add_argument("--pr", type=int, default=None)
+    cmn.add_argument("--work-item", default="")
     cmn.add_argument("--mr-title", default="")
     cmn.add_argument("--mr-url", default="")
     cmn.add_argument("--source-branch", default="")
     cmn.add_argument("--target-branch", default="")
     cmn.add_argument("--commit-message", default="")
     cmn.add_argument("--pipeline-url", default="")
-    cmn.add_argument("--pipeline-status", default="success")
+    cmn.add_argument("--pipeline-status", "--status", dest="pipeline_status", default="auto")
+    cmn.add_argument("--mode", choices=("description", "comment"), default="description")
+    cmn.add_argument("--no-auto-mirror", action="store_true")
     cmn.add_argument("--draft", action="store_true")
     cmn.add_argument("--default-merge", action="store_true")
     cmn.add_argument("--dry-run", action="store_true")
@@ -279,7 +450,9 @@ def register_ci_subcommands(
 
     cmq = csub.add_parser("merge-queue", help="Run tiered serial Merge Queue worker (GitLab + GitHub)")
     cmq.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
-    cmq.add_argument("--repo-slug", default="")
+    cmq.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    cmq.add_argument("--api-url", default="")
+    cmq.add_argument("--project-id", default="")
     cmq.add_argument("--label", default="mq:ready")
     cmq.add_argument("--accept-upvotes", action="store_true")
     cmq.add_argument("--no-upvotes", action="store_true")
@@ -293,7 +466,7 @@ def register_ci_subcommands(
     cmq.add_argument("--merge-method", default="rebase", choices=("rebase", "squash", "merge"))
     cmq.add_argument("--watch", action="store_true")
     cmq.add_argument("--daemon", action="store_true")
-    cmq.add_argument("--poll-seconds", type=int, default=30)
+    cmq.add_argument("--poll-seconds", "--interval", dest="poll_seconds", type=int, default=30)
     cmq.add_argument("--dry-run", action="store_true")
     cmq.set_defaults(func=_cmd_merge_queue)
 
@@ -305,13 +478,19 @@ def register_ci_subcommands(
 
     chr_ = csub.add_parser("health-radar", help="Run conflict & stacked-target health radar pass")
     chr_.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
-    chr_.add_argument("--repo-slug", default="")
+    chr_.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    chr_.add_argument("--api-url", default="")
+    chr_.add_argument("--project-id", default="")
+    chr_.add_argument("--no-dispatch-fixes", action="store_true")
     chr_.add_argument("--dry-run", action="store_true")
     chr_.set_defaults(func=_cmd_health_radar)
 
     cov = csub.add_parser("overlap-notify", help="Run bidirectional cross-PR/MR hotspot overlap notifier")
     cov.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
-    cov.add_argument("--number", default="")
+    cov.add_argument("--number", "--mr", "--pr", dest="number", default="")
+    cov.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    cov.add_argument("--api-url", default="")
+    cov.add_argument("--project-id", default="")
     cov.add_argument("--review-json", default="")
     cov.add_argument("--dry-run", action="store_true")
     cov.set_defaults(func=_cmd_overlap_notify)
@@ -319,24 +498,38 @@ def register_ci_subcommands(
     crr = csub.add_parser("rebase-reuse", help="Tamper-proof patch-id + cross-domain CI job reuse")
     crr.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     crr.add_argument("--base", default="")
+    crr.add_argument("--plan", action="store_true")
     crr.add_argument("--check", default="")
+    crr.add_argument("--emit-verdict", default="")
+    crr.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    crr.add_argument("--api-url", default="")
+    crr.add_argument("--project-id", default="")
+    crr.add_argument("--mr", "--pr", dest="mr", default="")
     crr.add_argument("--plan-file", default="artifacts/ci-rebase-reuse.json")
     crr.add_argument("--output", default="")
     crr.set_defaults(func=_cmd_rebase_reuse)
 
     cdg = csub.add_parser("diagnose", help="Extract & scrub CI failure logs into Chinese repair comment")
     cdg.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
-    cdg.add_argument("--number", default="")
+    cdg.add_argument("--number", "--mr", "--pr", dest="number", default="")
+    cdg.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    cdg.add_argument("--api-url", default="")
+    cdg.add_argument("--project-id", default="")
     cdg.add_argument("--run-id", default="")
-    cdg.add_argument("--verdict", default="failed")
+    cdg.add_argument("--verdict", default="auto")
     cdg.add_argument("--pipeline-url", default="")
+    cdg.add_argument("--always-post", action="store_true")
     cdg.add_argument("--dry-run", action="store_true")
     cdg.set_defaults(func=_cmd_diagnose)
 
     cfd = csub.add_parser("fix-dispatch", help="Dispatch ai:fix-review / ai:fix-conflict remediation task")
     cfd.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
-    cfd.add_argument("--number", required=True)
-    cfd.add_argument("--mode", choices=("auto", "review", "conflict"), default="review")
+    cfd.add_argument("--number", "--mr", "--pr", dest="number", default="")
+    cfd.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    cfd.add_argument("--api-url", default="")
+    cfd.add_argument("--project-id", default="")
+    cfd.add_argument("--agent", default="")
+    cfd.add_argument("--mode", choices=("auto", "review", "conflict"), default="auto")
     cfd.add_argument("--dry-run", action="store_true")
     cfd.set_defaults(func=_cmd_fix_dispatch)
 
@@ -359,14 +552,25 @@ def register_ci_subcommands(
     caf.add_argument("--report-out", default="artifacts/autofix.json")
     caf.set_defaults(func=_cmd_autofix)
 
-    cgc = csub.add_parser("entropy-gc", help="Plan next atomic single-debt Entropy GC item")
+    cgc = csub.add_parser("entropy-gc", help="Plan next atomic single-debt Entropy GC item or verify shrink")
+    cgc.add_argument("--plan", action="store_true")
+    cgc.add_argument("--verify-shrink", action="store_true")
+    cgc.add_argument("--base", default="origin/main")
+    cgc.add_argument("--output", default="")
     cgc.set_defaults(func=_cmd_entropy_gc)
 
     cns = csub.add_parser("northstar", help="Generate 5 North-Star KPI weekly digest")
     cns.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     cns.add_argument("--days", type=int, default=7)
+    cns.add_argument("--offline", action="store_true")
+    cns.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    cns.add_argument("--api-url", default="")
+    cns.add_argument("--project-id", default="")
+    cns.add_argument("--langfuse-url", default="")
+    cns.add_argument("--output-json", default="")
+    cns.add_argument("--output-md", default="")
     cns.add_argument("--json", action="store_true")
-    cns.add_argument("--post-issue", action="store_true")
+    cns.add_argument("--post-issue", "--publish-github-issue", dest="post_issue", action="store_true")
     cns.set_defaults(func=_cmd_northstar)
 
     crd = csub.add_parser("radar-daemon", help="Run persistent multi-repo GitHub PR Radar & Multica reconciler")

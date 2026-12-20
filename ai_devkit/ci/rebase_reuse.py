@@ -1,11 +1,12 @@
 """Tamper-proof `patch-id` + cross-domain zero-overlap CI job reuse across rebases."""
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
 from pathlib import Path
 import subprocess
-from typing import Any
+from typing import Any, Mapping
 
 from ..config import DevKitConfig
 from ..forge.gitlab import gitlab_download_artifact_json, gitlab_get_paginated
@@ -51,7 +52,15 @@ def path_impacts_job(job_name: str, rel_path: str, reuse_domains: dict[str, list
     patterns = reuse_domains.get(job_name)
     if not patterns:
         return True
-    return any(path == pat or path.startswith(pat) or (pat.startswith("*.") and path.endswith(pat[1:])) for pat in patterns)
+    fname = Path(path).name
+    return any(
+        path == pat
+        or path.startswith(pat)
+        or (pat.startswith("*.") and path.endswith(pat[1:]))
+        or fnmatch.fnmatch(path, pat)
+        or ("/" not in pat and fnmatch.fnmatch(fname, pat))
+        for pat in patterns
+    )
 
 
 def write_verdict(
@@ -137,9 +146,14 @@ def plan_rebase_reuse(
     source_branch: str = "",
     current_run_id: str = "",
     labels: list[str] | None = None,
+    auto_browser_smoke: bool = False,
     is_draft: bool = False,
+    api_url: str = "",
+    token: str = "",
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compute a tamper-proof reuse plan across `cfg.ci_reuse_domains`."""
+    src = env if env is not None else os.environ
     jobs = tuple(sorted(cfg.ci_reuse_domains.keys()))
     repo_root = cfg.repo_root
     _, base_sha = _git_text(repo_root, "rev-parse", f"{base_ref}^{{commit}}") if base_ref else (1, "")
@@ -153,16 +167,20 @@ def plan_rebase_reuse(
         "commit_sha": commit_sha,
         "jobs": {j: {"reusable": False, "reason": "no_prior_match"} for j in jobs},
     }
-    if os.environ.get("CI_REBASE_DISABLE_REUSE", "").strip() == "1":
+    if (
+        str(src.get("CI_REBASE_DISABLE_REUSE") or "").strip() == "1"
+        or str(src.get("AI_DEVKIT_REBASE_DISABLE_REUSE") or "").strip() == "1"
+    ):
         for j in jobs:
             plan["jobs"][j]["reason"] = "disabled_by_env"
         return plan
     if is_draft or not (jobs and project_id and mr_iid and patch_id and base_sha):
         return plan
 
-    eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge)
+    eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=src)
     remaining = set(jobs)
-    if "qa:smoke" in {str(lb).lower() for lb in (labels or [])}:
+    smoke_env = str(src.get("AI_DEVKIT_AUTO_BROWSER_SMOKE") or "").strip() == "1"
+    if auto_browser_smoke or smoke_env or "qa:smoke" in {str(lb).lower() for lb in (labels or [])}:
         for j in list(remaining):
             if "frontend" in j:
                 plan["jobs"][j]["reason"] = "browser_smoke_requires_fresh_build"
@@ -171,7 +189,7 @@ def plan_rebase_reuse(
     if eff_forge == "github":
         if not (github_client and source_branch):
             return plan
-        cur_rid = str(current_run_id or os.environ.get("GITHUB_RUN_ID", "")).strip()
+        cur_rid = str(current_run_id or src.get("GITHUB_RUN_ID", "")).strip()
         try:
             runs = github_client.list_workflow_runs(branch=source_branch, event="pull_request", per_page=15)
         except Exception:
@@ -210,13 +228,15 @@ def plan_rebase_reuse(
                     remaining.discard(j)
         return plan
 
-    api_url, _, tok = cfg.resolve_gitlab_auth()
-    if not (api_url and tok):
+    gl_api, _, gl_tok = cfg.resolve_gitlab_auth(src)
+    eff_api = (api_url or gl_api).rstrip("/")
+    eff_tok = (token or gl_tok).strip()
+    if not (eff_api and eff_tok):
         return plan
-    cur_pid = str(current_run_id or os.environ.get("CI_PIPELINE_ID", "")).strip()
+    cur_pid = str(current_run_id or src.get("CI_PIPELINE_ID", "")).strip()
     try:
         pipelines = gitlab_get_paginated(
-            api_url, tok, f"projects/{project_id}/merge_requests/{mr_iid}/pipelines", per_page=15, max_pages=1
+            eff_api, eff_tok, f"projects/{project_id}/merge_requests/{mr_iid}/pipelines", per_page=15, max_pages=1
         )
     except Exception:
         return plan
@@ -227,7 +247,7 @@ def plan_rebase_reuse(
         if not pid or pid == cur_pid:
             continue
         try:
-            pipe_jobs = gitlab_get_paginated(api_url, tok, f"projects/{project_id}/pipelines/{pid}/jobs", per_page=50, max_pages=1)
+            pipe_jobs = gitlab_get_paginated(eff_api, eff_tok, f"projects/{project_id}/pipelines/{pid}/jobs", per_page=50, max_pages=1)
         except Exception:
             continue
         for j in list(remaining):
@@ -235,7 +255,7 @@ def plan_rebase_reuse(
             if not matched:
                 continue
             latest = max(matched, key=lambda pj: int(pj.get("id") or 0))
-            prev = gitlab_download_artifact_json(api_url, tok, project_id, latest["id"], f"artifacts/ci-verdict-{j}.json")
+            prev = gitlab_download_artifact_json(eff_api, eff_tok, project_id, latest["id"], f"artifacts/ci-verdict-{j}.json")
             ok, info = _evaluate_verdict(
                 repo_root=repo_root,
                 prev=prev,
@@ -254,6 +274,55 @@ def plan_rebase_reuse(
                 plan["jobs"][j]["reason"] = info
                 remaining.discard(j)
     return plan
+
+
+def emit_job_verdict(
+    repo_root: Path,
+    plan_file: Path,
+    job_name: str,
+    output_path: Path,
+    *,
+    base_ref: str = "",
+    project_id: str = "",
+    mr_iid: str = "",
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Write a tamper-proof verdict artifact for a passing job using plan metadata or `base_ref`."""
+    src = env if env is not None else os.environ
+    patch_id = ""
+    base_sha = ""
+    commit_sha = ""
+    eff_proj = str(project_id or src.get("CI_PROJECT_ID") or src.get("GITHUB_REPOSITORY") or "").strip()
+    eff_mr = str(mr_iid or src.get("CI_MERGE_REQUEST_IID") or src.get("GITHUB_PR_NUMBER") or "").strip()
+    if plan_file.is_file():
+        try:
+            plan = json.loads(plan_file.read_text(encoding="utf-8"))
+            if isinstance(plan, dict):
+                patch_id = str(plan.get("patch_id") or "")
+                base_sha = str(plan.get("base_sha") or "")
+                commit_sha = str(plan.get("commit_sha") or "")
+                eff_proj = str(plan.get("project_id") or eff_proj)
+                eff_mr = str(plan.get("mr_iid") or eff_mr)
+        except Exception:
+            pass
+    if (not patch_id or not base_sha) and base_ref.strip():
+        _, base_sha = _git_text(repo_root, "rev-parse", f"{base_ref.strip()}^{{commit}}")
+        _, commit_sha = _git_text(repo_root, "rev-parse", "HEAD")
+        patch_id = compute_patch_id(repo_root, base_sha) if base_sha else ""
+    if not commit_sha:
+        _, commit_sha = _git_text(repo_root, "rev-parse", "HEAD")
+    if patch_id and base_sha:
+        write_verdict(
+            output_path,
+            job_name=job_name,
+            patch_id=patch_id,
+            base_sha=base_sha,
+            commit_sha=commit_sha,
+            project_id=eff_proj,
+            mr_iid=eff_mr,
+        )
+        return {"ok": True, "emitted": True, "job": job_name, "output": str(output_path), "patch_id": patch_id}
+    return {"ok": True, "emitted": False, "job": job_name, "reason": "missing_patch_id_or_base"}
 
 
 def check_job_reusable(repo_root: Path, plan_file: Path, job_name: str, verdict_out: Path | None = None) -> tuple[bool, str]:

@@ -16,11 +16,13 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 from typing import Any, Mapping
 import urllib.request
 
 from ..config import DevKitConfig
+from ..forge.gitlab import gitlab_request
 from ..multica import BRANCH_MARKER_PREFIX, MR_MARKER_PREFIX, fetch_all_issues, multica_request
 
 CI_SYNC_START = "<!-- gitlab-ci-sync:start -->"
@@ -31,8 +33,31 @@ GH_PR_MARKER_PREFIX = "github-pr-mirror"
 GH_BRANCH_MARKER_PREFIX = "github-branch-mirror"
 AUTHOR_MODEL_RE = re.compile(r"AI-Author-Model:\s*([^\s\r\n]+)", re.I)
 GH_MERGE_PR_RE = re.compile(r"(?:Merge pull request #(\d+)|\(#(\d+)\))", re.I)
+MERGE_MR_RE = re.compile(r"See merge request\s+[^\s!]+!(\d+)\b", re.I)
 GH_PR_MARKER_RE = re.compile(r"<!--\s*github-pr-mirror:([^:]+):(\d+)\s*-->")
-FIX_CARD_MARKER_RE = re.compile(r"<!--\s*(?:ai-devkit|github)-fix-(?:review|conflict):([^:]+):(\d+):[^>]*-->")
+FIX_CARD_MARKER_RE = re.compile(r"<!--\s*(?:ai-devkit|github|gitlab)-fix-(?:review|conflict):([^:]+):(\d+):[^>]*-->")
+
+
+def _build_fix_marker_re(extra_prefix: str = "") -> re.Pattern[str]:
+    prefix = str(extra_prefix or "").strip()
+    if not prefix:
+        return FIX_CARD_MARKER_RE
+    return re.compile(
+        rf"<!--\s*(?:ai-devkit-fix-(?:review|conflict)|github-fix-(?:review|conflict)|gitlab-fix-(?:review|conflict)|{re.escape(prefix)}):([^:]+):(\d+):[^>]*-->"
+    )
+
+
+def _git_last_commit_message(repo_root: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_root), "log", "-n", "1", "--format=%B"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        return proc.stdout if proc.returncode == 0 else ""
+    except Exception:
+        return ""
 
 
 def extract_work_item(texts: list[str], *, prefix: str, ignore: set[str] | None = None) -> str | None:
@@ -44,10 +69,109 @@ def extract_work_item(texts: list[str], *, prefix: str, ignore: set[str] | None 
         if m and m.group(1).upper() not in ignored:
             return m.group(1).upper()
     for txt in texts:
+        if "\n" in (txt or "") and "Work-Item:" in (txt or ""):
+            continue
         for m in inline_re.finditer(txt or ""):
             if m.group(1).upper() not in ignored:
                 return m.group(1).upper()
     return None
+
+
+def extract_mr_iid_from_commit(texts: list[str]) -> int | None:
+    for txt in texts:
+        m = MERGE_MR_RE.search(txt or "")
+        if m and m.group(1).isdigit():
+            return int(m.group(1))
+    return None
+
+
+def lookup_mr_iid_by_commit(
+    api_base: str,
+    project_id: str,
+    commit_sha: str,
+    *,
+    token: str = "",
+    job_token: str = "",
+) -> int | None:
+    """Resolve FF-merged MR IID via GitLab commit->merge_requests API."""
+    if not (api_base and project_id and commit_sha and (token or job_token)):
+        return None
+    try:
+        mrs = gitlab_request(
+            api_base,
+            token,
+            f"projects/{project_id}/repository/commits/{commit_sha}/merge_requests",
+            job_token=job_token,
+            timeout=10,
+        )
+        if isinstance(mrs, list):
+            merged = [m for m in mrs if isinstance(m, dict) and m.get("state") == "merged" and m.get("iid")]
+            pick = merged[0] if merged else (mrs[0] if mrs and isinstance(mrs[0], dict) and mrs[0].get("iid") else None)
+            if pick:
+                return int(pick["iid"])
+    except Exception:
+        pass
+    return None
+
+
+def resolve_gitlab_pipeline_outcome(
+    api_base: str,
+    project_id: str,
+    pipeline_id: str,
+    *,
+    token: str = "",
+    job_token: str = "",
+    current_job: str = "multica-notify",
+    fallback_status: str = "completed",
+) -> tuple[str, list[str], list[dict[str, Any]]]:
+    """Query upstream jobs in a GitLab pipeline to compute `(verdict, detail_jobs, failed_job_objs)`."""
+    if not (api_base and project_id and pipeline_id and (token or job_token)):
+        return fallback_status, [], []
+    try:
+        jobs = gitlab_request(
+            api_base,
+            token,
+            f"projects/{project_id}/pipelines/{pipeline_id}/jobs?per_page=100",
+            job_token=job_token,
+            timeout=10,
+        )
+    except Exception:
+        return fallback_status, [], []
+    if not isinstance(jobs, list):
+        return fallback_status, [], []
+    latest_by_name: dict[str, dict[str, Any]] = {}
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        name = str(job.get("name") or "")
+        if not name or name == current_job:
+            continue
+        prev = latest_by_name.get(name)
+        if prev is None or int(job.get("id") or 0) > int(prev.get("id") or 0):
+            latest_by_name[name] = job
+    failed_required: list[str] = []
+    failed_objs: list[dict[str, Any]] = []
+    running_required: list[str] = []
+    passed_required = 0
+    for name, job in latest_by_name.items():
+        if job.get("allow_failure"):
+            continue
+        st = str(job.get("status") or "").lower()
+        if st in ("failed", "canceled"):
+            failed_required.append(name)
+            failed_objs.append(job)
+        elif st in ("running", "pending", "created"):
+            running_required.append(name)
+        elif st == "success":
+            passed_required += 1
+    if failed_required:
+        failed_objs.sort(key=lambda j: str(j.get("name") or ""))
+        return "failed", sorted(failed_required), failed_objs
+    if running_required:
+        return "running", sorted(running_required), []
+    if passed_required > 0:
+        return "passed", [], []
+    return fallback_status, [], []
 
 
 def extract_pr_number_from_commit(texts: list[str]) -> int | None:
@@ -143,7 +267,9 @@ def _cascade_fix_subcards(
     sync_start: str,
     sync_end: str,
     exclude_id: str = "",
+    fix_marker_prefix: str = "",
 ) -> list[str]:
+    marker_re = _build_fix_marker_re(fix_marker_prefix)
     cascaded: list[str] = []
     for it in issues:
         if str(it.get("id") or "") == exclude_id:
@@ -152,7 +278,7 @@ def _cascade_fix_subcards(
         if cur in ("done", "cancelled"):
             continue
         desc = str(it.get("description") or "")
-        m = FIX_CARD_MARKER_RE.search(desc)
+        m = marker_re.search(desc)
         if m and m.group(1).lower() == repo.lower() and int(m.group(2)) == pr_num:
             new_desc = upsert_ci_sync_block(desc, sync_summary, start_marker=sync_start, end_marker=sync_end)
             multica_request(
@@ -178,6 +304,10 @@ def sync_ci_event_to_multica(
     pipeline_status: str = "success",
     is_draft: bool = False,
     is_default_branch_merge: bool = False,
+    work_item_override: str = "",
+    mode: str = "description",
+    auto_mirror: bool = True,
+    run_diagnostics: bool = True,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -194,10 +324,18 @@ def sync_ci_event_to_multica(
     eff_pipe_url = pipeline_url
     eff_draft = is_draft
     eff_default_merge = is_default_branch_merge
+    eff_status = str(pipeline_status or "auto").strip()
     pr_state = ""
     is_merged = False
+    detail_jobs: list[str] = []
+    failed_job_objs: list[dict[str, Any]] = []
+    mr_desc = ""
+    gl_api = gl_tok = gl_job_tok = ""
+    sha_short = ""
 
     if is_gh:
+        if eff_status in ("auto", "completed", ""):
+            eff_status = "success"
         ev = _load_github_event(src)
         pr_obj = ev.get("pull_request") if isinstance(ev.get("pull_request"), dict) else {}
         if item_num is None:
@@ -241,9 +379,65 @@ def sync_ci_event_to_multica(
         ref_label = "PR 链接"
         auto_label = "**GitHub PR 自动镜像**（未指派云端 Bot）"
     else:
-        pid = cfg.gitlab_project_id or src.get("CI_PROJECT_ID") or "repo"
+        gl_api, cfg_proj, gl_tok = cfg.resolve_gitlab_auth(src)
+        gl_job_tok = str(src.get("CI_JOB_TOKEN") or "").strip()
+        pid = str(src.get("CI_PROJECT_ID") or cfg_proj or "repo").strip() or "repo"
+        mr_desc = str(src.get("CI_MERGE_REQUEST_DESCRIPTION") or "")
+        if not eff_commit_msg:
+            eff_commit_msg = str(src.get("CI_COMMIT_MESSAGE") or "") or _git_last_commit_message(cfg.repo_root)
+        if not eff_title:
+            eff_title = (
+                str(src.get("CI_MERGE_REQUEST_TITLE") or "").strip()
+                or str(src.get("CI_COMMIT_TITLE") or "").strip()
+                or (eff_commit_msg.splitlines()[0].strip() if eff_commit_msg.strip() else "")
+            )
+        if not eff_src_br:
+            eff_src_br = str(
+                src.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME")
+                or src.get("CI_COMMIT_BRANCH")
+                or src.get("CI_COMMIT_REF_NAME")
+                or ""
+            ).strip()
+        if not target_branch:
+            eff_tgt_br = str(
+                src.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
+                or src.get("CI_DEFAULT_BRANCH")
+                or cfg.default_branch
+            ).strip()
+        if not eff_pipe_url:
+            eff_pipe_url = str(src.get("CI_PIPELINE_URL") or "").strip()
+        ci_default_br = str(src.get("CI_DEFAULT_BRANCH") or cfg.default_branch).strip()
+        if not eff_default_merge:
+            ci_br = str(src.get("CI_COMMIT_BRANCH") or "").strip()
+            eff_default_merge = bool(ci_br and ci_br == ci_default_br) or (not item_num and eff_src_br == cfg.default_branch)
+        commit_sha = str(src.get("CI_COMMIT_SHA") or "").strip()
+        sha_short = str(src.get("CI_COMMIT_SHORT_SHA") or commit_sha[:8]).strip()
+        if item_num is None:
+            raw_iid = str(src.get("CI_MERGE_REQUEST_IID") or "").strip()
+            item_num = int(raw_iid) if raw_iid.isdigit() else None
+        if item_num is None:
+            item_num = extract_mr_iid_from_commit([eff_commit_msg, eff_title])
+        if item_num is None and commit_sha and gl_api and (gl_tok or gl_job_tok):
+            item_num = lookup_mr_iid_by_commit(gl_api, pid, commit_sha, token=gl_tok, job_token=gl_job_tok)
+        if not eff_url:
+            eff_url = str(src.get("CI_MERGE_REQUEST_URL") or "").strip()
+            if not eff_url and item_num and src.get("CI_PROJECT_URL"):
+                eff_url = f"{str(src['CI_PROJECT_URL']).rstrip('/')}/-/merge_requests/{item_num}"
+        if not eff_draft:
+            eff_draft = eff_title.lower().startswith(("draft:", "wip:", "[draft]", "[wip]"))
+        if eff_status in ("auto", "running", "completed", ""):
+            fb_status = "running" if eff_status == "running" else "success"
+            pipe_id = str(src.get("CI_PIPELINE_ID") or "").strip()
+            cur_job = str(src.get("CI_JOB_NAME") or "multica-notify").strip()
+            eff_status, detail_jobs, failed_job_objs = resolve_gitlab_pipeline_outcome(
+                gl_api, pid, pipe_id, token=gl_tok, job_token=gl_job_tok, current_job=cur_job, fallback_status=fb_status
+            )
         mr_marker = f"<!-- {MR_MARKER_PREFIX}:{pid}:{item_num} -->" if item_num else ""
-        br_marker = f"<!-- {BRANCH_MARKER_PREFIX}:{pid}:{eff_src_br} -->" if eff_src_br else ""
+        br_marker = (
+            f"<!-- {BRANCH_MARKER_PREFIX}:{pid}:{eff_src_br} -->"
+            if (eff_src_br and eff_src_br != cfg.default_branch)
+            else ""
+        )
         sync_start, sync_end = CI_SYNC_START, CI_SYNC_END
         card_prefix = f"[MR !{item_num}]" if item_num else ""
         forge_label = "GitLab"
@@ -254,26 +448,73 @@ def sync_ci_event_to_multica(
     status = compute_board_status(
         is_default_branch_merge=eff_default_merge,
         is_draft=eff_draft,
-        pipeline_status=pipeline_status,
+        pipeline_status=eff_status,
         pr_state=pr_state,
         is_merged=is_merged,
     )
-    work_item = extract_work_item(
-        [eff_commit_msg, eff_title, eff_src_br],
-        prefix=cfg.work_item_prefix,
-        ignore=set(cfg.multica_ignore_work_items),
-    )
-    m_author = AUTHOR_MODEL_RE.search(eff_commit_msg or "")
+    if work_item_override.strip():
+        work_item = extract_work_item([work_item_override.strip()], prefix=cfg.work_item_prefix, ignore=set())
+    else:
+        work_item = extract_work_item(
+            [eff_commit_msg, mr_desc, eff_title, eff_src_br],
+            prefix=cfg.work_item_prefix,
+            ignore=set(cfg.multica_ignore_work_items),
+        )
+    m_author = AUTHOR_MODEL_RE.search(f"{mr_desc}\n{eff_commit_msg}")
     author_model = m_author.group(1) if m_author else "unknown"
 
+    diag_addon = ""
+    if not is_gh and run_diagnostics and not dry_run and gl_api and (gl_tok or gl_job_tok):
+        try:
+            from . import failure_diagnoser as _diag
+
+            if eff_status == "failed" and failed_job_objs:
+                diagnostics = _diag.diagnose_failed_jobs_gitlab(
+                    gl_api,
+                    pid,
+                    failed_job_objs,
+                    token=gl_tok,
+                    job_token=gl_job_tok,
+                    source_branch=eff_src_br,
+                    target_branch=eff_tgt_br,
+                )
+                diag_addon = _diag.render_multica_failure_addon(diagnostics)
+                if item_num and gl_tok and diagnostics:
+                    note_body = _diag.render_diagnostic_comment(
+                        ref_label=f"MR `!{item_num}`",
+                        sha=sha_short or "local",
+                        pipeline_url=eff_pipe_url,
+                        verdict=eff_status,
+                        diagnostics=diagnostics,
+                        marker=cfg.diag_marker,
+                    )
+                    _diag.upsert_gitlab_diagnostic_note(
+                        gl_api, pid, item_num, gl_tok, note_body, marker=cfg.diag_marker, only_if_exists=False
+                    )
+            elif eff_status in ("passed", "success") and item_num and gl_tok:
+                note_body = _diag.render_diagnostic_comment(
+                    ref_label=f"MR `!{item_num}`",
+                    sha=sha_short or "local",
+                    pipeline_url=eff_pipe_url,
+                    verdict=eff_status,
+                    diagnostics=[],
+                    marker=cfg.diag_marker,
+                )
+                _diag.upsert_gitlab_diagnostic_note(
+                    gl_api, pid, item_num, gl_tok, note_body, marker=cfg.diag_marker, only_if_exists=True
+                )
+        except Exception as exc:
+            print(f"[multica_notify] WARN: non-blocking CI diagnostic error: {exc}", file=sys.stderr)
+
+    detail_suffix = f" (`{', '.join(detail_jobs)}`)" if detail_jobs else ""
     sync_summary = "\n".join(
         [
-            f"- **{forge_label} 状态**：流水线 `{pipeline_status}` | 目标看板态 `{status}`",
+            f"- **{forge_label} 状态**：流水线 `{eff_status}`{detail_suffix} | 目标看板态 `{status}`",
             f"- **分支**：`{eff_src_br}` -> `{eff_tgt_br}` | **作者模型**：`{author_model}`",
             *([f"- **{ref_label}**：{eff_url}"] if eff_url else []),
             *([f"- **流水线**：{eff_pipe_url}"] if eff_pipe_url else []),
         ]
-    )
+    ) + diag_addon
 
     if dry_run:
         return {
@@ -282,6 +523,7 @@ def sync_ci_event_to_multica(
             "work_item": work_item,
             "mr_iid": item_num,
             "pr_number": item_num if is_gh else None,
+            "pipeline_status": eff_status,
             "target_status": status,
             "mr_marker": mr_marker,
             "sync_summary": sync_summary,
@@ -295,46 +537,59 @@ def sync_ci_event_to_multica(
         target_issue = next((it for it in issues if str(it.get("identifier") or "").upper() == work_item), None)
     if target_issue is None and mr_marker:
         target_issue = next((it for it in issues if mr_marker in str(it.get("description") or "")), None)
+    if target_issue is None and not is_gh and item_num is not None:
+        title_pfx = f"[MR !{item_num}]"
+        target_issue = next((it for it in issues if str(it.get("title") or "").startswith(title_pfx)), None)
     if target_issue is None and br_marker:
         target_issue = next((it for it in issues if br_marker in str(it.get("description") or "")), None)
 
     cascaded: list[str] = []
     if target_issue is not None:
-        desc = str(target_issue.get("description") or "")
-        if mr_marker and mr_marker not in desc:
-            desc = f"{mr_marker}\n{desc}"
-        new_desc = upsert_ci_sync_block(desc, sync_summary, start_marker=sync_start, end_marker=sync_end)
-        new_title = (
-            f"{card_prefix} {eff_title}".strip()[:160]
-            if (card_prefix and str(target_issue.get("title") or "").startswith("[WIP]"))
-            else target_issue.get("title")
-        )
-        payload = {"title": new_title, "description": new_desc, "status": status}
-        multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", payload)
-        if is_gh and status in ("done", "cancelled") and item_num is not None:
+        if mode == "comment":
+            multica_request(url, token, ws_id, "POST", f"/api/issues/{target_issue['id']}/comments", {"content": sync_summary})
+            if status != str(target_issue.get("status") or ""):
+                multica_request(
+                    url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}",
+                    {"title": target_issue.get("title"), "status": status},
+                )
+        else:
+            desc = str(target_issue.get("description") or "")
+            if mr_marker and mr_marker not in desc:
+                desc = f"{mr_marker}\n{desc}"
+            new_desc = upsert_ci_sync_block(desc, sync_summary, start_marker=sync_start, end_marker=sync_end)
+            new_title = (
+                f"{card_prefix} {eff_title}".strip()[:160]
+                if (card_prefix and str(target_issue.get("title") or "").startswith("[WIP]"))
+                else target_issue.get("title")
+            )
+            payload = {"title": new_title, "description": new_desc, "status": status}
+            multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", payload)
+        if status in ("done", "cancelled") and item_num is not None:
             cascaded = _cascade_fix_subcards(
                 url, token, ws_id, issues,
                 repo=pid, pr_num=item_num, target_status=status,
                 sync_summary=sync_summary, sync_start=sync_start, sync_end=sync_end,
                 exclude_id=str(target_issue.get("id") or ""),
+                fix_marker_prefix=cfg.fix_marker_prefix,
             )
         out: dict[str, Any] = {"ok": True, "forge": eff_forge, "action": "updated", "identifier": target_issue.get("identifier"), "status": status}
         if cascaded:
             out["cascaded_fix_cards"] = cascaded
         return out
 
-    if not item_num:
-        return {"skipped": True, "reason": "no matching card and no pr/mr number to mirror"}
+    if not auto_mirror or not item_num:
+        return {"skipped": True, "reason": "no matching card and auto-mirror disabled or missing pr/mr number"}
 
-    if is_gh and status in ("done", "cancelled"):
+    if status in ("done", "cancelled"):
         cascaded = _cascade_fix_subcards(
             url, token, ws_id, issues,
             repo=pid, pr_num=item_num, target_status=status,
             sync_summary=sync_summary, sync_start=sync_start, sync_end=sync_end,
+            fix_marker_prefix=cfg.fix_marker_prefix,
         )
         if cascaded:
             return {"ok": True, "forge": eff_forge, "action": "cascaded_only", "status": status, "cascaded_fix_cards": cascaded}
-        return {"skipped": True, "reason": f"PR #{item_num} already {status} and no mirror card found"}
+        return {"skipped": True, "reason": f"{forge_label} #{item_num} already {status} and no mirror card found"}
 
     header_markers = "\n".join(x for x in (mr_marker, br_marker) if x)
     desc = upsert_ci_sync_block(f"{header_markers}\n{auto_label}", sync_summary, start_marker=sync_start, end_marker=sync_end)

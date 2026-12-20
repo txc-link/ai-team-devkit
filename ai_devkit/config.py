@@ -329,6 +329,9 @@ class DevKitConfig:
     ci_cache_dir: str = ""
 
     review_marker: str = "<!-- ai-devkit-review -->"
+    inline_marker_prefix: str = "ai-devkit-inline"
+    diag_marker: str = "<!-- ai-devkit-ci-diagnostic -->"
+    overlap_note_prefix: str = "ai-devkit-mr-overlap"
     mq_status_marker: str = "<!-- ai-devkit-mq-status -->"
     conflict_marker: str = "<!-- ai-devkit-mq-conflict -->"
     stacked_target_marker: str = "<!-- ai-devkit-stacked-target-warn -->"
@@ -372,7 +375,7 @@ class DevKitConfig:
             self.gitlab_project_id,
         )
         tok = get_env(
-            (f"{p}_GITLAB_TOKEN", "GITLAB_TOKEN", "GITLAB_REVIEW_TOKEN", "GITLAB_WRITE_TOKEN"),
+            (f"{p}_GITLAB_TOKEN", "GITLAB_TOKEN", "GITLAB_REVIEW_TOKEN", "GITLAB_WRITE_TOKEN", "GITLAB_MQ_TOKEN"),
             env,
             "",
         )
@@ -556,6 +559,9 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         ci_pip_index_url=str(ci_sec.get("pip_index_url") or "").strip(),
         ci_cache_dir=str(ci_sec.get("cache_dir") or "").strip(),
         review_marker=str(rv.get("marker") or "<!-- ai-devkit-review -->").strip(),
+        inline_marker_prefix=str(rv.get("inline_marker_prefix") or "ai-devkit-inline").strip(),
+        diag_marker=str(rv.get("diag_marker") or "<!-- ai-devkit-ci-diagnostic -->").strip(),
+        overlap_note_prefix=str(rv.get("overlap_note_prefix") or "ai-devkit-mr-overlap").strip(),
         mq_status_marker=str(rv.get("mq_status_marker") or "<!-- ai-devkit-mq-status -->").strip(),
         conflict_marker=str(rv.get("conflict_marker") or "<!-- ai-devkit-mq-conflict -->").strip(),
         stacked_target_marker=str(rv.get("stacked_target_marker") or "<!-- ai-devkit-stacked-target-warn -->").strip(),

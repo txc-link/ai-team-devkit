@@ -1,15 +1,25 @@
 """Dual-forge CI failure log extractor, secret scrubber & Chinese repair advisor."""
 from __future__ import annotations
 
+import os
 import re
-from typing import Any
-import urllib.request
+from typing import Any, Mapping
 
 from ..config import DevKitConfig
+from ..forge.env import append_github_step_summary, resolve_change_context
 from ..forge.github import GitHubClient
-from ..forge.gitlab import gitlab_get_paginated, gitlab_request
+from ..forge.gitlab import gitlab_get_paginated, gitlab_get_text, gitlab_request
 
 CI_DIAG_MARKER = "<!-- ai-devkit-ci-diagnostic -->"
+DEFAULT_IGNORE_JOB_PREFIXES: tuple[str, ...] = (
+    "pr-ai-review",
+    "mr-ai-review",
+    "frontend-browser-smoke",
+    "ci-diagnostic-and-notify",
+    "multica-notify",
+    "publish-images",
+    "ai-autofix-generate",
+)
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 GITLAB_SECTION_RE = re.compile(r"section_(?:start|end):\d+:[A-Za-z0-9_.-]+\r?")
 SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -84,6 +94,21 @@ def classify_and_extract_job_failure(
             "suggestion": f"按 `[AGENT_REPAIR]` 修复后本机复验：`{reverify}`（严禁放松 baselines）。",
         }
 
+    if "freeze_golden_contracts" in blob and "FAIL" in blob:
+        drift = [
+            ln
+            for ln in lines
+            if "freeze_golden_contracts" in ln or "removed" in ln.lower() or "drift" in ln.lower()
+        ][:12]
+        return {
+            "job": job_name,
+            "job_url": job_url,
+            "category": "黄金契约漂移",
+            "summary": "公开路由或 Schema 契约发生破坏性漂移",
+            "excerpt": "\n".join(drift) or "\n".join(lines[-10:]),
+            "suggestion": "本机核对移除的路由/字段并运行黄金契约校验命令，补齐向后兼容层后再推送。",
+        }
+
     if "gitleaks" in blob.lower() and ("leaks found" in blob.lower() or "secret detected" in blob.lower()):
         leak_lines = [ln for ln in lines if any(k in ln.lower() for k in ("finding", "secret", "ruleid", "file:", "leaks found"))][:12]
         return {
@@ -138,12 +163,13 @@ def diagnose_failed_jobs_gitlab(
     project_id: str,
     failed_jobs: list[dict[str, Any]],
     *,
-    token: str,
+    token: str = "",
+    job_token: str = "",
     source_branch: str = "",
     target_branch: str = "main",
     max_jobs: int = 3,
 ) -> list[dict[str, Any]]:
-    if not (api_url and project_id and failed_jobs and token):
+    if not (api_url and project_id and failed_jobs and (token or job_token)):
         return []
     results: list[dict[str, Any]] = []
     for job in failed_jobs[:max_jobs]:
@@ -153,12 +179,14 @@ def diagnose_failed_jobs_gitlab(
         trace = ""
         if jid:
             try:
-                req = urllib.request.Request(
-                    f"{api_url.rstrip('/')}/projects/{project_id}/jobs/{jid}/trace",
-                    headers={"PRIVATE-TOKEN": token},
+                trace = gitlab_get_text(
+                    api_url,
+                    token,
+                    f"projects/{project_id}/jobs/{jid}/trace",
+                    job_token=job_token,
+                    timeout=12,
+                    tail_chars=24576,
                 )
-                with urllib.request.urlopen(req, timeout=12) as resp:
-                    trace = resp.read().decode("utf-8", errors="replace")[-24576:]
             except Exception as exc:
                 trace = f"(trace fetch failed: {exc})"
         results.append(
@@ -196,6 +224,46 @@ def diagnose_failed_jobs_github(
     return results
 
 
+def upsert_gitlab_diagnostic_note(
+    api_url: str,
+    project_id: str,
+    mr_iid: str | int,
+    token: str,
+    body: str,
+    *,
+    marker: str = "",
+    only_if_exists: bool = False,
+) -> str:
+    """Create, update, or skip an idempotent GitLab MR diagnostic note."""
+    mr_s = str(mr_iid or "").strip().lstrip("!")
+    if not (api_url and project_id and mr_s and token):
+        return "skipped_no_creds"
+    eff_marker = marker or CI_DIAG_MARKER
+    notes = gitlab_get_paginated(api_url, token, f"projects/{project_id}/merge_requests/{mr_s}/notes", max_pages=5)
+    existing = next((n for n in notes if eff_marker in str(n.get("body") or "")), None)
+    if existing is not None:
+        if str(existing.get("body") or "").strip() == body.strip():
+            return "unchanged"
+        gitlab_request(
+            api_url,
+            token,
+            f"projects/{project_id}/merge_requests/{mr_s}/notes/{existing['id']}",
+            method="PUT",
+            body={"body": body},
+        )
+        return f"updated:{existing['id']}"
+    if only_if_exists:
+        return "noop_clean"
+    created = gitlab_request(
+        api_url,
+        token,
+        f"projects/{project_id}/merge_requests/{mr_s}/notes",
+        method="POST",
+        body={"body": body},
+    )
+    return f"created:{created.get('id') if isinstance(created, dict) else '?'}"
+
+
 def render_diagnostic_comment(
     *,
     ref_label: str,
@@ -203,19 +271,21 @@ def render_diagnostic_comment(
     pipeline_url: str,
     verdict: str,
     diagnostics: list[dict[str, Any]],
+    marker: str = "",
 ) -> str:
+    eff_marker = marker or CI_DIAG_MARKER
     if verdict in ("passed", "success"):
         pipe_part = f"（[查看流水线]({pipeline_url})）" if pipeline_url else ""
         return "\n".join(
             [
-                CI_DIAG_MARKER,
+                eff_marker,
                 f"### ✅ CI 流水线已恢复绿灯（{ref_label} · `{sha[:8]}`）{pipe_part}",
                 "",
                 "- 此前失败的必选任务已全部通过，可继续评审或入队合并。",
             ]
         )
     blocks = [
-        CI_DIAG_MARKER,
+        eff_marker,
         f"### ❌ CI 失败原因与修复建议（{ref_label} · `{sha[:8]}`）",
         "",
         f"- **流水线**：{f'[查看完整运行日志]({pipeline_url})' if pipeline_url else '见 CI 页面'}",
@@ -247,64 +317,202 @@ def render_multica_failure_addon(diagnostics: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def _classify_github_run_jobs(
+    jobs: list[dict[str, Any]], ignore_prefixes: tuple[str, ...]
+) -> tuple[str, list[dict[str, Any]]]:
+    failed: list[dict[str, Any]] = []
+    running = 0
+    passed = 0
+    for j in jobs:
+        if not isinstance(j, dict):
+            continue
+        name = str(j.get("name") or "")
+        if any(name.lower().startswith(p.lower()) for p in ignore_prefixes):
+            continue
+        st = str(j.get("status") or "").lower()
+        conc = str(j.get("conclusion") or "").lower()
+        if st != "completed":
+            running += 1
+        elif conc in ("success", "neutral", "skipped"):
+            passed += 1
+        elif conc in ("failure", "timed_out", "cancelled", "startup_failure"):
+            failed.append(j)
+    if failed:
+        return "failed", failed
+    if running:
+        return "running", []
+    if passed > 0:
+        return "passed", []
+    return "unknown", []
+
+
+def _classify_gitlab_pipeline_jobs(
+    jobs: list[dict[str, Any]], ignore_prefixes: tuple[str, ...]
+) -> tuple[str, list[dict[str, Any]]]:
+    latest_by_name: dict[str, dict[str, Any]] = {}
+    for j in jobs:
+        if not isinstance(j, dict):
+            continue
+        name = str(j.get("name") or "")
+        if not name or any(name.lower().startswith(p.lower()) for p in ignore_prefixes):
+            continue
+        prev = latest_by_name.get(name)
+        if prev is None or int(j.get("id") or 0) > int(prev.get("id") or 0):
+            latest_by_name[name] = j
+    failed: list[dict[str, Any]] = []
+    running = 0
+    passed = 0
+    for j in latest_by_name.values():
+        if j.get("allow_failure"):
+            continue
+        st = str(j.get("status") or "").lower()
+        if st in ("failed", "canceled"):
+            failed.append(j)
+        elif st in ("running", "pending", "created"):
+            running += 1
+        elif st == "success":
+            passed += 1
+    if failed:
+        failed.sort(key=lambda item: str(item.get("name") or ""))
+        return "failed", failed
+    if running:
+        return "running", []
+    if passed > 0:
+        return "passed", []
+    return "unknown", []
+
+
 def run_diagnose_and_post(
     cfg: DevKitConfig,
     *,
     forge: str = "auto",
     number: str = "",
     run_id: str = "",
-    verdict: str = "failed",
+    verdict: str = "auto",
     pipeline_url: str = "",
+    repo_slug: str = "",
+    project_id: str = "",
+    api_url: str = "",
+    only_if_exists_on_pass: bool = True,
+    ignore_prefixes: tuple[str, ...] = DEFAULT_IGNORE_JOB_PREFIXES,
+    marker: str = "",
     dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    from ..forge.env import resolve_change_context
-
-    eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge)
-    ctx = resolve_change_context(repo_root=cfg.repo_root, explicit_forge=eff_forge, env_prefix=cfg.env_prefix)
+    src = env if env is not None else os.environ
+    eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=src)
+    ctx = resolve_change_context(repo_root=cfg.repo_root, explicit_forge=eff_forge, env=src, env_prefix=cfg.env_prefix)
     num = str(number or ctx.get("number") or "").strip().lstrip("#!")
     sha = str(ctx.get("head_sha") or "")
     src_br = str(ctx.get("source_branch") or "")
     tgt_br = str(ctx.get("target_branch") or cfg.default_branch)
+    eff_marker = marker or getattr(cfg, "diag_marker", "") or CI_DIAG_MARKER
+    eff_verdict = str(verdict or "auto").strip().lower()
+    is_auto = eff_verdict in ("auto", "")
 
     if eff_forge == "github":
-        api_url, repo, tok = cfg.resolve_github_auth()
-        if not (repo and num and tok):
-            return {"ok": False, "skipped": True, "reason": "Missing GitHub repo/pr/token"}
-        gh = GitHubClient(repo, tok, api_url=api_url)
-        diagnostics: list[dict[str, Any]] = []
-        if verdict not in ("passed", "success") and run_id:
-            jobs = gh.fetch_run_jobs(run_id)
-            failed = [j for j in jobs if str(j.get("conclusion") or "").lower() in ("failure", "timed_out")]
-            diagnostics = diagnose_failed_jobs_github(gh, failed, source_branch=src_br, target_branch=tgt_br)
-        body = render_diagnostic_comment(
-            ref_label=f"PR `#{num}`", sha=sha, pipeline_url=pipeline_url, verdict=verdict, diagnostics=diagnostics
+        cfg_api, cfg_repo, tok = cfg.resolve_github_auth(src)
+        eff_api = (api_url or cfg_api).rstrip("/")
+        eff_repo = (repo_slug or cfg_repo).strip("/")
+        eff_run_id = str(run_id or src.get("GITHUB_RUN_ID") or "").strip()
+        eff_pipe_url = pipeline_url or (
+            f"{str(src.get('GITHUB_SERVER_URL') or 'https://github.com').rstrip('/')}/{eff_repo}/actions/runs/{eff_run_id}"
+            if (eff_repo and eff_run_id)
+            else ""
         )
+        if not (eff_repo and num and tok):
+            return {"ok": False, "skipped": True, "reason": "Missing GitHub repo/pr/token"}
+        gh = GitHubClient(eff_repo, tok, api_url=eff_api)
+        diagnostics: list[dict[str, Any]] = []
+        if is_auto and eff_run_id:
+            jobs = gh.fetch_run_jobs(eff_run_id)
+            eff_verdict, failed = _classify_github_run_jobs(jobs, ignore_prefixes)
+            if eff_verdict == "running":
+                return {"ok": True, "verdict": "running", "action": "skipped_running"}
+            if eff_verdict == "unknown":
+                return {"ok": True, "verdict": "unknown", "action": "skipped_empty"}
+            if eff_verdict == "failed":
+                diagnostics = diagnose_failed_jobs_github(gh, failed, source_branch=src_br, target_branch=tgt_br)
+        else:
+            if is_auto:
+                eff_verdict = "failed"
+            if eff_verdict not in ("passed", "success") and eff_run_id:
+                jobs = gh.fetch_run_jobs(eff_run_id)
+                failed = [j for j in jobs if str(j.get("conclusion") or "").lower() in ("failure", "timed_out")]
+                diagnostics = diagnose_failed_jobs_github(gh, failed, source_branch=src_br, target_branch=tgt_br)
+        body = render_diagnostic_comment(
+            ref_label=f"PR `#{num}`",
+            sha=sha,
+            pipeline_url=eff_pipe_url,
+            verdict=eff_verdict,
+            diagnostics=diagnostics,
+            marker=eff_marker,
+        )
+        append_github_step_summary(body, env=src)
         if dry_run:
-            return {"ok": True, "dry_run": True, "diagnostics": diagnostics, "comment": body}
-        action = gh.upsert_pr_comment(num, CI_DIAG_MARKER, body)
-        return {"ok": True, "action": action, "diagnostics": len(diagnostics)}
+            return {"ok": True, "dry_run": True, "verdict": eff_verdict, "diagnostics": diagnostics, "comment": body}
+        if eff_verdict in ("passed", "success") and only_if_exists_on_pass:
+            existing = next(
+                (c for c in gh.list_issue_comments(num) if eff_marker in str(c.get("body") or "")),
+                None,
+            )
+            if existing is None:
+                return {"ok": True, "verdict": eff_verdict, "action": "noop_clean", "diagnostics": 0}
+        action = gh.upsert_pr_comment(num, eff_marker, body)
+        return {"ok": True, "verdict": eff_verdict, "action": action, "diagnostics": len(diagnostics)}
 
-    api_url, proj, tok = cfg.resolve_gitlab_auth()
-    if not (api_url and proj and num and tok):
+    cfg_api, cfg_proj, tok = cfg.resolve_gitlab_auth(src)
+    eff_api = (api_url or cfg_api).rstrip("/")
+    eff_proj = str(project_id or cfg_proj).strip()
+    job_tok = str(src.get("CI_JOB_TOKEN") or "").strip()
+    eff_run_id = str(run_id or src.get("CI_PIPELINE_ID") or "").strip()
+    eff_pipe_url = pipeline_url or str(src.get("CI_PIPELINE_URL") or "").strip()
+    if not (eff_api and eff_proj and num and (tok or job_tok)):
         return {"ok": False, "skipped": True, "reason": "Missing GitLab API/project/mr/token"}
     diagnostics = []
-    if verdict not in ("passed", "success") and run_id:
-        jobs = gitlab_get_paginated(api_url, tok, f"projects/{proj}/pipelines/{run_id}/jobs", per_page=50, max_pages=1)
-        failed = [j for j in jobs if str(j.get("status") or "").lower() == "failed"]
-        diagnostics = diagnose_failed_jobs_gitlab(
-            api_url, proj, failed, token=tok, source_branch=src_br, target_branch=tgt_br
+    if is_auto and eff_run_id:
+        jobs = gitlab_get_paginated(
+            eff_api, tok, f"projects/{eff_proj}/pipelines/{eff_run_id}/jobs", per_page=100, max_pages=2, job_token=job_tok
         )
+        eff_verdict, failed = _classify_gitlab_pipeline_jobs(jobs, ignore_prefixes)
+        if eff_verdict == "running":
+            return {"ok": True, "verdict": "running", "action": "skipped_running"}
+        if eff_verdict == "unknown":
+            return {"ok": True, "verdict": "unknown", "action": "skipped_empty"}
+        if eff_verdict == "failed":
+            diagnostics = diagnose_failed_jobs_gitlab(
+                eff_api, eff_proj, failed, token=tok, job_token=job_tok, source_branch=src_br, target_branch=tgt_br
+            )
+    else:
+        if is_auto:
+            eff_verdict = "failed"
+        if eff_verdict not in ("passed", "success") and eff_run_id:
+            jobs = gitlab_get_paginated(
+                eff_api, tok, f"projects/{eff_proj}/pipelines/{eff_run_id}/jobs", per_page=50, max_pages=1, job_token=job_tok
+            )
+            failed = [j for j in jobs if str(j.get("status") or "").lower() == "failed"]
+            diagnostics = diagnose_failed_jobs_gitlab(
+                eff_api, eff_proj, failed, token=tok, job_token=job_tok, source_branch=src_br, target_branch=tgt_br
+            )
     body = render_diagnostic_comment(
-        ref_label=f"MR `!{num}`", sha=sha, pipeline_url=pipeline_url, verdict=verdict, diagnostics=diagnostics
+        ref_label=f"MR `!{num}`",
+        sha=sha,
+        pipeline_url=eff_pipe_url,
+        verdict=eff_verdict,
+        diagnostics=diagnostics,
+        marker=eff_marker,
     )
     if dry_run:
-        return {"ok": True, "dry_run": True, "diagnostics": diagnostics, "comment": body}
-    notes = gitlab_get_paginated(api_url, tok, f"projects/{proj}/merge_requests/{num}/notes", max_pages=5)
-    existing = next((n for n in notes if CI_DIAG_MARKER in str(n.get("body") or "")), None)
-    if existing is not None:
-        gitlab_request(api_url, tok, f"projects/{proj}/merge_requests/{num}/notes/{existing['id']}", method="PUT", body={"body": body})
-        action = f"updated:{existing['id']}"
-    else:
-        created = gitlab_request(api_url, tok, f"projects/{proj}/merge_requests/{num}/notes", method="POST", body={"body": body})
-        action = f"created:{created.get('id') if isinstance(created, dict) else '?'}"
-    return {"ok": True, "action": action, "diagnostics": len(diagnostics)}
+        return {"ok": True, "dry_run": True, "verdict": eff_verdict, "diagnostics": diagnostics, "comment": body}
+    if not tok:
+        return {"ok": True, "verdict": eff_verdict, "action": "skipped_no_token", "diagnostics": len(diagnostics)}
+    action = upsert_gitlab_diagnostic_note(
+        eff_api,
+        eff_proj,
+        num,
+        tok,
+        body,
+        marker=eff_marker,
+        only_if_exists=(eff_verdict in ("passed", "success") and only_if_exists_on_pass),
+    )
+    return {"ok": True, "verdict": eff_verdict, "action": action, "diagnostics": len(diagnostics)}

@@ -10,6 +10,7 @@ Preserves all v1 exports (`classify_tier`, `select_heterogeneous_model`, `group_
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 from pathlib import Path
@@ -21,9 +22,10 @@ from typing import Any, Mapping
 import urllib.request
 
 from ..config import DevKitConfig
+from ..forge.env import append_github_step_summary
 from ..forge.github import GitHubClient
 from ..telemetry import deterministic_trace_id, emit_otel_span
-from ..tier_policy import classify_files_tier
+from ..tier_policy import classify_files_tier, explain_files_tier, is_test_or_doc_path
 from .mr_review_context import (
     build_reviewer_extra_payload,
     build_stage1_risk_inventory,
@@ -33,6 +35,17 @@ from .mr_review_context import (
     resolve_review_budgets,
     split_diff_by_file,
     triage_large_mr_files,
+)
+from .mr_review_publish import (
+    detect_active_mr_overlaps,
+    detect_active_pr_overlaps_github,
+    extract_visible_diff_files,
+    filter_truncated_p1_findings,
+    find_overlapping_files,
+    merge_chunk_reviews,
+    post_gitlab_inline_p1_discussions,
+    sync_github_pr_review_labels as _sync_github_pr_review_labels,
+    upsert_gitlab_mr_note,
 )
 from .review_reuse import compute_patch_id, try_reuse_completed_review, try_reuse_completed_review_github
 
@@ -162,36 +175,6 @@ def _normalize_p1_finding(item: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _sync_github_pr_review_labels(
-    gh_client: GitHubClient,
-    pr_num: int | str,
-    tier: str,
-    p1_findings: list[dict[str, Any]],
-    status: str,
-) -> dict[str, Any]:
-    """Keep `tier:*` and `ai:fix-review` labels aligned with review output (respecting `ai:fixing`)."""
-    try:
-        pr = gh_client.get_pull_request(pr_num)
-        cur = [str(lb.get("name") or "") for lb in (pr.get("labels") or []) if isinstance(lb, dict)]
-        want_tier = f"tier:{tier.split('-', 1)[1]}" if "-" in tier else tier.lower()
-        nxt = [lb for lb in cur if lb.lower() not in ("tier:1", "tier:2", "tier:3")]
-        if want_tier in ("tier:1", "tier:2", "tier:3"):
-            nxt.append(want_tier)
-        low = {lb.lower() for lb in nxt}
-        if p1_findings:
-            if "ai:fixing" not in low and "ai:fix-review" not in low:
-                nxt.append("ai:fix-review")
-        elif status == "completed" and "ai:fix-review" in low:
-            nxt = [lb for lb in nxt if lb.lower() != "ai:fix-review"]
-        if [x.lower() for x in nxt] != [x.lower() for x in cur]:
-            gh_client.req("PUT", f"repos/{gh_client.repo}/issues/{pr_num}/labels", {"labels": nxt})
-            return {"updated": True, "labels": nxt}
-        return {"updated": False, "labels": cur}
-    except Exception as exc:
-        print(f"[mr_review] WARN: failed to sync GitHub PR #{pr_num} labels: {exc}", file=sys.stderr)
-        return {"updated": False, "error": str(exc)}
-
-
 def group_changes(numstat_lines: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     logic: list[dict[str, Any]] = []
     mechanical: list[dict[str, Any]] = []
@@ -206,7 +189,7 @@ def group_changes(numstat_lines: list[str]) -> tuple[list[dict[str, Any]], list[
         area = rel.split("/", 1)[0] if "/" in rel else "(root)"
         area_counts[area] = area_counts.get(area, 0) + 1
         rec = {"path": rel, "added": added, "deleted": deleted}
-        if rel.startswith(MECHANICAL_PREFIXES) or rel.endswith(MECHANICAL_SUFFIXES):
+        if is_test_or_doc_path(rel) or rel.startswith(MECHANICAL_PREFIXES) or rel.endswith(MECHANICAL_SUFFIXES):
             mechanical.append(rec)
         else:
             logic.append(rec)
@@ -271,7 +254,8 @@ def call_openai_compatible_reviewer(
         "你是严格的高危缺陷评审官（仅报告可证明的 P1 阻断级漏洞/数据损坏/权限绕过/并发竞态，"
         "忽略代码风格吹毛求疵）。请只返回 JSON："
         '{"p1_findings": [{"file": "...", "line": 1, "title": "...", "reason": "...", "fix": "..."}], '
-        '"tier3_questions": ["..."]}。'
+        '"spot_checks": ["..."], "reverse_questions": ["..."], "tier3_questions": ["..."], "summary": "一句中文结论"}。'
+        "严禁对截断或未完整展示的文件报 P1，请放入 spot_checks。"
         f"当前风险等级：{tier}。{domain_block}\n\nDiff 与源码上下文：\n{diff_chunk}"
     )
     endpoint = chat_completions_endpoint(api_base)
@@ -284,7 +268,7 @@ def call_openai_compatible_reviewer(
         "temperature": 0.1,
         "response_format": {"type": "json_object"},
         "messages": [
-            {"role": "system", "content": "Output valid JSON only with keys p1_findings and tier3_questions."},
+            {"role": "system", "content": "Output valid JSON only with keys p1_findings, spot_checks, reverse_questions, tier3_questions, and summary."},
             {"role": "user", "content": prompt},
         ],
         **build_reviewer_extra_payload(model),
@@ -301,16 +285,28 @@ def call_openai_compatible_reviewer(
     try:
         parsed = json.loads(content)
         if not isinstance(parsed, dict):
-            return {"p1_findings": [], "tier3_questions": []}
+            return {"status": "completed", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": ""}
         findings = [
             _normalize_p1_finding(item)
             for item in (parsed.get("p1_findings") or [])
             if isinstance(item, dict)
         ]
-        parsed["p1_findings"] = findings
-        return parsed
+        questions = list(dict.fromkeys(
+            str(q).strip()
+            for q in (parsed.get("tier3_questions") or []) + (parsed.get("reverse_questions") or [])
+            if str(q).strip()
+        ))
+        return {
+            **parsed,
+            "status": "completed",
+            "p1_findings": findings,
+            "spot_checks": [str(s).strip() for s in (parsed.get("spot_checks") or []) if str(s).strip()],
+            "reverse_questions": questions,
+            "tier3_questions": questions,
+            "summary": str(parsed.get("summary") or "").strip(),
+        }
     except json.JSONDecodeError:
-        return {"p1_findings": [], "tier3_questions": []}
+        return {"status": "completed", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": ""}
 
 
 def render_review_cockpit(
@@ -329,15 +325,22 @@ def render_review_cockpit(
     commit_sha: str = "",
     coverage: str = "",
     cross_file_risks: list[str] | None = None,
+    tier_reasons: list[str] | None = None,
+    spot_checks: list[str] | None = None,
+    overlaps: list[dict[str, Any]] | None = None,
+    forge: str = "gitlab",
 ) -> str:
     tier_label = {
         "Tier-1": "Tier-1（低风险 / 机械变更）",
         "Tier-2": "Tier-2（常规业务 / 运行时变更）",
         "Tier-3": "Tier-3（单向门 / 架构师审查）",
     }.get(tier, tier)
+    tier_cell = f"**{tier_label}**" + (f" — 依据：{', '.join(tier_reasons[:3])}" if tier_reasons else "")
     impact = ", ".join(f"`{k}` ({v})" for k, v in sorted(area_counts.items())) or "无"
     total_logic_lines = sum(x["added"] for x in logic)
     sha_tag = f" sha: `{commit_sha[:8]}`" if commit_sha else ""
+    is_gh = forge == "github"
+    req_word = "PR" if is_gh else "MR"
 
     lines = [
         cfg.review_marker,
@@ -346,7 +349,7 @@ def render_review_cockpit(
         "",
         "| 维度 | 结论 |",
         "| :--- | :--- |",
-        f"| **Risk Tier** | **{tier_label}** |",
+        f"| **Risk Tier** | {tier_cell} |",
         f"| **Work-Item** | `{work_item}` |",
         f"| **Cross-Model Review** | `author={author_model}` → `reviewer={reviewer_model}`（status: `{status}`{f', {coverage}' if coverage else ''}） |",
         f"| **Impact Map** | {impact} |",
@@ -362,6 +365,12 @@ def render_review_cockpit(
     ]
     if not p1_findings:
         lines.append("- Zero P1 blockers reported（未发现可证明的 P1 阻断级缺陷）。")
+        cta = (
+            "CI 全绿后可 Approve、👍、评论 `/enqueue` 或贴 `mq:ready` 入队。"
+            if is_gh
+            else "CI 全绿后可点 👍 或贴 `mq:ready` 进入串行 FF 合并队列。"
+        )
+        lines.append(f"- **下一步放行**：{cta}")
     else:
         for item in p1_findings[: cfg.max_inline_p1]:
             desc = str(item.get("issue") or item.get("reason") or "").strip()
@@ -370,17 +379,29 @@ def render_review_cockpit(
             lines.append(
                 f"- **[P1]** `{item.get('file', '?')}:{item.get('line', '?')}` — {detail}（修复建议：{item.get('fix', '')}）"
             )
+        fix_flag = f"--forge github --pr <NUM>" if is_gh else f"--forge gitlab --mr <IID>"
+        lines.append(
+            f"- **一键核查与修复**：贴 `ai:fix-review` 标签或运行 `ai-devkit ci fix-dispatch {fix_flag}`（人类分支出伴随 Draft 子 {req_word}）。"
+        )
     if cross_file_risks:
         lines += ["", "### Stage-1 跨文件抽查提示"]
         lines.extend(f"- {risk}" for risk in cross_file_risks[:5])
+    if spot_checks:
+        lines += ["", "### 建议人工抽查项（非 P1 阻断）"]
+        lines.extend(f"- {item}" for item in spot_checks[:10])
 
+    advisories: list[str] = []
     if len(logic) > cfg.large_mr_logic_files or total_logic_lines > cfg.large_mr_logic_lines:
-        lines += [
-            "",
-            "### 协作体量提示",
-            f"- **大 PR/MR 建议**：本次逻辑变更触及 **{len(logic)} 个文件（+{total_logic_lines} 行）**，"
-            f"建议拆分为更小的堆叠变更（推荐 <= {cfg.large_mr_logic_files} 文件 / <= {cfg.large_mr_logic_lines} 行）。",
-        ]
+        advisories.append(
+            f"- **大 {req_word} 建议**：本次逻辑变更触及 **{len(logic)} 个文件（+{total_logic_lines} 行）**，"
+            f"建议拆分为更小的堆叠变更（推荐 <= {cfg.large_mr_logic_files} 文件 / <= {cfg.large_mr_logic_lines} 行）。"
+        )
+    for ov in (overlaps or [])[:5]:
+        shared_str = ", ".join(f"`{p}`" for p in (ov.get("files") or [])[:5])
+        advisories.append(f"- **跨 {req_word} 热点文件冲突提醒**（与 {ov.get('mr', '?')} 重叠）：{shared_str}")
+    if advisories:
+        lines += ["", "### 协作体量提示", *advisories]
+
     if tier == "Tier-3":
         qs = tier3_questions or [
             "该 Tier-3 变更是否具备可验证的零数据损耗回滚预案？",
@@ -394,42 +415,17 @@ def render_review_cockpit(
     return "\n".join(lines) + "\n"
 
 
-def upsert_gitlab_mr_note(
+def _write_review_artifact(
     cfg: DevKitConfig,
-    mr_iid: int,
-    body: str,
+    meta: dict[str, Any],
+    p1_findings: list[dict[str, Any]],
+    coverage: str,
     *,
-    env: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    api, proj, tok = cfg.resolve_gitlab_auth(env)
-    if not (api and proj and tok):
-        return {"posted": False, "reason": "GITLAB_API_URL / PROJECT_ID / TOKEN not configured"}
-    headers = {"PRIVATE-TOKEN": tok, "Content-Type": "application/json"}
-    req_list = urllib.request.Request(f"{api}/projects/{proj}/merge_requests/{mr_iid}/notes?per_page=100", headers=headers)
-    with urllib.request.urlopen(req_list, timeout=20) as resp:
-        notes = json.loads(resp.read().decode("utf-8"))
-    for note in notes if isinstance(notes, list) else []:
-        if cfg.review_marker in str(note.get("body") or ""):
-            req_put = urllib.request.Request(
-                f"{api}/projects/{proj}/merge_requests/{mr_iid}/notes/{note['id']}",
-                data=json.dumps({"body": body}).encode("utf-8"),
-                method="PUT",
-                headers=headers,
-            )
-            with urllib.request.urlopen(req_put, timeout=20) as r2:
-                return {"posted": True, "action": "updated", "note_id": json.loads(r2.read().decode("utf-8")).get("id")}
-    req_post = urllib.request.Request(
-        f"{api}/projects/{proj}/merge_requests/{mr_iid}/notes",
-        data=json.dumps({"body": body}).encode("utf-8"),
-        method="POST",
-        headers=headers,
-    )
-    with urllib.request.urlopen(req_post, timeout=20) as r2:
-        return {"posted": True, "action": "created", "note_id": json.loads(r2.read().decode("utf-8")).get("id")}
-
-
-def _write_review_artifact(cfg: DevKitConfig, meta: dict[str, Any], p1_findings: list[dict[str, Any]], coverage: str) -> str:
-    art_path = cfg.repo_root / cfg.review_artifact_path
+    artifact_path: str = "",
+) -> str:
+    art_path = Path(artifact_path) if artifact_path else (cfg.repo_root / cfg.review_artifact_path)
+    if not art_path.is_absolute():
+        art_path = cfg.repo_root / art_path
     art_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         **meta,
@@ -446,6 +442,8 @@ def run_mr_review(
     mr_iid: int | None = None,
     post_comment: bool = False,
     forge: str = "auto",
+    no_inline: bool = False,
+    artifact_path: str = "",
     write_artifact: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -470,7 +468,7 @@ def run_mr_review(
 
     logic, mechanical, area_counts = group_changes(numstat.splitlines())
     all_files = [x["path"] for x in logic + mechanical]
-    tier = classify_tier(cfg, all_files)
+    tier, tier_reasons = explain_files_tier(all_files, cfg)
     api_base, api_key, reviewer_model, family_note = select_reviewer_backend(cfg, author_model, env=src)
     alt_base = str(src.get("AI_REVIEW_ALT_API_BASE") or "").strip().rstrip("/")
     alt_key = str(src.get("AI_REVIEW_ALT_API_KEY") or "").strip()
@@ -478,6 +476,8 @@ def run_mr_review(
     p1_findings: list[dict[str, Any]] = []
     tier3_questions: list[str] = []
     cross_file_risks: list[str] = []
+    spot_checks: list[str] = []
+    overlaps: list[dict[str, Any]] = []
     coverage = "deterministic"
     status = "completed"
 
@@ -488,14 +488,27 @@ def run_mr_review(
         if gh_repo and gh_tok:
             gh_client = GitHubClient(gh_repo, gh_tok, api_url=gh_api)
             src_br = str(src.get("GITHUB_HEAD_REF") or "")
+            tgt_br = str(src.get("GITHUB_BASE_REF") or "")
             if patch_id and src_br:
                 reused = try_reuse_completed_review_github(gh_client, source_branch=src_br, patch_id=patch_id, tier=tier)
-    elif mr_iid and patch_id:
+            if mr_iid:
+                overlaps = detect_active_pr_overlaps_github(
+                    gh_client, mr_iid, all_files,
+                    current_target_branch=tgt_br, current_source_branch=src_br, skip_fn=_should_skip_review,
+                )
+    else:
         gl_api, gl_proj, gl_tok = cfg.resolve_gitlab_auth(src)
-        if gl_api and gl_proj and gl_tok:
-            reused = try_reuse_completed_review(
-                api_url=gl_api, project_id=gl_proj, mr_iid=str(mr_iid), token=gl_tok,
-                patch_id=patch_id, tier=tier, artifact_path=cfg.review_artifact_path,
+        if mr_iid and gl_api and gl_proj and gl_tok:
+            if patch_id:
+                reused = try_reuse_completed_review(
+                    api_url=gl_api, project_id=gl_proj, mr_iid=str(mr_iid), token=gl_tok,
+                    patch_id=patch_id, tier=tier, artifact_path=artifact_path or cfg.review_artifact_path,
+                )
+            overlaps = detect_active_mr_overlaps(
+                gl_api, gl_proj, mr_iid, gl_tok, all_files,
+                current_target_branch=str(src.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") or ""),
+                current_source_branch=str(src.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") or ""),
+                skip_fn=_should_skip_review,
             )
 
     if reused is not None:
@@ -521,48 +534,79 @@ def run_mr_review(
         )
         domain_prompts = match_domain_contracts(cfg, all_files)
         can_failover = bool(alt_base and alt_key and alt_model and (alt_base, alt_model) != (api_base, reviewer_model))
-        used_failover = False
-        for chunk in packed:
+
+        def _exec_chunk(chunk: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+            diff_only = str(chunk.get("diff_only") or chunk.get("diff") or "")
+            visible = extract_visible_diff_files(diff_only) or set(chunk.get("files") or [])
+            trunc = bool(chunk.get("truncated"))
+            used_fb = False
             try:
-                res = call_openai_compatible_reviewer(
+                raw_res = call_openai_compatible_reviewer(
                     api_base=api_base, api_key=api_key, model=reviewer_model,
                     diff_chunk=chunk["diff"], tier=tier, domain_prompts=domain_prompts,
                 )
-                p1_findings.extend(_normalize_p1_finding(x) for x in (res.get("p1_findings") or []) if isinstance(x, dict))
-                tier3_questions.extend(str(q) for q in (res.get("tier3_questions") or []) if str(q).strip())
             except Exception as exc:
                 print(f"[mr_review] WARN: reviewer chunk {chunk.get('index', '?')} failed on {reviewer_model}: {exc}", file=sys.stderr)
-                if can_failover:
-                    try:
-                        res = call_openai_compatible_reviewer(
-                            api_base=alt_base, api_key=alt_key, model=alt_model,
-                            diff_chunk=chunk["diff"], tier=tier, domain_prompts=domain_prompts,
-                        )
-                        p1_findings.extend(_normalize_p1_finding(x) for x in (res.get("p1_findings") or []) if isinstance(x, dict))
-                        tier3_questions.extend(str(q) for q in (res.get("tier3_questions") or []) if str(q).strip())
-                        used_failover = True
-                        continue
-                    except Exception as exc2:
-                        print(f"[mr_review] WARN: alt failover chunk {chunk.get('index', '?')} failed on {alt_model}: {exc2}", file=sys.stderr)
-                status = "partial_llm_error"
-        if used_failover:
+                if not can_failover:
+                    return {"status": "error", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": str(exc)}, False
+                try:
+                    raw_res = call_openai_compatible_reviewer(
+                        api_base=alt_base, api_key=alt_key, model=alt_model,
+                        diff_chunk=chunk["diff"], tier=tier, domain_prompts=domain_prompts,
+                    )
+                    used_fb = True
+                except Exception as exc2:
+                    print(f"[mr_review] WARN: alt failover chunk {chunk.get('index', '?')} failed on {alt_model}: {exc2}", file=sys.stderr)
+                    return {"status": "error", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": str(exc2)}, False
+            norm_p1s = [_normalize_p1_finding(x) for x in (raw_res.get("p1_findings") or []) if isinstance(x, dict)]
+            real_p1s, demoted = filter_truncated_p1_findings(norm_p1s, visible, trunc)
+            checks = list(dict.fromkeys([*(str(x) for x in (raw_res.get("spot_checks") or [])), *demoted]))
+            return {
+                "status": "completed",
+                "p1_findings": real_p1s,
+                "spot_checks": checks,
+                "reverse_questions": [str(q) for q in (raw_res.get("reverse_questions") or []) if str(q).strip()],
+                "tier3_questions": [str(q) for q in (raw_res.get("tier3_questions") or []) if str(q).strip()],
+                "summary": str(raw_res.get("summary") or "").strip(),
+            }, used_fb
+
+        if len(packed) <= 1:
+            outcomes = [_exec_chunk(ch) for ch in packed]
+        else:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=min(3, len(packed))) as pool:
+                outcomes = list(pool.map(_exec_chunk, packed))
+        chunk_results = [o[0] for o in outcomes]
+        if any(o[1] for o in outcomes):
             reviewer_model = alt_model
             family_note = f"alt-failover ({author_model} -> {alt_model})"
+        if packed:
+            reviewed_files = [f for ch in packed for f in (ch.get("files") or [])]
+            merged = merge_chunk_reviews(
+                chunk_results, reviewed_files=reviewed_files, omitted_files=omitted,
+                contracts=domain_prompts, max_chunks=max_chunks,
+            )
+            p1_findings = list(merged["p1_findings"])
+            tier3_questions = list(merged["tier3_questions"])
+            spot_checks = list(merged["spot_checks"])
+            status = str(merged["status"])
         coverage = f"{len(packed)} chunk(s), {len(omitted)} omitted"
 
     markdown = render_review_cockpit(
         cfg, tier=tier, work_item=work_item, author_model=author_model, reviewer_model=reviewer_model,
         logic=logic, mechanical=mechanical, area_counts=area_counts, p1_findings=p1_findings,
         tier3_questions=tier3_questions, status=status, commit_sha=commit_sha, coverage=coverage,
-        cross_file_risks=cross_file_risks,
+        cross_file_risks=cross_file_risks, tier_reasons=tier_reasons, spot_checks=spot_checks,
+        overlaps=overlaps, forge=eff_forge,
     )
     meta: dict[str, Any] = {
-        "forge": eff_forge, "tier": tier, "work_item": work_item, "author_model": author_model,
-        "reviewer_model": reviewer_model, "family_note": family_note, "commit_sha": commit_sha, "patch_id": patch_id,
-        "p1_count": len(p1_findings), "status": status, "coverage": coverage, "reused": reused is not None,
+        "forge": eff_forge, "tier": tier, "tier_reasons": tier_reasons, "work_item": work_item,
+        "author_model": author_model, "reviewer_model": reviewer_model, "family_note": family_note,
+        "commit_sha": commit_sha, "patch_id": patch_id, "p1_count": len(p1_findings),
+        "status": status, "coverage": coverage, "reused": reused is not None,
+        "reused_from": str(reused.get("reused_from") or "") if reused else "", "overlaps": overlaps,
     }
     if write_artifact:
-        meta["artifact_path"] = _write_review_artifact(cfg, meta, p1_findings, coverage)
+        meta["artifact_path"] = _write_review_artifact(cfg, meta, p1_findings, coverage, artifact_path=artifact_path)
     repo_or_proj = cfg.github_repo or cfg.gitlab_project_id or cfg.project_name
     meta["telemetry"] = emit_otel_span(
         name="ai_devkit.mr_review",
@@ -578,12 +622,17 @@ def run_mr_review(
     )
     if post_comment and mr_iid:
         if eff_forge == "github" and gh_client is not None:
+            append_github_step_summary(markdown, env=src)
             meta["github_comment"] = gh_client.upsert_pr_comment(mr_iid, cfg.review_marker, markdown)
-            if p1_findings:
+            if p1_findings and not no_inline:
                 meta["inline_posted"] = gh_client.post_inline_p1_comments(
-                    mr_iid, commit_sha, p1_findings, marker_prefix="ai-devkit-inline", max_inline=cfg.max_inline_p1
+                    mr_iid, commit_sha, p1_findings, marker_prefix=cfg.inline_marker_prefix, max_inline=cfg.max_inline_p1
                 )
-            meta["label_sync"] = _sync_github_pr_review_labels(gh_client, mr_iid, tier, p1_findings, status)
+            meta["label_sync"] = _sync_github_pr_review_labels(gh_client, mr_iid, tier, p1_findings, status, env=src)
         elif eff_forge == "gitlab":
             meta["gitlab_note"] = upsert_gitlab_mr_note(cfg, mr_iid, markdown, env=src)
+            if p1_findings and not no_inline:
+                meta["inline_posted"] = post_gitlab_inline_p1_discussions(
+                    cfg, mr_iid, p1_findings, marker_prefix=cfg.inline_marker_prefix, env=src
+                )
     return markdown, meta

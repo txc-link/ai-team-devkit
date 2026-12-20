@@ -5,7 +5,7 @@ import json
 import re
 import sys
 import time
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 import urllib.parse
 import urllib.request
 
@@ -298,8 +298,9 @@ def _sync_states_to_multica(
     mr_states: list[tuple[dict[str, Any], dict[str, str]]],
     *,
     dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> int:
-    mc_url, mc_ws, mc_tok = cfg.resolve_multica_auth()
+    mc_url, mc_ws, mc_tok = cfg.resolve_multica_auth(env)
     if dry_run or not (mc_url and mc_tok and mc_ws) or not mr_states:
         return 0
     try:
@@ -365,6 +366,7 @@ def run_health_radar_tick(
     reconcile_seconds: int = 300,
     fix_dispatcher_fn: Callable[[int, str], dict[str, Any]] | None = None,
     dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Run one non-blocking radar pass across open GitLab MRs."""
     default_branch = cfg.default_branch
@@ -502,7 +504,7 @@ def run_health_radar_tick(
     for merged in recent_merged[:15]:
         mr_states.append((merged, classify_mr_health_state(merged, "Tier-1", default_branch=default_branch)))
 
-    mc_synced = _sync_states_to_multica(cfg, project_id, mr_states, dry_run=dry_run)
+    mc_synced = _sync_states_to_multica(cfg, project_id, mr_states, dry_run=dry_run, env=env)
     state.last_main_sha = main_sha
     state.last_full_scan_ts = now
     return {

@@ -235,6 +235,47 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
                         f"{df}:{lineno}: bare heredoc in RUN without BuildKit syntax directive",
                     )
 
+    def test_v23_gitlab_ci_template_parity_and_yaml_lint_guards(self):
+        expected_sha = "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+        raw = (REPO_ROOT / "ai_devkit" / "templates" / "gitlab-ci.yml.tmpl").read_text(encoding="utf-8")
+        rendered = raw.format(ci_python_image="python:3.12-slim", runner_tags_yaml="    - docker")
+        for needle in (
+            expected_sha,
+            "sha256sum -c -",
+            "conflict-fast-fail:",
+            "mechanical-gates-and-secrets:",
+            "rebase-reuse --forge gitlab --plan",
+            "--emit-verdict unit-tests",
+            "mr-ai-review:",
+            "overlap-notify --forge gitlab",
+            "ai-review-fix-dispatch:",
+            "ai-autofix-generate:",
+            "multica-notify --forge gitlab --pipeline-status auto",
+            "multica-kb-sync:",
+            "weekly-northstar-and-entropy-gc:",
+            "optional: true",
+            "GIT_DEPTH: \"0\"",
+            "CI_MERGE_REQUEST_DIFF_BASE_SHA",
+        ):
+            self.assertIn(needle, rendered)
+        for bad in (
+            r"10\.103\.",
+            r"192\.168\.",
+            r"sleepnow\.top",
+            "uni" + "stip",
+            "gep-stack-" + "poc",
+        ):
+            self.assertIsNone(re.search(bad, rendered, re.I), f"gitlab-ci.yml.tmpl matched forbidden pattern {bad}")
+
+        # GitLab CI lint guard: never mix top-level `when:` with `rules:` in the same job.
+        job_blocks = re.split(r"(?m)^(?=[A-Za-z0-9_.-]+:\s*$)", rendered)
+        for blk in job_blocks:
+            if not blk.strip():
+                continue
+            has_rules = bool(re.search(r"(?m)^  rules:\s*$", blk))
+            has_top_when = bool(re.search(r"(?m)^  when:\s*\S+", blk))
+            self.assertFalse(has_rules and has_top_when, f"Job mixes top-level when: with rules:\n{blk[:200]}")
+
 
 if __name__ == "__main__":
     unittest.main()

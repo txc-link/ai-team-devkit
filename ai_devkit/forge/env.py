@@ -216,6 +216,10 @@ def resolve_change_context(
 
     num = str(e.get("CI_MERGE_REQUEST_IID") or "").strip()
     title = str(e.get("CI_MERGE_REQUEST_TITLE") or "").strip()
+    proj_url = str(e.get("CI_MERGE_REQUEST_PROJECT_URL") or e.get("CI_PROJECT_URL") or "").strip().rstrip("/")
+    web_url = str(e.get("CI_MERGE_REQUEST_URL") or "").strip() or (
+        f"{proj_url}/-/merge_requests/{num}" if (proj_url and num) else proj_url
+    )
     return {
         "forge": "gitlab",
         "is_change_request": bool(num),
@@ -230,5 +234,5 @@ def resolve_change_context(
         "head_sha": str(e.get("CI_COMMIT_SHA") or "").strip(),
         "default_branch": str(e.get("CI_DEFAULT_BRANCH") or "main").strip(),
         "repo": str(e.get("CI_PROJECT_PATH") or "").strip(),
-        "web_url": str(e.get("CI_MERGE_REQUEST_PROJECT_URL") or "").strip(),
+        "web_url": web_url,
     }
