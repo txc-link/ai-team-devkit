@@ -338,6 +338,9 @@ class DevKitConfig:
     review_domain_contracts: list[dict[str, Any]] = field(default_factory=list)
     review_author_family_overrides: dict[str, str] = field(default_factory=dict)
     review_bot_routing: dict[str, str] = field(default_factory=dict)
+    review_bot_routing_rules: list[dict[str, Any]] = field(default_factory=list)
+    review_bot_escalation_order: tuple[str, ...] = ()
+    fixing_timeout_minutes: int = 30
     mq_require_ai_zero_p1_tiers: tuple[str, ...] = ("Tier-1",)
     large_mr_logic_lines: int = 600
     large_mr_logic_files: int = 12
@@ -570,6 +573,9 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             for k, v in (rv.get("bot_routing") if isinstance(rv.get("bot_routing"), dict) else {}).items()
             if str(k).strip() and str(v).strip()
         },
+        review_bot_routing_rules=_list_of_dicts(rv.get("bot_routing_rules")),
+        review_bot_escalation_order=_tup(rv.get("bot_escalation_order"), ()),
+        fixing_timeout_minutes=int(rv.get("fixing_timeout_minutes") or 30),
         mq_require_ai_zero_p1_tiers=_tup(
             rt.get("mq_require_ai_zero_p1_tiers")
             if rt.get("mq_require_ai_zero_p1_tiers") is not None

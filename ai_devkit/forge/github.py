@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import io
 import json
+from pathlib import Path
 import re
 import subprocess
+import time
 from typing import Any, Callable
 import urllib.error
 import urllib.parse
@@ -233,6 +235,9 @@ class GitHubClient:
         token: str = "",
         api_url: str = DEFAULT_GITHUB_API,
         token_provider: Callable[[], str] | None = None,
+        etag_cache_path: Path | None = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        max_backoff_s: float = 60.0,
     ):
         self.repo = repo.strip().strip("/")
         self.token = token.strip()
@@ -240,6 +245,48 @@ class GitHubClient:
         self._token_provider = token_provider
         self._opener = _build_opener()
         self._role_cache: dict[str, dict[str, Any]] = {}
+        self._etag_cache_path = Path(etag_cache_path) if etag_cache_path else None
+        self._etag_cache: dict[str, dict[str, Any]] = self._load_etag_cache()
+        self._sleep = sleep_fn
+        self._max_backoff_s = max_backoff_s
+        self.last_rate_limit: dict[str, int] = {}
+
+    def _load_etag_cache(self) -> dict[str, dict[str, Any]]:
+        if self._etag_cache_path and self._etag_cache_path.is_file():
+            try:
+                raw = json.loads(self._etag_cache_path.read_text(encoding="utf-8"))
+                return raw if isinstance(raw, dict) else {}
+            except Exception:
+                pass
+        return {}
+
+    def _save_etag_cache(self) -> None:
+        if not self._etag_cache_path:
+            return
+        try:
+            self._etag_cache_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._etag_cache_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._etag_cache, ensure_ascii=False), encoding="utf-8")
+            tmp.replace(self._etag_cache_path)
+        except Exception:
+            pass
+
+    def _record_rate_limit(self, headers: Any) -> None:
+        for hdr, key in (("X-RateLimit-Remaining", "remaining"), ("X-RateLimit-Limit", "limit"), ("X-RateLimit-Reset", "reset")):
+            val = str((headers or {}).get(hdr) or "").strip()
+            if val.isdigit():
+                self.last_rate_limit[key] = int(val)
+
+    def _rate_limit_wait(self, exc: urllib.error.HTTPError, attempt: int) -> float | None:
+        if exc.code not in (403, 429):
+            return None
+        retry_after = str((exc.headers or {}).get("Retry-After") or "").strip()
+        remaining = str((exc.headers or {}).get("X-RateLimit-Remaining") or "").strip()
+        reset = str((exc.headers or {}).get("X-RateLimit-Reset") or "").strip()
+        if exc.code == 403 and not retry_after and remaining != "0":
+            return None
+        wait = float(retry_after) if retry_after.isdigit() else (float(max(1, int(reset) - int(time.time()))) if reset.isdigit() else float(2 ** attempt))
+        return min(max(0.0, wait), self._max_backoff_s)
 
     def _headers(self, *, accept: str = "application/vnd.github+json", content_type: str = "") -> dict[str, str]:
         hdrs = {
@@ -279,17 +326,65 @@ class GitHubClient:
             raise RuntimeError(f"gh api {method} {rel} failed: {(proc.stderr or proc.stdout).strip()[:300]}")
         return proc.stdout
 
-    def _open_with_refresh(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> bytes:
-        for attempt in range(2):
+    def _open_response(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> tuple[bytes, Any]:
+        refreshed = False
+        rl_retries = 0
+        for _ in range(4):
             try:
                 with self._opener.open(make_req(), timeout=timeout) as resp:
-                    return resp.read()
+                    hdrs = getattr(resp, "headers", None)
+                    self._record_rate_limit(hdrs)
+                    return resp.read(), hdrs
             except urllib.error.HTTPError as exc:
-                if exc.code == 401 and attempt == 0 and self._token_provider is not None:
+                self._record_rate_limit(exc.headers)
+                if exc.code == 401 and not refreshed and self._token_provider is not None:
                     self.token = self._token_provider().strip()
+                    refreshed = True
+                    continue
+                wait = self._rate_limit_wait(exc, rl_retries) if rl_retries < 2 else None
+                if wait is not None:
+                    self._sleep(wait)
+                    rl_retries += 1
                     continue
                 raise
         raise RuntimeError("GitHub request retry exhausted")
+
+    def _open_with_refresh(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> bytes:
+        data, _ = self._open_response(make_req, timeout)
+        return data
+
+    def req_conditional(self, path: str, params: dict[str, Any] | None = None) -> tuple[Any, bool]:
+        if not self.token:
+            return self.req("GET", path, params=params), False
+        url = self._build_url(path, params)
+        cached = self._etag_cache.get(url)
+        def _make_req() -> urllib.request.Request:
+            hdrs = self._headers()
+            if isinstance(cached, dict) and cached.get("etag"):
+                hdrs["If-None-Match"] = str(cached["etag"])
+            return urllib.request.Request(url, method="GET", headers=hdrs)
+        try:
+            raw_bytes, hdrs = self._open_response(_make_req, timeout=25)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and isinstance(cached, dict) and "body" in cached:
+                return cached["body"], True
+            raise
+        raw = raw_bytes.decode("utf-8", errors="replace")
+        parsed = json.loads(raw) if raw.strip() else {}
+        etag = str((hdrs or {}).get("ETag") or "").strip()
+        if etag:
+            self._etag_cache[url] = {"etag": etag, "body": parsed}
+            self._save_etag_cache()
+        return parsed, False
+
+    def list_pull_requests_conditional(
+        self, *, state: str = "open", per_page: int = 100, sort: str = "updated", direction: str = "desc"
+    ) -> tuple[list[dict[str, Any]], bool]:
+        data, not_mod = self.req_conditional(
+            f"repos/{self.repo}/pulls",
+            params={"state": state, "per_page": per_page, "sort": sort, "direction": direction},
+        )
+        return ([x for x in data if isinstance(x, dict)] if isinstance(data, list) else []), not_mod
 
     def req(
         self, method: str, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None

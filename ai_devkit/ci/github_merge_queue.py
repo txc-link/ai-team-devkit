@@ -1,9 +1,11 @@
 """GitHub Tiered Serial Merge Queue, Conflict/Stacked-Target Radar & Slash-Command Handler."""
 from __future__ import annotations
 
+import datetime as dt
 import os
 import re
 from typing import Any, Callable
+import urllib.error
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient, is_github_bot, normalize_pr
@@ -29,6 +31,11 @@ from .merge_queue import (
 )
 
 SLASH_CMD_RE = re.compile(r"^\s*(/(?:enqueue|rebase|approve-tier3|fix-review|fix-conflict))\b", re.I)
+AI_CONFLICT_LABEL = "ai:conflict"
+FIXING_LABEL = "ai:fixing"
+FIX_FAILED_LABEL = "ai:fix-failed"
+WATCHDOG_MARKER_PREFIX = "ai-devkit-fixing-watchdog"
+DISPATCH_MARKER_RE = re.compile(r"<!--\s*ai-devkit-fix-dispatch:\d+:([0-9a-fA-F]{7,40})\s*-->")
 
 
 def _github_label_events_to_gitlab_shape(
@@ -213,6 +220,18 @@ def process_github_queue(
         return {"queue_length": 0, "action": "idle", "detail": "No eligible PRs in GitHub merge queue"}
 
     candidates.sort(key=lambda item: (item[0], item[1]))
+    skipped_conflicts: list[dict[str, Any]] = []
+    blocked_files: set[str] = set()
+    bypassed_prs: list[int] = []
+    waiting_head: dict[str, Any] | None = None
+    mq_marker = cfg.mq_status_marker or MQ_STATUS_NOTE_MARKER
+
+    def _mark_conflict(num: int, pr: dict[str, Any], why: str) -> None:
+        skipped_conflicts.append({"pr": num, "reason": why})
+        if not dry_run:
+            client.set_pr_labels(num, current_labels=pr["labels"], add=AI_CONFLICT_LABEL, remove=label)
+            client.upsert_pr_comment(num, mq_marker, f"{mq_marker}\n[Merge Queue] 已标记 `{AI_CONFLICT_LABEL}` 并移出 `{label}`（继续推进后续 PR）：{why}")
+
     for _, num, pr, files, trigger, label_events, members, awards in candidates:
         tier = classify_mr_tier(cfg, pr, files)
         author_id = (pr.get("author") or {}).get("id")
@@ -237,27 +256,112 @@ def process_github_queue(
             "queue_length": len(candidates), "head_pr_number": num, "title": pr.get("title"),
             "tier": tier, "trigger": trigger, "decision": decision, "reason": reason, "dry_run": dry_run,
         }
+        if decision == "dequeue" and (pr.get("has_conflicts") or pr.get("detailed_merge_status") == "conflict"):
+            _mark_conflict(num, pr, reason)
+            continue
         if decision == "dequeue" and trigger != "label":
             continue
+        if waiting_head is not None:
+            file_set = set(files)
+            if decision != "merge" or not file_set or not file_set.isdisjoint(blocked_files):
+                blocked_files.update(file_set)
+                bypassed_prs.append(num)
+                continue
+            res["fast_lane"] = True
+            res["bypassed_prs"] = list(bypassed_prs)
         if dry_run:
+            if decision == "wait_ci" and waiting_head is None:
+                waiting_head = res
+                blocked_files.update(files)
+                bypassed_prs.append(num)
+                continue
+            if skipped_conflicts:
+                res["skipped_conflicts"] = skipped_conflicts
             return res
-        if decision == "rebase":
-            client.update_pr_branch(num)
-            res["executed"] = "triggered_update_branch"
-        elif decision == "merge":
-            client.merge_pr(num, pr["sha"], method=merge_method)
-            if pr.get("source_branch") and pr["source_branch"] != cfg.default_branch:
-                client.delete_branch(pr["source_branch"])
-            res["executed"] = f"merged_{merge_method}"
+        if decision in ("rebase", "merge"):
+            try:
+                if decision == "rebase":
+                    client.update_pr_branch(num)
+                    res["executed"] = "triggered_update_branch"
+                    if waiting_head is None:
+                        waiting_head = res
+                        blocked_files.update(files)
+                        bypassed_prs.append(num)
+                        continue
+                else:
+                    client.merge_pr(num, pr["sha"], method=merge_method)
+                    if pr.get("source_branch") and pr["source_branch"] != cfg.default_branch:
+                        client.delete_branch(pr["source_branch"])
+                    res["executed"] = f"merged_{merge_method}"
+            except urllib.error.HTTPError as exc:
+                if exc.code in (409, 422):
+                    _mark_conflict(num, pr, f"HTTP {exc.code} 合并冲突")
+                    continue
+                raise
         elif decision == "dequeue":
             client.set_pr_labels(num, current_labels=pr["labels"], remove=label)
-            mq_marker = cfg.mq_status_marker or MQ_STATUS_NOTE_MARKER
             client.upsert_pr_comment(num, mq_marker, f"{mq_marker}\n[Merge Queue] 已移除 `{label}`：{reason}")
             res["executed"] = "dequeued_with_note"
         else:
             res["executed"] = "waiting"
+            if waiting_head is None:
+                waiting_head = res
+                blocked_files.update(files)
+                bypassed_prs.append(num)
+                continue
+        if skipped_conflicts:
+            res["skipped_conflicts"] = skipped_conflicts
         return res
+    if waiting_head is not None:
+        if skipped_conflicts:
+            waiting_head["skipped_conflicts"] = skipped_conflicts
+        return waiting_head
+    if skipped_conflicts:
+        return {"queue_length": len(candidates), "action": "skipped_conflicts", "skipped_conflicts": skipped_conflicts, "dry_run": dry_run}
     return {"queue_length": 0, "action": "idle", "detail": "All candidate PRs skipped by safety rules"}
+
+
+def check_fixing_watchdog(
+    cfg: DevKitConfig,
+    client: GitHubClient,
+    pr: dict[str, Any],
+    *,
+    dry_run: bool = False,
+    now: dt.datetime | None = None,
+) -> dict[str, Any] | None:
+    """Recover stale `ai:fixing` PRs after `cfg.fixing_timeout_minutes`."""
+    labels_low = {lb.lower() for lb in pr["labels"]}
+    if FIXING_LABEL not in labels_low:
+        return None
+    num = int(pr["number"])
+    sha8 = str(pr.get("sha") or "")[:8]
+    cur_now = now or dt.datetime.now(dt.timezone.utc)
+    timeout_m = max(1, int(getattr(cfg, "fixing_timeout_minutes", 30) or 30))
+    labeled_at: dt.datetime | None = None
+    for ev in client.list_issue_events(num):
+        if str(ev.get("event") or "").lower() == "labeled" and str(((ev.get("label") or {}).get("name")) or "").lower() == FIXING_LABEL:
+            try:
+                ts = dt.datetime.fromisoformat(str(ev.get("created_at") or "").replace("Z", "+00:00"))
+                labeled_at = ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts
+            except ValueError:
+                pass
+    if labeled_at is None or (cur_now - labeled_at) < dt.timedelta(minutes=timeout_m):
+        return None
+    comments = client.list_issue_comments(num)
+    wd_marker = f"<!-- {WATCHDOG_MARKER_PREFIX}:{num}:{sha8} -->"
+    prior_wd = any(wd_marker in str(c.get("body") or "") for c in comments)
+    dispatch_shas = [m.group(1)[:8].lower() for c in comments for m in DISPATCH_MARKER_RE.finditer(str(c.get("body") or ""))]
+    if dispatch_shas and sha8 and dispatch_shas[-1] != sha8.lower():
+        action, add_lbl, msg = "cleared_after_push", "", f"{wd_marker}\n✅ Watchdog 检测到 HEAD 已推进至 `{sha8}`，已自动清除遗留 `{FIXING_LABEL}`。"
+    elif prior_wd:
+        action, add_lbl, msg = "escalated_fix_failed", FIX_FAILED_LABEL, f"{wd_marker}\n🚨 Watchdog 二次超时（>{timeout_m}m，SHA `{sha8}` 未推进），已切换为 `{FIX_FAILED_LABEL}` 等待人工介入。"
+    else:
+        add_lbl = FIX_CONFLICT_LABEL if pr.get("has_conflicts") else FIX_REVIEW_LABEL
+        action, msg = "requeued_round2", f"{wd_marker}\n⏱️ Watchdog 检测到 `{FIXING_LABEL}` 超时（>{timeout_m}m，SHA `{sha8}` 未推进），已释放并重挂 `{add_lbl}` 触发跨 Bot 第 2 轮升级。"
+    if not dry_run:
+        client.set_pr_labels(num, current_labels=pr["labels"], add=add_lbl, remove=FIXING_LABEL)
+        client.upsert_pr_comment(num, wd_marker, msg)
+    return {"pr": num, "action": action, "sha": sha8, "elapsed_minutes": round((cur_now - labeled_at).total_seconds() / 60.0, 1)}
 
 
 def run_github_health_radar(
@@ -267,9 +371,15 @@ def run_github_health_radar(
     dry_run: bool = False,
     dispatch_fixes: bool = True,
     fix_dispatcher_fn: Callable[[int, str], dict[str, Any]] | None = None,
+    use_etag: bool = False,
 ) -> dict[str, Any]:
     default_branch = cfg.default_branch
-    open_raw = client.list_pull_requests(state="open", max_pages=3)
+    if use_etag:
+        open_raw, not_modified = client.list_pull_requests_conditional(state="open")
+        if not_modified:
+            return {"scanned": False, "not_modified": True, "open_prs": len(open_raw), "conflicts_flagged": [], "conflicts_cleared": [], "stacked_warned": [], "watchdog_recovered": [], "fix_dispatches": []}
+    else:
+        open_raw = client.list_pull_requests(state="open", max_pages=3)
     merged_raw = client.list_pull_requests(state="closed", max_pages=1, sort="updated", direction="desc")
     merged_by_source = {
         str(((m.get("head") or {}).get("ref")) or ""): m
@@ -279,6 +389,7 @@ def run_github_health_radar(
     conflicts_flagged: list[int] = []
     conflicts_cleared: list[int] = []
     stacked_warned: list[int] = []
+    watchdog_recovered: list[dict[str, Any]] = []
     fix_dispatches: list[dict[str, Any]] = []
 
     for raw in open_raw:
@@ -287,6 +398,10 @@ def run_github_health_radar(
         pr = normalize_pr(detail)
         files = client.list_pr_files(num)
         labels_low = {lb.lower() for lb in pr["labels"]}
+        wd = check_fixing_watchdog(cfg, client, pr, dry_run=dry_run)
+        if wd is not None:
+            watchdog_recovered.append(wd)
+            labels_low = {lb.lower() for lb in pr["labels"]} if dry_run else (labels_low - {FIXING_LABEL})
         if pr["has_conflicts"]:
             conflicts_flagged.append(num)
             tgt = pr["target_branch"]
@@ -343,6 +458,7 @@ def run_github_health_radar(
         "conflicts_flagged": conflicts_flagged,
         "conflicts_cleared": conflicts_cleared,
         "stacked_warned": stacked_warned,
+        "watchdog_recovered": watchdog_recovered,
         "fix_dispatches": fix_dispatches,
     }
 

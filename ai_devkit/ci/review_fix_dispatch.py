@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import fnmatch
+import re
 import sys
 from typing import Any, Mapping
 
@@ -9,12 +11,14 @@ from ..config import DevKitConfig
 from ..forge.github import GitHubClient
 from ..forge.gitlab import gitlab_get_paginated
 from ..multica import fetch_all_issues, find_sandbox_agent_id, multica_request
+from ..tier_policy import classify_files_tier
 
 FIX_REVIEW_LABEL = "ai:fix-review"
 FIX_CONFLICT_LABEL = "ai:fix-conflict"
 FIXING_LABEL = "ai:fixing"
 FIX_FAILED_LABEL = "ai:fix-failed"
 FIX_MARKER_PREFIX = "ai-devkit-fix-review"
+FIX_AGENT_MARKER_RE = re.compile(r"<!--\s*ai-devkit-fix-agent:([^\s>]+)\s*-->")
 DEFAULT_MAX_DISPATCHES_PER_DAY = 10
 DEFAULT_MAX_DISPATCHES_PER_ITEM_DAY = 2
 DEFAULT_BOT_ROUTING = {
@@ -22,6 +26,7 @@ DEFAULT_BOT_ROUTING = {
     "bot:claude": "uni-ai-claude-bot",
     "bot:codex": "uni-ai-codex-worker",
 }
+DEFAULT_BOT_ESCALATION_ORDER = ("uni-ai-codex-worker", "uni-ai-claude-bot", "uni-ai-pi-bot")
 
 
 def bot_author_model(agent_name: str) -> str:
@@ -33,10 +38,38 @@ def bot_author_model(agent_name: str) -> str:
     return "codex"
 
 
+def _matches_routing_rule(rule: Mapping[str, Any], *, changed_files: list[str], tier: str, mode: str, labels_low: set[str]) -> bool:
+    if not isinstance(rule, Mapping) or not str(rule.get("agent") or "").strip():
+        return False
+    r_mode = str(rule.get("mode") or "").strip().lower()
+    if r_mode and r_mode != mode.lower():
+        return False
+    r_tier = str(rule.get("tier") or "").strip().lower()
+    if r_tier and r_tier != tier.lower():
+        return False
+    r_labels = [str(x).strip().lower() for x in (rule.get("labels") or []) if str(x).strip()]
+    if r_labels and not any(lb in labels_low for lb in r_labels):
+        return False
+    r_paths = [str(x).strip() for x in (rule.get("paths") or []) if str(x).strip()]
+    if r_paths:
+        if not changed_files:
+            return False
+        if not any(fp.startswith(pat) or fnmatch.fnmatch(fp, pat) for fp in changed_files for pat in r_paths):
+            return False
+    return bool(r_mode or r_tier or r_labels or r_paths)
+
+
 def resolve_bot_agent(
     labels: list[str],
     default_agent: str,
     routing: Mapping[str, str] | None = None,
+    *,
+    changed_files: list[str] | None = None,
+    tier: str = "",
+    mode: str = "",
+    routing_rules: list[dict[str, Any]] | None = None,
+    previous_agents: list[str] | None = None,
+    escalation_order: tuple[str, ...] | list[str] | None = None,
 ) -> str:
     low = {str(lb or "").strip().lower() for lb in labels}
     table = dict(DEFAULT_BOT_ROUTING)
@@ -48,7 +81,47 @@ def resolve_bot_agent(
     for label_name, bot_name in table.items():
         if label_name in low:
             return bot_name
-    return default_agent
+    selected = default_agent
+    for rule in routing_rules or ():
+        if _matches_routing_rule(rule, changed_files=changed_files or [], tier=tier, mode=mode, labels_low=low):
+            selected = str(rule["agent"]).strip()
+            break
+    prev = [str(a).strip() for a in (previous_agents or []) if str(a).strip()]
+    if prev and selected in prev:
+        order = tuple(str(a).strip() for a in (escalation_order or DEFAULT_BOT_ESCALATION_ORDER) if str(a).strip())
+        for cand in order:
+            if cand not in prev:
+                return cand
+    return selected
+
+
+def extract_previous_dispatch_agents(
+    issues: list[dict[str, Any]],
+    project_id: str,
+    item_num: str | int,
+    *,
+    marker_prefix: str = "",
+    now: dt.datetime | None = None,
+) -> list[str]:
+    """Return agents already dispatched for `(project_id, item_num)` inside the rolling 24h window."""
+    prefix = marker_prefix or FIX_MARKER_PREFIX
+    item_prefix = f"<!-- {prefix}:{project_id}:{item_num}:"
+    cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=24)
+    seen: list[str] = []
+    for it in issues if isinstance(issues, list) else []:
+        if not isinstance(it, dict) or item_prefix not in str(it.get("description") or ""):
+            continue
+        desc = str(it.get("description") or "")
+        try:
+            ts = dt.datetime.fromisoformat(str(it.get("created_at") or it.get("createdAt") or "").replace("Z", "+00:00"))
+            if (ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts) < cutoff:
+                continue
+        except ValueError:
+            continue
+        m = FIX_AGENT_MARKER_RE.search(desc)
+        if m and m.group(1) not in seen:
+            seen.append(m.group(1))
+    return seen
 
 
 def fix_review_marker(project_id: str, item_num: str | int, sha: str, mode: str = "review") -> str:
@@ -173,6 +246,8 @@ def build_fix_task_description(
     project_id: str = "",
     number: str | int = "",
     agent_name: str = "",
+    round_num: int = 1,
+    escalated_from: str = "",
 ) -> str:
     is_ai_branch = source_branch.startswith("ai/")
     is_gh = forge == "github"
@@ -183,11 +258,14 @@ def build_fix_task_description(
         if is_ai_branch
         else f"人类分支保护：禁止直接强推 `{source_branch}`，请基于它切出伴随 Draft 分支 `ai/fix-{mode}-<num>-<sha>` 提交修复 {req_word}。"
     )
+    esc_line = f"- **跨 Bot 升级**：第 {round_num} 轮（自 `{escalated_from}` 升级至 `{agent_name}`）" if escalated_from else ""
     lines = [
         marker,
+        f"<!-- ai-devkit-fix-agent:{agent_name or 'default'} -->",
         f"### 自动核查与修复工单（{ref_label} · mode=`{mode}`）",
         f"- **分支策略**：{strategy}",
         f"- **目标分支**：`{target_branch}`",
+        *([esc_line] if esc_line else []),
         f"- **Trailer 规范**：提交末尾与伴随 {req_word} 描述顶部须携带 `AI-Author-Model: {author_model}` 与 `Work-Item: <工单号或ADHOC>`。",
         "- **要求**：误报必在原线程贴证据回复并 Resolve（严禁为迎合误报破坏正常逻辑）；真缺陷修复并复验全部机械门禁。",
     ]
@@ -244,6 +322,8 @@ def dispatch_fix_task(
     default_agent = cfg.review_fix_agent or cfg.multica_sandbox_agent
     gh: GitHubClient | None = None
     pr_labels: list[str] = []
+    changed_files: list[str] = []
+    pr_tier = ""
     agent_name = default_agent
     eff_mode = mode
 
@@ -256,7 +336,14 @@ def dispatch_fix_task(
         tgt_br = str(((pr.get("base") or {}).get("ref")) or cfg.default_branch)
         pr_labels = [str(lb.get("name") or "") for lb in (pr.get("labels") or []) if isinstance(lb, dict)]
         has_conflicts = pr.get("mergeable") is False or str(pr.get("mergeable_state") or "").lower() == "dirty"
-        agent_name = resolve_bot_agent(pr_labels, default_agent, getattr(cfg, "review_bot_routing", None))
+        raw_files = gh.list_pr_files(number)
+        changed_files = [str(f) for f in raw_files] if isinstance(raw_files, (list, tuple)) else []
+        pr_tier = classify_files_tier(changed_files, cfg) if changed_files else ""
+        agent_name = resolve_bot_agent(
+            pr_labels, default_agent, getattr(cfg, "review_bot_routing", None),
+            changed_files=changed_files, tier=pr_tier, mode=eff_mode,
+            routing_rules=getattr(cfg, "review_bot_routing_rules", None),
+        )
         threads = gh.list_review_threads(number)
         unresolved: list[dict[str, str]] = []
         for th in threads:
@@ -334,6 +421,25 @@ def dispatch_fix_task(
             if gh is not None:
                 _post_github_rate_limit_comment(gh, number, cb_reason)
             return {"ok": False, "action": "blocked", "reason": cb_reason}
+        prev_agents = extract_previous_dispatch_agents(issues, project_id, number, marker_prefix=cfg.fix_marker_prefix)
+        escalated_from = ""
+        if prev_agents:
+            nxt_agent = resolve_bot_agent(
+                pr_labels, default_agent, getattr(cfg, "review_bot_routing", None),
+                changed_files=changed_files, tier=pr_tier, mode=eff_mode,
+                routing_rules=getattr(cfg, "review_bot_routing_rules", None),
+                previous_agents=prev_agents,
+                escalation_order=getattr(cfg, "review_bot_escalation_order", None),
+            )
+            if nxt_agent != agent_name:
+                escalated_from = prev_agents[-1]
+                agent_name = nxt_agent
+                desc = build_fix_task_description(
+                    marker=marker, ref_label=ref_label, source_branch=src_br, target_branch=tgt_br,
+                    mode=eff_mode, unresolved=unresolved, cockpit_p1s=cockpit_p1s, forge=eff_forge,
+                    project_id=project_id, number=number, agent_name=agent_name,
+                    round_num=len(prev_agents) + 1, escalated_from=escalated_from,
+                )
         payload: dict[str, Any] = {"title": title, "description": desc, "status": "todo", "priority": "high"}
         agent_id = find_sandbox_agent_id(mc_url, mc_tok, mc_ws, agent_name)
         if agent_id:
