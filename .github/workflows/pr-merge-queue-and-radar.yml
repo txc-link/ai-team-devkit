@@ -1,0 +1,84 @@
+name: PR Merge Queue & Conflict Radar
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [labeled, ready_for_review, closed]
+  pull_request_review:
+    types: [submitted]
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+  issue_comment:
+    types: [created]
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: pr-merge-queue-and-radar
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  merge-queue-and-radar:
+    runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      checks: read
+      actions: read
+    if: >-
+      (github.event_name != 'issue_comment'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && (github.event_name != 'pull_request_review' || github.event.pull_request.head.repo.full_name == github.repository))
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request != null
+        && startsWith(github.event.comment.body, '/')
+        && (github.event.comment.author_association == 'OWNER'
+            || github.event.comment.author_association == 'MEMBER'
+            || github.event.comment.author_association == 'COLLABORATOR'))
+    env:
+      PYTHONPATH: "."
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AI_DEVKIT_MULTICA_TOKEN: ${{ secrets.AI_DEVKIT_MULTICA_TOKEN }}
+      AI_DEVKIT_MULTICA_WORKSPACE_ID: ${{ secrets.AI_DEVKIT_MULTICA_WORKSPACE_ID }}
+      AI_DEVKIT_MULTICA_URL: ${{ secrets.AI_DEVKIT_MULTICA_URL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Handle PR slash command
+        if: github.event_name == 'issue_comment'
+        env:
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_ACTOR: ${{ github.event.comment.user.login }}
+        run: >-
+          python -m ai_devkit ci merge-queue --forge github
+          --pr "$PR_NUMBER"
+          --slash-command "$COMMENT_BODY"
+          --actor "$COMMENT_ACTOR"
+      - name: Run conflict radar & tiered serial merge queue
+        if: >-
+          github.event_name != 'issue_comment'
+          || (github.event.issue.pull_request != null
+              && (startsWith(github.event.comment.body, '/enqueue')
+                  || startsWith(github.event.comment.body, '/approve-tier3')
+                  || startsWith(github.event.comment.body, '/fix-review')
+                  || startsWith(github.event.comment.body, '/fix-conflict')))
+        env:
+          EXTERNAL_RADAR_DISPATCH: ${{ vars.AI_DEVKIT_EXTERNAL_RADAR_DISPATCH || '0' }}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${EXTERNAL_RADAR_DISPATCH}" = "1" ] && python -m ai_devkit ci merge-queue --help 2>&1 | grep -q -- '--no-dispatch-fixes'; then
+            EXTRA_ARGS="--no-dispatch-fixes"
+          fi
+          python -m ai_devkit ci merge-queue --forge github --accept-upvotes --auto-tier1 ${EXTRA_ARGS}

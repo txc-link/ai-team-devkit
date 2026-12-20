@@ -13,8 +13,7 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
+  pull-requests: read
   checks: read
 
 jobs:
@@ -61,6 +60,32 @@ jobs:
         run: |
           python -m ai_devkit gates --format agent
           python -m ai_devkit onboard --skip-gates
+      - name: Secret scan (gitleaks fail-closed)
+        env:
+          BASE_SHA: ${{{{ github.event.pull_request.base.sha || '' }}}}
+          HEAD_SHA: ${{{{ github.event.pull_request.head.sha || github.sha }}}}
+          EVENT_NAME: ${{{{ github.event_name }}}}
+        run: |
+          set -euo pipefail
+          if ! command -v gitleaks >/dev/null 2>&1; then
+            GL_DIR="${{RUNNER_TOOL_CACHE:-$HOME/.local/bin}}/gitleaks-8.24.2"
+            mkdir -p "${{GL_DIR}}"
+            curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz" -o "${{RUNNER_TEMP:-/tmp}}/gitleaks.tgz"
+            tar -xzf "${{RUNNER_TEMP:-/tmp}}/gitleaks.tgz" -C "${{GL_DIR}}" gitleaks
+            chmod +x "${{GL_DIR}}/gitleaks"
+            export PATH="${{GL_DIR}}:$PATH"
+          fi
+          if [ "${{EVENT_NAME}}" = "pull_request" ]; then
+            if [ -z "${{BASE_SHA}}" ] || [ -z "${{HEAD_SHA}}" ] \
+              || ! git cat-file -e "${{BASE_SHA}}^{{commit}}" 2>/dev/null \
+              || ! git cat-file -e "${{HEAD_SHA}}^{{commit}}" 2>/dev/null; then
+              echo "[gitleaks] ERROR: PR base/head SHA missing or unreachable (fail-closed)" >&2
+              exit 1
+            fi
+            gitleaks git -v --no-banner --redact --log-opts="${{BASE_SHA}}..${{HEAD_SHA}}" .
+          else
+            gitleaks git -v --no-banner --redact --log-opts="-n 5" .
+          fi
 
   unit-tests:
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
@@ -77,11 +102,19 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
     needs: [conflict-fast-fail, mechanical-gates-and-secrets]
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
     env:
       GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
       AI_REVIEW_API_KEY: ${{{{ secrets.AI_REVIEW_API_KEY }}}}
       AI_REVIEW_API_BASE: ${{{{ secrets.AI_REVIEW_API_BASE }}}}
       AI_REVIEW_MODEL: ${{{{ secrets.AI_REVIEW_MODEL }}}}
+      AI_REVIEW_ALT_API_KEY: ${{{{ secrets.AI_REVIEW_ALT_API_KEY }}}}
+      AI_REVIEW_ALT_API_BASE: ${{{{ secrets.AI_REVIEW_ALT_API_BASE }}}}
+      AI_REVIEW_ALT_MODEL: ${{{{ secrets.AI_REVIEW_ALT_MODEL }}}}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -101,3 +134,32 @@ jobs:
           name: mr-review-report
           path: artifacts/
           if-no-files-found: ignore
+
+  multica-notify:
+    if: always()
+    needs: [mechanical-gates-and-secrets, unit-tests]
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    continue-on-error: true
+    env:
+      AI_DEVKIT_MULTICA_URL: ${{{{ secrets.AI_DEVKIT_MULTICA_URL }}}}
+      AI_DEVKIT_MULTICA_WORKSPACE_ID: ${{{{ secrets.AI_DEVKIT_MULTICA_WORKSPACE_ID }}}}
+      AI_DEVKIT_MULTICA_TOKEN: ${{{{ secrets.AI_DEVKIT_MULTICA_TOKEN }}}}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Mirror PR/push status to Multica
+        env:
+          GATES_RESULT: ${{{{ needs.mechanical-gates-and-secrets.result }}}}
+          TESTS_RESULT: ${{{{ needs.unit-tests.result }}}}
+        run: |
+          if [ -z "${{AI_DEVKIT_MULTICA_TOKEN:-}}" ]; then
+            echo "[multica-notify] SKIP: token unset"
+            exit 0
+          fi
+          STATUS="success"
+          if [ "${{GATES_RESULT}}" = "failure" ] || [ "${{TESTS_RESULT}}" = "failure" ]; then
+            STATUS="failed"
+          fi
+          python -m ai_devkit ci multica-notify --forge github --pipeline-status "${{STATUS}}"

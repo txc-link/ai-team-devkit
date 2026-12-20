@@ -14,6 +14,10 @@ github:
   runner: "ubuntu-latest"
   labels_path: ".github/labels.yml"
 
+multica:
+  workspace_slug: "uni-ai-platform"
+  sandbox_agent: "uni-ai-codex-worker"
+
 risk_tiers:
   max_ai_net_lines: 350
   max_ai_business_files: 8
@@ -37,3 +41,8 @@ gates:
     - "ai_devkit/templates/skills/incident-evolution/SKILL.md"
   boundary_rules: []
   custom_gates: []
+
+review:
+  fix_agent: "uni-ai-codex-worker"
+  author_family_overrides: {"codex": "deepseek", "pi": "deepseek", "claude": "deepseek"}
+  bot_routing: {"bot:codex": "uni-ai-codex-worker", "bot:pi": "uni-ai-pi-bot", "bot:claude": "uni-ai-claude-bot"}
