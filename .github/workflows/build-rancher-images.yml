@@ -141,14 +141,18 @@ jobs:
           ARC_IMAGE="${HARBOR_REGISTRY}/ci/arc-runner:${ARC_TAG}"
           if [ "${BUILD_ARC_RUNNER}" = "true" ]; then
             rm -rf "${ARC_STAGE}"
-            cp -a "${ARC_BUILD_CONTEXT_DIR}" "${ARC_STAGE}"
+            mkdir -p "${ARC_STAGE}"
+            cp -a "${ARC_BUILD_CONTEXT_DIR}/." "${ARC_STAGE}/"
+            chmod u+w "${ARC_STAGE}"
             cp -f "${WHEEL_DIR}/${WHL_NAME}" "${ARC_STAGE}/${WHL_NAME}"
           fi
           AGENT_STAGE="${RUNNER_TEMP:-/tmp}/agent-build-ctx"
           AGENT_IMAGE="${HARBOR_REGISTRY}/ci/multica-agent-runtime:${EFF_AGENT_TAG}"
           if [ "${BUILD_AGENT_RUNTIME}" = "true" ]; then
             rm -rf "${AGENT_STAGE}"
-            cp -a "${AGENT_BUILD_CONTEXT_DIR}" "${AGENT_STAGE}"
+            mkdir -p "${AGENT_STAGE}"
+            cp -a "${AGENT_BUILD_CONTEXT_DIR}/." "${AGENT_STAGE}/"
+            chmod u+w "${AGENT_STAGE}"
             cp -f "${WHEEL_DIR}/${WHL_NAME}" "${AGENT_STAGE}/${WHL_NAME}"
           fi
           {
@@ -195,7 +199,7 @@ jobs:
             -t "${IMAGE_TAG}" \
             "${STAGE}"
           docker run --rm -e "EXPECTED_VER=${DEVKIT_VER}" "${IMAGE_TAG}" \
-            bash -c 'python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]" && python3 -m ai_devkit ci radar-daemon --help >/dev/null'
+            bash -c 'set -euo pipefail; py="$(echo /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3)"; if [ -x "$py" ]; then LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]" && LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -m ai_devkit ci radar-daemon --help >/dev/null; else python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]" && python3 -m ai_devkit ci radar-daemon --help >/dev/null; fi'
       - name: Push images and record digests
         if: env.PUSH_IMAGES == 'true'
         env:

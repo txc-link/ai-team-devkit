@@ -22,19 +22,28 @@ COPY ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl /tmp/
 RUN set -euo pipefail && \
     idx_args=() && \
     if [ -n "${PIP_INDEX_URL}" ]; then idx_args=(--index-url "${PIP_INDEX_URL}"); fi && \
-    python3 -m pip install --no-cache-dir --break-system-packages "${idx_args[@]}" \
-      "/tmp/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl" pytest pytest-asyncio pytest-xdist && \
-    python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']" && \
-    python3 -m ai_devkit ci radar-daemon --help >/dev/null && \
+    installed=0 && \
     for p in /opt/hostedtoolcache/Python/3.*/x64; do \
       if [ -x "${p}/bin/python3" ]; then \
         LD_LIBRARY_PATH="${p}/lib" PIP_ROOT_USER_ACTION=ignore \
           "${p}/bin/python3" -m pip install --no-cache-dir --no-deps \
           "/tmp/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl" && \
         LD_LIBRARY_PATH="${p}/lib" "${p}/bin/python3" -c \
-          "import os, ai_devkit; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']"; \
+          "import os, ai_devkit; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']" && \
+        LD_LIBRARY_PATH="${p}/lib" "${p}/bin/python3" -m ai_devkit ci radar-daemon --help >/dev/null && \
+        installed=1; \
       fi; \
     done && \
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import sys; sys.exit(0 if sys.version_info >= (3, 11) else 1)"; then \
+      bsp=() && \
+      if python3 -m pip install --help 2>&1 | grep -q -- '--break-system-packages'; then bsp=(--break-system-packages); fi && \
+      python3 -m pip install --no-cache-dir "${bsp[@]}" "${idx_args[@]}" \
+        "/tmp/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl" pytest pytest-asyncio pytest-xdist && \
+      python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']" && \
+      python3 -m ai_devkit ci radar-daemon --help >/dev/null && \
+      installed=1; \
+    fi && \
+    test "${installed}" -eq 1 && \
     rm -f /tmp/ai_team_devkit-*.whl
 
 RUN (getent group "${AGENT_GID}" >/dev/null || groupadd -g "${AGENT_GID}" agent) && \

@@ -52,24 +52,9 @@ RUN set -euo pipefail && \
       LD_LIBRARY_PATH="${p}/lib" "${p}/bin/python3" -c \
         "import os, ai_devkit, setuptools, wheel; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']"; \
     done && \
-    python3 - << "PY"
-import os, shutil, zipfile
-from pathlib import Path
-ver = os.environ["AI_DEVKIT_VERSION"]
-whl = Path("/opt/ai-devkit-wheels") / f"ai_team_devkit-{ver}-py3-none-any.whl"
-assert whl.is_file(), f"missing wheel: {whl}"
-dest_root = Path("/opt/ai-devkit")
-dest_root.mkdir(parents=True, exist_ok=True)
-with zipfile.ZipFile(whl, "r") as zf:
-    for member in zf.namelist():
-        if not member.startswith("ai_devkit/") or member.endswith("/"):
-            continue
-        dest = dest_root / member
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        with zf.open(member, "r") as src, dest.open("wb") as dst:
-            shutil.copyfileobj(src, dst)
-assert (dest_root / "ai_devkit" / "__init__.py").is_file()
-PY
+    py="$(echo /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3)" && \
+    LD_LIBRARY_PATH="$(dirname "${py}")/../lib" "${py}" -c \
+      'import os, zipfile; from pathlib import Path; ver = os.environ["AI_DEVKIT_VERSION"]; whl = Path("/opt/ai-devkit-wheels") / f"ai_team_devkit-{ver}-py3-none-any.whl"; assert whl.is_file(), f"missing wheel: {whl}"; root = Path("/opt/ai-devkit"); root.mkdir(parents=True, exist_ok=True); zf = zipfile.ZipFile(whl, "r"); [zf.extract(m, root) for m in zf.namelist() if m.startswith("ai_devkit/") and not m.endswith("/") and ".." not in Path(m).parts]; zf.close(); assert (root / "ai_devkit" / "__init__.py").is_file()'
 
 RUN chown -R 1001:1001 /opt/hostedtoolcache /opt/ai-devkit /opt/ai-devkit-wheels && \
     chmod -R a+rX /opt/hostedtoolcache /opt/ai-devkit /opt/ai-devkit-wheels
