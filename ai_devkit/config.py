@@ -11,7 +11,8 @@ import json
 import os
 from pathlib import Path
 import re
-from typing import Any, Mapping
+import sys
+from typing import Any, Callable, Mapping
 
 CONFIG_FILENAMES = (".ai-devkit.yml", ".ai-devkit.yaml", ".ai-devkit.json")
 
@@ -374,24 +375,38 @@ class DevKitConfig:
         )
         return api, proj, tok
 
-    def resolve_github_auth(self, env: Mapping[str, str] | None = None) -> tuple[str, str, str]:
+    def _github_target(self, env: Mapping[str, str] | None = None) -> tuple[str, str]:
         p = self.env_prefix.upper().strip("_")
-        api = get_env(
-            (f"{p}_GITHUB_API_URL", "AI_DEVKIT_GITHUB_API_URL", "GITHUB_API_URL"),
-            env,
-            self.github_api_url or "https://api.github.com",
-        ).rstrip("/")
-        repo = get_env(
-            (f"{p}_GITHUB_REPO", "AI_DEVKIT_GITHUB_REPO", "GITHUB_REPOSITORY"),
-            env,
-            self.github_repo or self.project_slug,
-        ).strip("/")
-        tok = get_env(
-            (f"{p}_GITHUB_TOKEN", "AI_DEVKIT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REVIEW_TOKEN", "GITHUB_MQ_TOKEN"),
-            env,
-            "",
-        )
-        return api, repo, tok
+        api = get_env((f"{p}_GITHUB_API_URL", "AI_DEVKIT_GITHUB_API_URL", "GITHUB_API_URL"), env, self.github_api_url or "https://api.github.com").rstrip("/")
+        repo = get_env((f"{p}_GITHUB_REPO", "AI_DEVKIT_GITHUB_REPO", "GITHUB_REPOSITORY"), env, self.github_repo or self.project_slug).strip("/")
+        return api, repo
+
+    def resolve_github_auth(self, env: Mapping[str, str] | None = None, *, scope: str = "") -> tuple[str, str, str]:
+        p = self.env_prefix.upper().strip("_")
+        api, repo = self._github_target(env)
+        pat = get_env((f"{p}_GITHUB_TOKEN", "AI_DEVKIT_GITHUB_TOKEN", "GITHUB_TOKEN", "GH_TOKEN", "GITHUB_REVIEW_TOKEN", "GITHUB_MQ_TOKEN"), env, "")
+        from .forge.github_app import mint_installation_token, resolve_github_app_credentials
+
+        app_id, inst_id, pem, env_scope = resolve_github_app_credentials(self.env_prefix, env)
+        if app_id and inst_id and pem:
+            try:
+                tok = mint_installation_token(app_id, inst_id, pem, api_url=api, scope=scope or env_scope, repositories=[repo] if repo else None)["token"]
+                return api, repo, str(tok)
+            except Exception as exc:
+                if pat:
+                    print(f"[ai-devkit] WARN: GitHub App mint failed ({type(exc).__name__}); falling back to static token", file=sys.stderr)
+                    return api, repo, pat
+                raise
+        return api, repo, pat
+
+    def build_github_token_provider(self, env: Mapping[str, str] | None = None, *, scope: str = "") -> Callable[[], str] | None:
+        from .forge.github_app import mint_installation_token, resolve_github_app_credentials
+
+        api, repo = self._github_target(env)
+        app_id, inst_id, pem, env_scope = resolve_github_app_credentials(self.env_prefix, env)
+        if not (app_id and inst_id and pem):
+            return None
+        return lambda: str(mint_installation_token(app_id, inst_id, pem, api_url=api, scope=scope or env_scope, repositories=[repo] if repo else None, force_refresh=True)["token"])
 
     def detect_forge(self, explicit: str = "", env: Mapping[str, str] | None = None) -> str:
         from .forge.env import detect_forge as _detect_forge

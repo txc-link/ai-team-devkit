@@ -4,10 +4,18 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import sys
 from typing import Any, Callable
 
 from . import github_ops, multica_kb, radar, radar_cache
 from .forge.github import GitHubClient
+from .forge.github_app import (
+    APP_PERMISSION_SCOPES,
+    build_app_manifest_guide,
+    handle_git_credential_helper,
+    mint_installation_token,
+    resolve_github_app_credentials,
+)
 
 
 def register_dev_subcommands(
@@ -100,6 +108,36 @@ def register_dev_subcommands(
         print(json.dumps(github_ops.fetch_runner_status(gh, default_runner=cfg.github_runner), indent=2, ensure_ascii=False))
         return 0
 
+    def _cmd_gh_mint_token(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        api, repo = cfg._github_target()
+        target_repo = args.repo_slug or repo
+        app_id, inst_id, pem, env_scope = resolve_github_app_credentials(cfg.env_prefix)
+        if not (app_id and inst_id and pem):
+            print("[ai-devkit] ERROR: GitHub App credentials not configured", file=sys.stderr)
+            return 2
+        res = mint_installation_token(
+            app_id, inst_id, pem, api_url=api, scope=args.scope or env_scope,
+            repositories=[target_repo] if target_repo else None, force_refresh=args.force_refresh,
+        )
+        print(json.dumps({"ok": True, "repo": target_repo, **{k: v for k, v in res.items() if k != "token"}}, indent=2, ensure_ascii=False) if args.json else res["token"])
+        return 0
+
+    def _cmd_gh_git_credential(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        out = handle_git_credential_helper(
+            args.action,
+            sys.stdin.read(),
+            mint_fn=lambda: cfg.resolve_github_auth(scope=args.scope)[2],
+        )
+        if out:
+            sys.stdout.write(out)
+        return 0
+
+    def _cmd_gh_app_manifest(args: argparse.Namespace) -> int:
+        print(json.dumps(build_app_manifest_guide(args.name), indent=2, ensure_ascii=False))
+        return 0
+
     def _cmd_kb_sync(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
         print(json.dumps(multica_kb.sync_git_docs_to_multica(cfg, dry_run=args.dry_run), indent=2, ensure_ascii=False))
@@ -157,6 +195,20 @@ def register_dev_subcommands(
     gr.add_argument("--arch", dest="arch_override", default="")
     gr.add_argument("--set-runner", default="")
     gr.set_defaults(func=_cmd_gh_runner)
+    gm = gsub.add_parser("mint-token", help="Mint downscoped short-lived GitHub App installation token")
+    gm.add_argument("--scope", choices=sorted(APP_PERMISSION_SCOPES), default="full")
+    gm.add_argument("--repo-slug", default="")
+    gm.add_argument("--force-refresh", action="store_true")
+    gm.add_argument("--json", action="store_true")
+    gm.set_defaults(func=_cmd_gh_mint_token)
+    gc_ = gsub.add_parser("git-credential", help="Git credential helper backed by GitHub App tokens")
+    gc_.add_argument("action", nargs="?", choices=("get", "store", "erase"), default="get")
+    gc_.add_argument("--scope", choices=sorted(APP_PERMISSION_SCOPES), default="bot")
+    gc_.add_argument("--repo-slug", default="")
+    gc_.set_defaults(func=_cmd_gh_git_credential)
+    gam = gsub.add_parser("app-manifest", help="Print least-privilege GitHub App manifest creation guide")
+    gam.add_argument("--name", default="uni-ai-devops-app")
+    gam.set_defaults(func=_cmd_gh_app_manifest)
 
     p_kb = sub.add_parser("kb-sync", help="One-way Git -> Multica Knowledge Base mirror & report publisher")
     ksub = p_kb.add_subparsers(dest="kb_cmd", required=True)

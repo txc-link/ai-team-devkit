@@ -123,13 +123,20 @@ def _fetch_pr_ai_p1_github(
         except Exception:
             pass
     trusted_ids = {uid for uid, m in members.items() if int(m.get("access_level") or 0) >= 40}
+    trusted_bots = {
+        b.strip().lower()
+        for b in os.environ.get("AI_DEVKIT_TRUSTED_REVIEW_BOTS", "").split(",")
+        if b.strip()
+    }
+    trust_any_bot = os.environ.get("MQ_TRUST_GITHUB_BOT_REVIEW", "").strip() == "1"
     notes: list[dict[str, Any]] = []
     for comment in client.list_issue_comments(pr["number"]):
         user = comment.get("user") if isinstance(comment.get("user"), dict) else {}
         uid = user.get("id")
-        if isinstance(uid, int) and is_github_bot(user) and os.environ.get("MQ_TRUST_GITHUB_BOT_REVIEW", "").strip() == "1":
+        login = str(user.get("login") or "")
+        if isinstance(uid, int) and is_github_bot(user) and (trust_any_bot or login.lower() in trusted_bots):
             trusted_ids.add(uid)
-        notes.append({"body": comment.get("body", ""), "author": {"id": uid, "username": user.get("login", "")}})
+        notes.append({"body": comment.get("body", ""), "author": {"id": uid, "username": login}})
     return parse_ai_review_p1_count(cfg, notes, trusted_author_ids=trusted_ids, expected_sha=sha)
 
 
