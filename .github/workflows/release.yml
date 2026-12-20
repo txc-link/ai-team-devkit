@@ -46,6 +46,13 @@ jobs:
             echo "[release] ERROR: tag version ${VER} != ai_devkit.__version__ ${PKG_VER}" >&2
             exit 1
           fi
+          git fetch --tags origin --quiet || true
+          TAG_COMMIT="$(git rev-parse --verify "${TAG}^{commit}" 2>/dev/null || true)"
+          HEAD_COMMIT="$(git rev-parse HEAD)"
+          if [ -z "${TAG_COMMIT}" ] || [ "${TAG_COMMIT}" != "${HEAD_COMMIT}" ]; then
+            echo "[release] ERROR: tag ${TAG} (${TAG_COMMIT:-missing}) does not match HEAD (${HEAD_COMMIT})" >&2
+            exit 1
+          fi
           rm -rf dist build
           mkdir -p dist
           python -m pip wheel --no-deps --no-build-isolation -w dist .

@@ -13,8 +13,7 @@ concurrency:
 
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
+  pull-requests: read
   checks: read
 
 jobs:
@@ -75,7 +74,11 @@ jobs:
             chmod +x "${{GL_DIR}}/gitleaks"
             export PATH="${{GL_DIR}}:$PATH"
           fi
-          if [ "${{EVENT_NAME}}" = "pull_request" ] && [ -n "${{BASE_SHA}}" ]; then
+          if [ "${{EVENT_NAME}}" = "pull_request" ]; then
+            if [ -z "${{BASE_SHA}}" ] || ! git cat-file -e "${{BASE_SHA}}^{{commit}}" 2>/dev/null; then
+              echo "[gitleaks] ERROR: PR base SHA missing or unreachable (fail-closed)" >&2
+              exit 1
+            fi
             gitleaks git -v --no-banner --redact --log-opts="${{BASE_SHA}}..HEAD" .
           else
             gitleaks git -v --no-banner --redact --log-opts="-n 5" .
@@ -96,6 +99,11 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
     needs: [conflict-fast-fail, mechanical-gates-and-secrets]
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+      checks: read
     env:
       GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
       AI_REVIEW_API_KEY: ${{{{ secrets.AI_REVIEW_API_KEY }}}}

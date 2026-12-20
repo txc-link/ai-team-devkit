@@ -31,8 +31,15 @@ jobs:
   merge-queue-and-radar:
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
     if: >-
-      github.event_name != 'issue_comment'
-      || (github.event.issue.pull_request != null && startsWith(github.event.comment.body, '/'))
+      (github.event_name != 'issue_comment'
+        && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+        && (github.event_name != 'pull_request_review' || github.event.pull_request.head.repo.full_name == github.repository))
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request != null
+        && startsWith(github.event.comment.body, '/')
+        && (github.event.comment.author_association == 'OWNER'
+            || github.event.comment.author_association == 'MEMBER'
+            || github.event.comment.author_association == 'COLLABORATOR'))
     env:
       GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
       AI_DEVKIT_MULTICA_TOKEN: ${{{{ secrets.AI_DEVKIT_MULTICA_TOKEN }}}}
