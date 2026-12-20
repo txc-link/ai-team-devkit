@@ -269,6 +269,7 @@ def process_github_queue(
                 continue
             res["fast_lane"] = True
             res["bypassed_prs"] = list(bypassed_prs)
+            blocked_files.update(file_set)
         if dry_run:
             if decision == "wait_ci" and waiting_head is None:
                 waiting_head = res
@@ -361,7 +362,15 @@ def check_fixing_watchdog(
     if not dry_run:
         client.set_pr_labels(num, current_labels=pr["labels"], add=add_lbl, remove=FIXING_LABEL)
         client.upsert_pr_comment(num, wd_marker, msg)
-    return {"pr": num, "action": action, "sha": sha8, "elapsed_minutes": round((cur_now - labeled_at).total_seconds() / 60.0, 1)}
+    return {
+        "pr": num,
+        "action": action,
+        "sha": sha8,
+        "elapsed_minutes": round((cur_now - labeled_at).total_seconds() / 60.0, 1),
+        "added_label": add_lbl,
+        "removed_label": FIXING_LABEL,
+        "dry_run": dry_run,
+    }
 
 
 def run_github_health_radar(
@@ -397,11 +406,16 @@ def run_github_health_radar(
         detail = client.get_pull_request(num)
         pr = normalize_pr(detail)
         files = client.list_pr_files(num)
-        labels_low = {lb.lower() for lb in pr["labels"]}
         wd = check_fixing_watchdog(cfg, client, pr, dry_run=dry_run)
         if wd is not None:
             watchdog_recovered.append(wd)
-            labels_low = {lb.lower() for lb in pr["labels"]} if dry_run else (labels_low - {FIXING_LABEL})
+            if not dry_run:
+                add_lbl = str(wd.get("added_label") or "")
+                cur_labels = [lb for lb in pr["labels"] if lb.lower() != FIXING_LABEL]
+                if add_lbl and all(lb.lower() != add_lbl.lower() for lb in cur_labels):
+                    cur_labels.append(add_lbl)
+                pr["labels"] = cur_labels
+        labels_low = {lb.lower() for lb in pr["labels"]}
         if pr["has_conflicts"]:
             conflicts_flagged.append(num)
             tgt = pr["target_branch"]

@@ -38,6 +38,25 @@ def bot_author_model(agent_name: str) -> str:
     return "codex"
 
 
+def _known_bot_agents(cfg: DevKitConfig, default_agent: str) -> set[str]:
+    """Return the trusted set of bot agents this config may ever dispatch to."""
+    known = set(DEFAULT_BOT_ESCALATION_ORDER) | set(DEFAULT_BOT_ROUTING.values())
+    if str(default_agent or "").strip():
+        known.add(str(default_agent).strip())
+    for bot in getattr(cfg, "review_bot_escalation_order", None) or ():
+        if str(bot or "").strip():
+            known.add(str(bot).strip())
+    routing = getattr(cfg, "review_bot_routing", None)
+    if isinstance(routing, Mapping):
+        for bot in routing.values():
+            if str(bot or "").strip():
+                known.add(str(bot).strip())
+    for rule in getattr(cfg, "review_bot_routing_rules", None) or ():
+        if isinstance(rule, Mapping) and str(rule.get("agent") or "").strip():
+            known.add(str(rule["agent"]).strip())
+    return known
+
+
 def _matches_routing_rule(rule: Mapping[str, Any], *, changed_files: list[str], tier: str, mode: str, labels_low: set[str]) -> bool:
     if not isinstance(rule, Mapping) or not str(rule.get("agent") or "").strip():
         return False
@@ -102,25 +121,39 @@ def extract_previous_dispatch_agents(
     *,
     marker_prefix: str = "",
     now: dt.datetime | None = None,
+    allowed_agents: set[str] | list[str] | tuple[str, ...] | None = None,
 ) -> list[str]:
-    """Return agents already dispatched for `(project_id, item_num)` inside the rolling 24h window."""
+    """Return trusted agents already dispatched for `(project_id, item_num)` inside the rolling 24h window, oldest first."""
     prefix = marker_prefix or FIX_MARKER_PREFIX
     item_prefix = f"<!-- {prefix}:{project_id}:{item_num}:"
     cutoff = (now or dt.datetime.now(dt.timezone.utc)) - dt.timedelta(hours=24)
-    seen: list[str] = []
+    allowed = {str(a).strip() for a in allowed_agents if str(a).strip()} if allowed_agents is not None else None
+    matched: list[tuple[dt.datetime, str]] = []
     for it in issues if isinstance(issues, list) else []:
-        if not isinstance(it, dict) or item_prefix not in str(it.get("description") or ""):
+        if not isinstance(it, dict):
             continue
         desc = str(it.get("description") or "")
+        if not desc.lstrip().startswith(item_prefix):
+            continue
         try:
             ts = dt.datetime.fromisoformat(str(it.get("created_at") or it.get("createdAt") or "").replace("Z", "+00:00"))
-            if (ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts) < cutoff:
-                continue
+            ts = ts.replace(tzinfo=dt.timezone.utc) if ts.tzinfo is None else ts
         except ValueError:
             continue
+        if ts < cutoff:
+            continue
         m = FIX_AGENT_MARKER_RE.search(desc)
-        if m and m.group(1) not in seen:
-            seen.append(m.group(1))
+        if not m:
+            continue
+        agent = m.group(1).strip()
+        if not agent or (allowed is not None and agent not in allowed):
+            continue
+        matched.append((ts, agent))
+    matched.sort(key=lambda pair: pair[0])
+    seen: list[str] = []
+    for _, agent in matched:
+        if agent not in seen:
+            seen.append(agent)
     return seen
 
 
@@ -421,7 +454,13 @@ def dispatch_fix_task(
             if gh is not None:
                 _post_github_rate_limit_comment(gh, number, cb_reason)
             return {"ok": False, "action": "blocked", "reason": cb_reason}
-        prev_agents = extract_previous_dispatch_agents(issues, project_id, number, marker_prefix=cfg.fix_marker_prefix)
+        prev_agents = extract_previous_dispatch_agents(
+            issues,
+            project_id,
+            number,
+            marker_prefix=cfg.fix_marker_prefix,
+            allowed_agents=_known_bot_agents(cfg, default_agent),
+        )
         escalated_from = ""
         if prev_agents:
             nxt_agent = resolve_bot_agent(

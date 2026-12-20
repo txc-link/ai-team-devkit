@@ -20,7 +20,9 @@ from ai_devkit.ci.github_merge_queue import (
     process_github_queue,
     run_github_health_radar,
 )
+from ai_devkit.ci.health_radar import CONFLICT_LABEL
 from ai_devkit.ci.review_fix_dispatch import (
+    FIX_CONFLICT_LABEL,
     build_fix_task_description,
     extract_previous_dispatch_agents,
     resolve_bot_agent,
@@ -129,6 +131,34 @@ class TestRoutingAndEscalation(unittest.TestCase):
         )
         self.assertEqual(prev, ["uni-ai-claude-bot"])
 
+    def test_extract_previous_dispatch_agents_filters_untrusted_and_sorts_by_time(self) -> None:
+        now = dt.datetime.now(dt.timezone.utc)
+
+        def _issue(agent: str, hours_ago: float) -> dict:
+            return {
+                "description": build_fix_task_description(
+                    marker="<!-- ai-devkit-fix-review:org/repo:11:deadbeef -->",
+                    ref_label="PR #11", source_branch="feat/x", target_branch="main", mode="review",
+                    unresolved=[], cockpit_p1s=[], agent_name=agent,
+                ),
+                "created_at": (now - dt.timedelta(hours=hours_ago)).isoformat(),
+            }
+
+        issues = [
+            _issue("uni-ai-codex-worker", 1),
+            _issue("forged-agent", 2),
+            _issue("uni-ai-claude-bot", 3),
+            {
+                "description": "preface\n<!-- ai-devkit-fix-review:org/repo:11:deadbeef -->\n<!-- ai-devkit-fix-agent:uni-ai-pi-bot -->",
+                "created_at": now.isoformat(),
+            },
+        ]
+        prev = extract_previous_dispatch_agents(
+            issues, "org/repo", 11, now=now,
+            allowed_agents={"uni-ai-codex-worker", "uni-ai-claude-bot", "uni-ai-pi-bot"},
+        )
+        self.assertEqual(prev, ["uni-ai-claude-bot", "uni-ai-codex-worker"])
+
     def test_config_loads_routing_and_watchdog_timeout(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -152,6 +182,7 @@ class _FakeMQClient:
         self.events: dict[int, list[dict]] = {}
         self.comments: dict[int, list[dict]] = {}
         self.label_calls: list[tuple[int, str, str]] = []
+        self.label_call_details: list[tuple[int, list[str] | None, str, str]] = []
         self.merged: list[int] = []
         self.deleted_branches: list[str] = []
 
@@ -193,6 +224,7 @@ class _FakeMQClient:
 
     def set_pr_labels(self, num: int, *, current_labels=None, add: str = "", remove: str = "") -> bool:
         self.label_calls.append((int(num), add, remove))
+        self.label_call_details.append((int(num), list(current_labels) if current_labels is not None else None, add, remove))
         return True
 
     def upsert_pr_comment(self, num: int, marker: str, body: str) -> str:
@@ -282,6 +314,51 @@ class TestWatchdogAndAntiHoLMQ(unittest.TestCase):
         self.assertEqual(cli.merged, [3])
         self.assertTrue(res["fast_lane"])
         self.assertEqual(res["bypassed_prs"], [1, 2])
+
+    def test_fast_lane_conflict_blocks_subsequent_overlapping_pr(self) -> None:
+        cfg = DevKitConfig(repo_root=Path("."))
+        cli = _FakeMQClient(
+            prs={
+                1: _mk_pr(1, "s1", ["mq:ready"]),
+                2: _mk_pr(2, "s2", ["mq:ready"]),
+                3: _mk_pr(3, "s3", ["mq:ready"]),
+                4: _mk_pr(4, "s4", ["mq:ready"]),
+            },
+            files={
+                1: ["src/shared.py"],
+                2: ["src/independent.py"],
+                3: ["src/independent.py"],
+                4: ["src/other.py"],
+            },
+            checks={"s1": "running", "s2": "success", "s3": "success", "s4": "success"},
+            merge_errors={2: 422},
+        )
+        ev = [{"event": "labeled", "label": {"name": "mq:ready"}, "actor": {"id": 1, "login": "dev", "type": "User"}}]
+        cli.events = {1: ev, 2: ev, 3: ev, 4: ev}
+        res = process_github_queue(cfg, cli, auto_tier1=False)
+        self.assertEqual(cli.merged, [4])
+        self.assertEqual(res["head_pr_number"], 4)
+        self.assertTrue(res["fast_lane"])
+        self.assertEqual(res["bypassed_prs"], [1, 3])
+        self.assertIn((2, AI_CONFLICT_LABEL, "mq:ready"), cli.label_calls)
+
+    def test_radar_watchdog_syncs_labels_before_conflict_and_dispatch(self) -> None:
+        cfg = DevKitConfig(repo_root=Path("."), fixing_timeout_minutes=30)
+        now = dt.datetime.now(dt.timezone.utc)
+        cli = _FakeMQClient(
+            prs={5: _mk_pr(5, "aaaa1111bbbb", [FIXING_LABEL, "mq:ready"], state="dirty")},
+            files={5: ["src/a.py"]},
+            checks={"aaaa1111bbbb": "success"},
+        )
+        cli.events[5] = [{"event": "labeled", "label": {"name": FIXING_LABEL}, "created_at": (now - dt.timedelta(minutes=35)).isoformat()}]
+        dispatched: list[tuple[int, str]] = []
+        res = run_github_health_radar(
+            cfg, cli, dispatch_fixes=True, fix_dispatcher_fn=lambda num, mode: (dispatched.append((num, mode)) or {"ok": True})
+        )
+        self.assertEqual(res["watchdog_recovered"][0]["action"], "requeued_round2")
+        self.assertEqual(dispatched, [(5, "conflict")])
+        self.assertEqual(cli.label_calls, [(5, FIX_CONFLICT_LABEL, FIXING_LABEL), (5, CONFLICT_LABEL, "mq:ready")])
+        self.assertEqual(cli.label_call_details[1][1], ["mq:ready", FIX_CONFLICT_LABEL])
 
     def test_radar_etag_304_short_circuits(self) -> None:
         cfg = DevKitConfig(repo_root=Path("."))
