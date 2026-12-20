@@ -8,8 +8,11 @@ import subprocess
 import tempfile
 import unittest
 
+from unittest import mock
+
 from ai_devkit.ci import (
     failure_diagnoser,
+    mr_review,
     mr_review_context,
     rebase_reuse,
     review_feedback,
@@ -17,6 +20,7 @@ from ai_devkit.ci import (
     review_reuse,
 )
 from ai_devkit.config import DevKitConfig
+from ai_devkit.forge.github import GitHubClient
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -136,6 +140,126 @@ class ReviewReuseAndDiagnoserTests(unittest.TestCase):
             ref_label="PR `#4`", sha="1234567890", pipeline_url="https://example.com/run/1", verdict="failed", diagnostics=[diag]
         )
         self.assertIn(failure_diagnoser.CI_DIAG_MARKER, comment)
+
+    def test_v21_endpoint_glm_budget_backend_selection_and_inline_p1_fix(self):
+        self.assertEqual(
+            mr_review_context.chat_completions_endpoint("https://open.bigmodel.cn/api/paas/v4"),
+            "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+        )
+        self.assertEqual(
+            mr_review_context.chat_completions_endpoint("https://api.deepseek.com"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            mr_review_context.chat_completions_endpoint("https://api.deepseek.com/v1"),
+            "https://api.deepseek.com/v1/chat/completions",
+        )
+        self.assertEqual(
+            mr_review_context.chat_completions_endpoint("https://proxy.example/v2/chat/completions"),
+            "https://proxy.example/v2/chat/completions",
+        )
+        self.assertEqual(mr_review_context.resolve_review_budgets("glm-5.3-flash"), (45_000, 8))
+        self.assertEqual(
+            mr_review_context.build_reviewer_extra_payload("glm-5.3-flash", env={"AI_REVIEW_DISABLE_THINKING": "1"}),
+            {"thinking": {"type": "disabled"}},
+        )
+        cfg = DevKitConfig(
+            repo_root=Path("."),
+            review_author_family_overrides={"codex": "deepseek", "pi": "deepseek", "claude": "deepseek"},
+        )
+        env = {
+            "AI_REVIEW_API_BASE": "https://api.deepseek.com",
+            "AI_REVIEW_API_KEY": "dk-test",
+            "AI_REVIEW_MODEL": "deepseek-chat",
+            "AI_REVIEW_ALT_API_BASE": "https://open.bigmodel.cn/api/paas/v4",
+            "AI_REVIEW_ALT_API_KEY": "zp-test",
+            "AI_REVIEW_ALT_MODEL": "glm-5.3-flash",
+        }
+        base, key, model, note = mr_review.select_reviewer_backend(cfg, "codex", env=env)
+        self.assertEqual((base, key, model), ("https://open.bigmodel.cn/api/paas/v4", "zp-test", "glm-5.3-flash"))
+        self.assertIn("heterogeneous", note)
+        self.assertEqual(mr_review.select_heterogeneous_model("deepseek-chat", env=env), "glm-5.3-flash")
+
+        # GitHub inline P1 comment uses title+reason fallback when `issue` is absent.
+        posted_bodies: list[str] = []
+        gh = GitHubClient("acme/demo", "tok")
+        def _fake_req(method, path, body=None, params=None):
+            if method == "POST":
+                posted_bodies.append(body["body"])
+                return {"id": 1}
+            return []
+        with mock.patch.object(gh, "req", side_effect=_fake_req):
+            count = gh.post_inline_p1_comments(
+                12,
+                "abc123",
+                [
+                    {"file": "a.py", "line": 10, "title": "空指针", "reason": "未判空", "fix": "加 if"},
+                    {"file": "b.py", "line": 20, "issue": "SQL 注入", "fix": "参数化"},
+                ],
+            )
+        self.assertEqual(count, 2)
+        self.assertIn("空指针 — 未判空", posted_bodies[0])
+        self.assertIn("SQL 注入", posted_bodies[1])
+
+        # GraphQL review threads query includes databaseId.
+        captured_query: list[str] = []
+        def _fake_gql(query, variables=None):
+            captured_query.append(query)
+            return {"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}
+        with mock.patch.object(gh, "graphql", side_effect=_fake_gql):
+            gh.list_review_threads(12)
+        self.assertIn("databaseId", captured_query[0])
+
+    def test_v21_github_label_sync_and_alt_failover(self):
+        put_calls: list[list[str]] = []
+        fake_gh = mock.Mock()
+        fake_gh.repo = "acme/demo"
+        fake_gh.get_pull_request.return_value = {"labels": [{"name": "tier:1"}, {"name": "ai:fixing"}]}
+        fake_gh.req.side_effect = lambda m, p, body=None: put_calls.append(body["labels"]) if m == "PUT" else {}
+        mr_review._sync_github_pr_review_labels(fake_gh, 5, "Tier-2", [{"file": "x.py", "line": 1}], "completed")
+        self.assertEqual(put_calls[-1], ["ai:fixing", "tier:2"])
+
+        fake_gh.get_pull_request.return_value = {"labels": [{"name": "tier:2"}, {"name": "ai:fix-review"}]}
+        mr_review._sync_github_pr_review_labels(fake_gh, 5, "Tier-2", [], "completed")
+        self.assertEqual(put_calls[-1], ["tier:2"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-b", "main")
+            _git(root, "config", "user.email", "t@example.com")
+            _git(root, "config", "user.name", "T")
+            (root / "app.py").write_text("x = 1\n", encoding="utf-8")
+            _git(root, "add", "app.py")
+            _git(root, "commit", "-m", "base")
+            base_sha = _git(root, "rev-parse", "HEAD")
+            (root / "app.py").write_text("x = 2\n", encoding="utf-8")
+            _git(root, "commit", "-am", "feat: tweak\n\nAI-Author-Model: gemini\nWork-Item: DEVKIT-1")
+            env = {
+                "AI_REVIEW_API_BASE": "https://api.deepseek.com",
+                "AI_REVIEW_API_KEY": "dk-test",
+                "AI_REVIEW_MODEL": "deepseek-chat",
+                "AI_REVIEW_ALT_API_BASE": "https://open.bigmodel.cn/api/paas/v4",
+                "AI_REVIEW_ALT_API_KEY": "zp-test",
+                "AI_REVIEW_ALT_MODEL": "glm-5.3-flash",
+            }
+            calls: list[str] = []
+            def _fake_call(*, api_base, api_key, model, diff_chunk, tier, domain_prompts=None):
+                calls.append(model)
+                if model == "deepseek-chat":
+                    raise RuntimeError("timeout")
+                return {"p1_findings": [], "tier3_questions": []}
+            with mock.patch.object(mr_review, "call_openai_compatible_reviewer", side_effect=_fake_call):
+                _, meta = mr_review.run_mr_review(
+                    DevKitConfig(repo_root=root),
+                    base_ref=base_sha,
+                    forge="gitlab",
+                    write_artifact=False,
+                    env=env,
+                )
+            self.assertEqual(calls, ["deepseek-chat", "glm-5.3-flash"])
+            self.assertEqual(meta["reviewer_model"], "glm-5.3-flash")
+            self.assertIn("alt-failover", meta["family_note"])
+            self.assertEqual(meta["status"], "completed")
 
 
 if __name__ == "__main__":

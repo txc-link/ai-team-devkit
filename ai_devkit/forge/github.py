@@ -394,8 +394,13 @@ class GitHubClient:
             marker = f"<!-- {marker_prefix}:{rel}:{line_num} -->"
             if marker in existing:
                 continue
+            issue_desc = str(item.get("issue") or "").strip()
+            if not issue_desc:
+                issue_desc = " — ".join(
+                    p for p in (str(item.get("title") or "").strip(), str(item.get("reason") or "").strip()) if p
+                )
             body_txt = (
-                f"{marker}\n**[AI P1 阻断项]** `{rel}:{line_num}` — {item.get('issue', '')}\n\n"
+                f"{marker}\n**[AI P1 阻断项]** `{rel}:{line_num}` — {issue_desc}\n\n"
                 f"**修复建议**：{item.get('fix', '')}"
             )
             ok = False
@@ -428,7 +433,7 @@ class GitHubClient:
             "query($owner:String!,$name:String!,$num:Int!){"
             "repository(owner:$owner,name:$name){pullRequest(number:$num){"
             "reviewThreads(first:100){nodes{id isResolved path line "
-            "comments(first:20){nodes{body createdAt author{login}}}}}}}}"
+            "comments(first:20){nodes{databaseId body createdAt author{login}}}}}}}}"
         )
         try:
             res = self.graphql(query, {"owner": owner, "name": name, "num": int(number)})

@@ -42,6 +42,21 @@ gates:
         self.assertEqual(parsed["gates"]["boundary_rules"][0]["name"], "core-no-web")
         self.assertEqual(parsed["gates"]["boundary_rules"][0]["forbidden_prefixes"], ["web.", "ui."])
 
+    def test_parse_simple_yaml_handles_quoted_colon_keys(self):
+        sample = """
+review:
+  author_family_overrides:
+    codex: "deepseek"
+    pi: "deepseek"
+  bot_routing:
+    "bot:codex": "uni-ai-codex-worker"
+    'bot:pi': "uni-ai-pi-bot"
+"""
+        parsed = parse_simple_yaml(sample)
+        self.assertEqual(parsed["review"]["bot_routing"]["bot:codex"], "uni-ai-codex-worker")
+        self.assertEqual(parsed["review"]["bot_routing"]["bot:pi"], "uni-ai-pi-bot")
+        self.assertEqual(parsed["review"]["author_family_overrides"]["codex"], "deepseek")
+
     def test_env_prefix_takes_priority_over_generic_env(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
