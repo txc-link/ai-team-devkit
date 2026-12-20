@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from unittest import mock
+
 from ai_devkit.ci import (
     conflict_fast_fail,
     github_merge_queue,
@@ -192,6 +194,131 @@ class MergeQueueAndRadarTests(unittest.TestCase):
             issues, "42", 7, max_per_day=0, max_per_item_day=0, marker_prefix="custom-fix", now=now
         )
         self.assertTrue(ok_unlim)
+
+    def test_v21_dispatch_bot_routing_label_swap_and_rate_limit_comment(self):
+        self.assertEqual(review_fix_dispatch.bot_author_model("uni-ai-pi-bot"), "pi")
+        self.assertEqual(review_fix_dispatch.bot_author_model("uni-ai-claude-bot"), "claude")
+        self.assertEqual(review_fix_dispatch.bot_author_model("uni-ai-codex-worker"), "codex")
+        self.assertEqual(
+            review_fix_dispatch.resolve_bot_agent(["ai:fix-review", "bot:pi"], "uni-ai-codex-worker"),
+            "uni-ai-pi-bot",
+        )
+        self.assertEqual(
+            review_fix_dispatch.resolve_bot_agent(
+                ["ai:fix-review", "bot:custom"],
+                "uni-ai-codex-worker",
+                routing={"bot:custom": "custom-bot"},
+            ),
+            "custom-bot",
+        )
+
+        cfg = DevKitConfig(
+            repo_root=Path("."),
+            project_name="demo",
+            github_repo="acme/demo",
+            multica_url="https://mc.example",
+            multica_workspace_id="ws-1",
+            review_fix_agent="uni-ai-codex-worker",
+        )
+        fake_gh = mock.Mock()
+        fake_gh.get_pull_request.return_value = {
+            "head": {"sha": "abcdef123456", "ref": "ai/feat-1"},
+            "base": {"ref": "main"},
+            "labels": [{"name": "ai:fix-review"}, {"name": "bot:claude"}],
+            "mergeable": True,
+        }
+        fake_gh.list_review_threads.return_value = [
+            {
+                "id": "PRRT_1",
+                "isResolved": False,
+                "path": "src/a.py",
+                "line": 12,
+                "comments": {"nodes": [{"databaseId": 9988, "body": "P1 null deref"}]},
+            }
+        ]
+        fake_gh.list_issue_comments.return_value = []
+        created_payloads: list[dict] = []
+
+        def _fake_mc(url, tok, ws, method, path, body=None):
+            if method == "POST" and path == "/api/issues":
+                created_payloads.append(body)
+                return {"id": "iss-1", "identifier": "DEMO-2"}
+            return {}
+
+        with (
+            mock.patch.object(DevKitConfig, "resolve_multica_auth", return_value=("https://mc.example", "ws-1", "tok")),
+            mock.patch.object(DevKitConfig, "resolve_github_auth", return_value=("https://api.github.com", "acme/demo", "gh-tok")),
+            mock.patch.object(review_fix_dispatch, "GitHubClient", return_value=fake_gh),
+            mock.patch.object(review_fix_dispatch, "fetch_all_issues", return_value=[]),
+            mock.patch.object(review_fix_dispatch, "find_sandbox_agent_id", return_value="agent-claude-1"),
+            mock.patch.object(review_fix_dispatch, "multica_request", side_effect=_fake_mc),
+        ):
+            res = review_fix_dispatch.dispatch_fix_task(cfg, forge="github", number=7, mode="auto")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["agent"], "uni-ai-claude-bot")
+        self.assertIn("comment_id=9988", created_payloads[0]["description"])
+        self.assertIn("AI-Author-Model: claude", created_payloads[0]["description"])
+        fake_gh.set_pr_labels.assert_called_once_with(
+            7, current_labels=["ai:fix-review", "bot:claude"], add="ai:fixing", remove="ai:fix-review"
+        )
+        fake_gh.upsert_pr_comment.assert_called_once()
+
+        # Circuit breaker posts rate-limit warning comment on GitHub PR.
+        fake_gh.reset_mock()
+        with (
+            mock.patch.object(DevKitConfig, "resolve_multica_auth", return_value=("https://mc.example", "ws-1", "tok")),
+            mock.patch.object(DevKitConfig, "resolve_github_auth", return_value=("https://api.github.com", "acme/demo", "gh-tok")),
+            mock.patch.object(review_fix_dispatch, "GitHubClient", return_value=fake_gh),
+            mock.patch.object(review_fix_dispatch, "fetch_all_issues", return_value=[]),
+            mock.patch.object(review_fix_dispatch, "check_dispatch_circuit_breaker", return_value=(False, "circuit_breaker_item_limit (2/2)")),
+        ):
+            cb_res = review_fix_dispatch.dispatch_fix_task(cfg, forge="github", number=7, mode="review")
+        self.assertFalse(cb_res["ok"])
+        self.assertEqual(cb_res["action"], "blocked")
+        fake_gh.upsert_pr_comment.assert_called_once()
+
+    def test_v21_radar_no_dispatch_and_mq_tier2_zero_p1_gate(self):
+        fake_gh = mock.Mock()
+        fake_gh.list_pull_requests.side_effect = [
+            [{"number": 3, "labels": [{"name": "ai:fix-review"}], "draft": False}],
+            [],
+        ]
+        fake_gh.get_pull_request.return_value = {
+            "number": 3, "state": "open", "draft": False,
+            "head": {"ref": "ai/fix-1", "sha": "abc123"},
+            "base": {"ref": "main", "sha": "def456"},
+            "labels": [{"name": "ai:fix-review"}],
+            "mergeable": True,
+        }
+        fake_gh.list_pr_files.return_value = ["src/a.py"]
+        dispatcher = mock.Mock()
+        out = github_merge_queue.run_github_health_radar(
+            self.cfg, fake_gh, dispatch_fixes=False, fix_dispatcher_fn=dispatcher
+        )
+        self.assertEqual(out["fix_dispatches"], [])
+        dispatcher.assert_not_called()
+
+        cfg_t2 = DevKitConfig(repo_root=Path("."), project_name="demo", default_branch="main")
+        cfg_t2.mq_require_ai_zero_p1_tiers = ("Tier-1", "Tier-2")  # type: ignore[attr-defined]
+        fake_gh_mq = mock.Mock()
+        fake_gh_mq.list_pull_requests.return_value = [
+            {"number": 9, "labels": [{"name": "mq:ready"}], "draft": False}
+        ]
+        pr_norm = {
+            "number": 9, "title": "feat", "sha": "aaa111", "source_branch": "feat/t2",
+            "target_branch": "main", "draft": False, "labels": ["mq:ready"],
+            "upvotes": 0, "author": {"id": 1}, "has_conflicts": False,
+            "blocking_discussions_resolved": True, "diverged_commits_count": 0,
+            "head_pipeline": {"id": 1, "status": "success"},
+        }
+        with (
+            mock.patch.object(github_merge_queue, "_enrich_pr", return_value=(pr_norm, ["src/x.py"], [], {}, [])),
+            mock.patch.object(github_merge_queue, "verify_human_label_actor", return_value=(True, "maint")),
+            mock.patch.object(github_merge_queue, "_fetch_pr_ai_p1_github", return_value=2),
+        ):
+            res = github_merge_queue.process_github_queue(cfg_t2, fake_gh_mq, dry_run=True)
+        self.assertEqual(res["decision"], "dequeue")
+        self.assertIn("2 P1 blocker", res["reason"])
 
 
 if __name__ == "__main__":

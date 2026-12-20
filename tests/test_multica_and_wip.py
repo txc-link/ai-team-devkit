@@ -6,6 +6,9 @@ import subprocess
 import tempfile
 import unittest
 
+from unittest import mock
+
+from ai_devkit.ci import multica_notify
 from ai_devkit.config import DevKitConfig
 from ai_devkit.multica import (
     HOOK_BLOCK_START,
@@ -166,6 +169,82 @@ class MulticaAndWipTests(unittest.TestCase):
             removed = install_wip_git_hooks(root, uninstall=True)
             self.assertEqual(removed, ["removed:post-checkout", "removed:post-commit"])
             self.assertFalse(hook_path.exists())
+
+    def test_v21_multica_notify_github_unassigned_mirror_and_merge_done(self):
+        cfg = DevKitConfig(
+            repo_root=Path("."),
+            project_name="demo",
+            github_repo="acme/demo",
+            forge_provider="github",
+            work_item_prefix="DEMO",
+        )
+        calls: list[tuple[str, str, dict]] = []
+
+        def _fake_mc(url, tok, ws, method, path, body=None):
+            calls.append((method, path, body or {}))
+            if method == "POST":
+                return {"identifier": "DEMO-99"}
+            return {}
+
+        with (
+            mock.patch.object(multica_notify, "fetch_all_issues", return_value=[]),
+            mock.patch.object(multica_notify, "multica_request", side_effect=_fake_mc),
+        ):
+            res = multica_notify.sync_ci_event_to_multica(
+                cfg,
+                forge="github",
+                pr_number=14,
+                mr_title="feat: mirror github pr",
+                mr_url="https://github.com/acme/demo/pull/14",
+                source_branch="feat/gh",
+                pipeline_status="success",
+                env={
+                    "GITHUB_REPOSITORY": "acme/demo",
+                    "AI_DEVKIT_MULTICA_URL": "https://mc.example",
+                    "AI_DEVKIT_MULTICA_WORKSPACE_ID": "ws-1",
+                    "AI_DEVKIT_MULTICA_TOKEN": "tok",
+                },
+            )
+        self.assertEqual(res["action"], "created")
+        self.assertEqual(res["status"], "in_review")
+        self.assertNotIn("assignee_id", calls[0][2])
+        self.assertNotIn("assignee_type", calls[0][2])
+        self.assertTrue(calls[0][2]["title"].startswith("[PR #14]"))
+        self.assertIn("<!-- github-pr-mirror:acme/demo:14 -->", calls[0][2]["description"])
+
+        # Default branch merge success transitions existing card to `done`.
+        existing = [
+            {
+                "id": "id-14",
+                "identifier": "DEMO-99",
+                "title": "[PR #14] feat: mirror github pr",
+                "description": calls[0][2]["description"],
+                "status": "in_review",
+            }
+        ]
+        calls.clear()
+        with (
+            mock.patch.object(multica_notify, "fetch_all_issues", return_value=existing),
+            mock.patch.object(multica_notify, "multica_request", side_effect=_fake_mc),
+        ):
+            res_done = multica_notify.sync_ci_event_to_multica(
+                cfg,
+                forge="github",
+                pr_number=14,
+                source_branch="main",
+                pipeline_status="success",
+                is_default_branch_merge=True,
+                env={
+                    "GITHUB_REPOSITORY": "acme/demo",
+                    "AI_DEVKIT_MULTICA_URL": "https://mc.example",
+                    "AI_DEVKIT_MULTICA_WORKSPACE_ID": "ws-1",
+                    "AI_DEVKIT_MULTICA_TOKEN": "tok",
+                },
+            )
+        self.assertEqual(res_done["action"], "updated")
+        self.assertEqual(res_done["status"], "done")
+        self.assertEqual(calls[0][0], "PUT")
+        self.assertEqual(calls[0][2]["status"], "done")
 
 
 if __name__ == "__main__":

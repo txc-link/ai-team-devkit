@@ -218,9 +218,11 @@ def process_github_queue(
                 mr_author_id=author_id, allow_maintainer_self=allow_maint_self,
             )
         t3_ok = verify_tier3_label_actor(label_events, members=members)[0] if tier == "Tier-3" else None
-        ai_p1 = _fetch_pr_ai_p1_github(cfg, client, pr, members) if trigger == "auto_tier1" else None
+        req_tiers = set(getattr(cfg, "mq_require_ai_zero_p1_tiers", ("Tier-1",)) or ("Tier-1",))
+        need_zero_p1 = (trigger == "auto_tier1") or (tier in req_tiers)
+        ai_p1 = _fetch_pr_ai_p1_github(cfg, client, pr, members) if need_zero_p1 else None
         decision, reason = evaluate_mr_candidate(
-            cfg, pr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=(trigger == "auto_tier1"),
+            cfg, pr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=need_zero_p1,
             auto_tier1=auto_tier1, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
             upvote_verified=up_ok, require_ff_rebase=require_ff,
         )
@@ -256,6 +258,7 @@ def run_github_health_radar(
     client: GitHubClient,
     *,
     dry_run: bool = False,
+    dispatch_fixes: bool = True,
     fix_dispatcher_fn: Callable[[int, str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     default_branch = cfg.default_branch
@@ -320,7 +323,7 @@ def run_github_health_radar(
                 warn_body = build_stacked_target_warning(pr, parent, default_branch=default_branch, forge="github", marker=s_marker)
                 client.upsert_pr_comment(num, s_marker, warn_body)
 
-        if fix_dispatcher_fn is not None and (FIX_CONFLICT_LABEL in labels_low or FIX_REVIEW_LABEL in labels_low):
+        if dispatch_fixes and fix_dispatcher_fn is not None and (FIX_CONFLICT_LABEL in labels_low or FIX_REVIEW_LABEL in labels_low):
             mode = "conflict" if FIX_CONFLICT_LABEL in labels_low else "review"
             if dry_run:
                 fix_dispatches.append({"pr": num, "mode": mode, "action": "dry_run"})
