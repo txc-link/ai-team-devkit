@@ -1,0 +1,547 @@
+#!/usr/bin/env python3
+"""Pure-stdlib resolver & offline-friendly CI bootstrapper for `ai-team-devkit`.
+
+Resolution order (`ensure_devkit_importable`):
+  1. Explicit `AI_DEVKIT_PATH` environment variable (version-checked against expected ref).
+  2. Already importable in active Python environment (e.g. pre-baked image or `pip install`,
+     version-checked against expected ref; mismatched `site-packages` is never silently accepted).
+  3. Local shared CI cache (`AI_DEVKIT_CACHE_DIR`, `AI_DEVKIT_SHARED_CACHE_DIR`,
+     `RUNNER_TOOL_CACHE/<CACHE_SUBDIR>`, `~/.cache/<CACHE_SUBDIR>`).
+  4. Sibling developer checkout (`<repo_parent>/ai-team-devkit`, version-checked unless
+     `AI_DEVKIT_ALLOW_DEV_VERSION=1` is explicitly enabled for local cross-repo development).
+
+CI hard-lock (fail-closed):
+  - Whenever any of `CI`, `GITHUB_ACTIONS`, or `GITLAB_CI` is truthy (`1`/`true`/`yes`),
+    setting `AI_DEVKIT_ALLOW_DEV_VERSION` to a truthy value raises `DevKitVersionError`
+    immediately — even if a matching version is installed.
+"""
+from __future__ import annotations
+
+import argparse
+import ast
+import base64
+import contextlib
+import importlib
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Iterator, Mapping
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - POSIX runners only
+    fcntl = None  # type: ignore[assignment]
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+PINNED_DEVKIT_REF = "__PINNED_DEVKIT_REF__"
+PINNED_DEVKIT_VERSION = "__PINNED_DEVKIT_VERSION__"
+DEFAULT_DEVKIT_REPO = "__DEFAULT_DEVKIT_REPO__"
+CACHE_SUBDIR = "__CACHE_SUBDIR__"
+ALLOW_DEV_VERSION_ENV = "AI_DEVKIT_ALLOW_DEV_VERSION"
+CI_ENV_VARS = ("CI", "GITHUB_ACTIONS", "GITLAB_CI")
+_TRUTHY_VALUES = frozenset({"1", "true", "yes"})
+_SEMVER_REF_RE = re.compile(r"^v?(\d+\.\d+\.\d+(?:[a-zA-Z0-9._+-]*)?)$")
+_VERSION_ASSIGN_RE = re.compile(r"""^__version__\s*(?::[^=]+)?=\s*['"]([^'"]+)['"]""", re.M)
+
+
+class DevKitVersionError(RuntimeError):
+    """Raised when resolved `ai_devkit` versions mismatch or CI dev bypass is attempted."""
+
+
+def _is_truthy(val: str | None) -> bool:
+    return (val or "").strip().lower() in _TRUTHY_VALUES
+
+
+def _is_devkit_root(path: Path) -> bool:
+    return (path / "ai_devkit" / "__init__.py").is_file()
+
+
+def _allow_dev_version(env: Mapping[str, str] | None = None) -> bool:
+    src = env if env is not None else os.environ
+    if not _is_truthy(src.get(ALLOW_DEV_VERSION_ENV)):
+        return False
+    active_ci = [name for name in CI_ENV_VARS if _is_truthy(src.get(name))]
+    if active_ci:
+        raise DevKitVersionError(
+            f"{ALLOW_DEV_VERSION_ENV}=1 is forbidden inside CI environments ({', '.join(active_ci)}) "
+            "(fail-closed); unset AI_DEVKIT_ALLOW_DEV_VERSION and install/pin the matching ai-team-devkit version."
+        )
+    return True
+
+
+def _expected_version_for_ref(eff_ref: str) -> str | None:
+    cleaned = eff_ref.strip()
+    if not cleaned or cleaned == PINNED_DEVKIT_REF:
+        return PINNED_DEVKIT_VERSION
+    match = _SEMVER_REF_RE.fullmatch(cleaned)
+    return match.group(1) if match else None
+
+
+def _parse_version_source(source: str) -> str | None:
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        tree = None
+    if tree is not None:
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                if any(isinstance(t, ast.Name) and t.id == "__version__" for t in node.targets):
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        val = node.value.value.strip()
+                        if val:
+                            return val
+            elif isinstance(node, ast.AnnAssign):
+                if isinstance(node.target, ast.Name) and node.target.id == "__version__":
+                    if isinstance(node.value, ast.Constant) and isinstance(node.value.value, str):
+                        val = node.value.value.strip()
+                        if val:
+                            return val
+    match = _VERSION_ASSIGN_RE.search(source)
+    if match:
+        val = match.group(1).strip()
+        if val:
+            return val
+    return None
+
+
+def _read_version_from_init(init_py: Path) -> str | None:
+    if not init_py.is_file():
+        return None
+    try:
+        source = init_py.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    return _parse_version_source(source)
+
+
+def _read_devkit_version(root: Path) -> str | None:
+    return _read_version_from_init(root / "ai_devkit" / "__init__.py")
+
+
+def _read_version_from_wheel(wheel_file: Path) -> str | None:
+    try:
+        with zipfile.ZipFile(wheel_file, "r") as zf:
+            source = zf.read("ai_devkit/__init__.py").decode("utf-8", errors="replace")
+    except (OSError, KeyError, zipfile.BadZipFile):
+        return None
+    return _parse_version_source(source)
+
+
+def _version_matches(found: str | None, expected: str | None) -> bool:
+    if expected is None:
+        return True
+    return bool(found) and found == expected
+
+
+def _is_site_packages_path(path: Path) -> bool:
+    return "site-packages" in path.parts or "dist-packages" in path.parts
+
+
+def _is_sibling_checkout(path: Path) -> bool:
+    return path.resolve() == (REPO_ROOT.parent / "ai-team-devkit").resolve()
+
+
+def _dir_matches_expected(path: Path, expected_version: str | None) -> bool:
+    return _is_devkit_root(path) and _version_matches(_read_devkit_version(path), expected_version)
+
+
+def _prepend_sys_path(path: Path) -> Path:
+    resolved = path.resolve()
+    s = str(resolved)
+    if sys.path[:1] != [s]:
+        while s in sys.path:
+            sys.path.remove(s)
+        sys.path.insert(0, s)
+        importlib.invalidate_caches()
+    return resolved
+
+
+def _format_version_mismatch_error(
+    expected_version: str | None,
+    eff_ref: str,
+    mismatches: list[tuple[str, Path, str | None]],
+    extra: str = "",
+) -> str:
+    found_str = mismatches[0][2] or "<unknown>"
+    exp_str = expected_version or eff_ref
+    details = ", ".join(f"{src}={ver or '<unknown>'} ({p})" for src, p, ver in mismatches)
+    msg = (
+        f"ai_devkit version mismatch (fail-closed): found {found_str} != pinned {exp_str} (ref={eff_ref}). "
+        f"Rejected candidates: {details}. "
+        f"For local cross-repo development only, set {ALLOW_DEV_VERSION_ENV}=1 (strictly forbidden in CI)."
+    )
+    if extra:
+        msg = f"{msg} Bootstrap fallback error: {extra}"
+    return msg
+
+
+def _warn_dev_version(source: str, path: Path, found: str | None, expected: str | None, eff_ref: str) -> None:
+    print(
+        f"[devkit-loader] WARNING: {ALLOW_DEV_VERSION_ENV}=1 enabled for local dev override "
+        f"({source}: found {found or '<unknown>'} != expected {expected or eff_ref}) -> {path} "
+        "(strictly forbidden in CI).",
+        file=sys.stderr,
+    )
+
+
+def _resolve_cache_root(override: str = "") -> Path:
+    raw = (override or os.environ.get("AI_DEVKIT_SHARED_CACHE_DIR") or "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    tool_cache = (os.environ.get("RUNNER_TOOL_CACHE") or "").strip()
+    if tool_cache:
+        return Path(tool_cache).expanduser().resolve() / CACHE_SUBDIR
+    return Path.home() / ".cache" / CACHE_SUBDIR
+
+
+def _candidate_dirs(ref: str) -> list[Path]:
+    cands: list[Path] = []
+    explicit_cache = (os.environ.get("AI_DEVKIT_CACHE_DIR") or "").strip()
+    if explicit_cache:
+        cands.append(Path(explicit_cache).expanduser() / ref)
+    shared_cache = (os.environ.get("AI_DEVKIT_SHARED_CACHE_DIR") or "").strip()
+    if shared_cache:
+        cands.append(Path(shared_cache).expanduser() / "ai-devkit" / ref)
+    tool_cache = (os.environ.get("RUNNER_TOOL_CACHE") or "").strip()
+    if tool_cache:
+        cands.append(Path(tool_cache).expanduser() / CACHE_SUBDIR / "ai-devkit" / ref)
+    cands.append(Path.home() / ".cache" / CACHE_SUBDIR / "ai-devkit" / ref)
+    cands.append(REPO_ROOT.parent / "ai-team-devkit")
+    return cands
+
+
+@contextlib.contextmanager
+def _file_lock(lock_path: Path) -> Iterator[None]:
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a+", encoding="utf-8") as fh:
+        if fcntl is not None:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            if fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
+def _resolve_existing_devkit(eff_ref: str) -> tuple[Path | None, bool, list[tuple[str, Path, str | None]]]:
+    allow_dev = _allow_dev_version()
+    expected = _expected_version_for_ref(eff_ref)
+
+    spec = importlib.util.find_spec("ai_devkit")
+    spec_root: Path | None = None
+    spec_version: str | None = None
+    spec_matches = False
+    if spec is not None and spec.origin and spec.origin != "namespace":
+        init_path = Path(spec.origin).resolve()
+        if init_path.is_file():
+            spec_root = init_path.parents[1]
+            spec_version = _read_version_from_init(init_path)
+            spec_matches = expected is not None and spec_version == expected
+    env_spec_mismatched = spec_root is not None and not spec_matches
+
+    mismatches: list[tuple[str, Path, str | None]] = []
+    seen_mismatches: set[tuple[Path, str | None]] = set()
+    dev_fallback: tuple[str, Path, str | None] | None = None
+
+    def record_mismatch(src: str, root: Path, ver: str | None) -> None:
+        key = (root.resolve(), ver)
+        if key not in seen_mismatches:
+            seen_mismatches.add(key)
+            mismatches.append((src, key[0], ver))
+
+    env_path = (os.environ.get("AI_DEVKIT_PATH") or "").strip()
+    if env_path:
+        p = Path(env_path).expanduser()
+        if _is_devkit_root(p):
+            p_res = p.resolve()
+            ver = _read_devkit_version(p_res)
+            if _version_matches(ver, expected):
+                need_pypath = env_spec_mismatched or (spec_root is not None and spec_root != p_res)
+                return (_prepend_sys_path(p_res), need_pypath, mismatches)
+            record_mismatch("AI_DEVKIT_PATH", p_res, ver)
+            if allow_dev:
+                _warn_dev_version("AI_DEVKIT_PATH", p_res, ver, expected, eff_ref)
+                need_pypath = env_spec_mismatched or (spec_root is not None and spec_root != p_res)
+                return (_prepend_sys_path(p_res), need_pypath, mismatches)
+
+    if spec_root is not None:
+        if spec_matches:
+            return (spec_root, False, mismatches)
+        label = "site-packages" if _is_site_packages_path(spec_root) else "sys.path"
+        record_mismatch(label, spec_root, spec_version)
+        if allow_dev and _is_sibling_checkout(spec_root) and dev_fallback is None:
+            dev_fallback = ("sibling(../ai-team-devkit)", spec_root, spec_version)
+
+    for cand in _candidate_dirs(eff_ref):
+        if not _is_devkit_root(cand):
+            continue
+        c_res = cand.resolve()
+        ver = _read_devkit_version(c_res)
+        if _version_matches(ver, expected):
+            return (_prepend_sys_path(c_res), env_spec_mismatched, mismatches)
+        is_sibling = _is_sibling_checkout(c_res)
+        label = "sibling(../ai-team-devkit)" if is_sibling else "cache"
+        record_mismatch(label, c_res, ver)
+        if allow_dev and is_sibling and dev_fallback is None:
+            dev_fallback = (label, c_res, ver)
+
+    if allow_dev and dev_fallback is not None:
+        src, path, ver = dev_fallback
+        _warn_dev_version(src, path, ver, expected, eff_ref)
+        return (_prepend_sys_path(path), env_spec_mismatched, mismatches)
+
+    return (None, env_spec_mismatched, mismatches)
+
+
+def ensure_devkit_importable(*, ref: str = "") -> Path:
+    """Ensure `ai_devkit` matching expected ref/version is importable on `sys.path`."""
+    _allow_dev_version()
+    eff_ref = (ref or os.environ.get("AI_DEVKIT_REF") or PINNED_DEVKIT_REF).strip()
+    expected = _expected_version_for_ref(eff_ref)
+    root, _, mismatches = _resolve_existing_devkit(eff_ref)
+    if root is not None:
+        return root
+    if mismatches:
+        raise DevKitVersionError(_format_version_mismatch_error(expected, eff_ref, mismatches))
+    wheel_ver = expected or PINNED_DEVKIT_VERSION
+    raise ModuleNotFoundError(
+        f"ai_devkit ({eff_ref}) is not installed or cached. "
+        "Run `python tools/ci/_devkit_loader.py --ensure`, set AI_DEVKIT_PATH, "
+        f"or place ai_team_devkit-{wheel_ver}-py3-none-any.whl under <cache>/wheels/."
+    )
+
+
+def _find_wheel(
+    cache_root: Path,
+    version: str | None,
+    wheel_override: str = "",
+    mismatches: list[tuple[str, Path, str | None]] | None = None,
+) -> Path | None:
+    explicit = (wheel_override or os.environ.get("AI_DEVKIT_WHEEL_PATH") or "").strip()
+    if explicit:
+        p = Path(explicit).expanduser().resolve()
+        if not p.is_file():
+            return None
+        if version is not None:
+            w_ver = _read_version_from_wheel(p)
+            if w_ver != version:
+                if mismatches is not None:
+                    mismatches.append(("wheel", p, w_ver))
+                return None
+        return p
+    if not version:
+        return None
+    wheels_dir = cache_root / "wheels"
+    if not wheels_dir.is_dir():
+        return None
+    for candidate in reversed(sorted(wheels_dir.glob(f"ai_team_devkit-{version}*.whl"))):
+        w_ver = _read_version_from_wheel(candidate)
+        if w_ver == version:
+            return candidate
+        if mismatches is not None:
+            mismatches.append(("wheel", candidate.resolve(), w_ver))
+    return None
+
+
+def _extract_pkg_from_wheel(
+    wheel_file: Path,
+    target_dir: Path,
+    *,
+    expected_version: str | None = None,
+) -> None:
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="ai-devkit-whl-", dir=str(target_dir.parent)) as tmp:
+        stage = Path(tmp) / "pkg"
+        stage.mkdir(parents=True, exist_ok=True)
+        with zipfile.ZipFile(wheel_file, "r") as zf:
+            for member in zf.namelist():
+                if not member.startswith("ai_devkit/") or member.endswith("/"):
+                    continue
+                rel = Path(member)
+                if rel.is_absolute() or ".." in rel.parts:
+                    raise ValueError(f"Unsafe archive entry in wheel: {member}")
+                dest = stage / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(member, "r") as src, dest.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+        if not _is_devkit_root(stage):
+            raise RuntimeError(f"Wheel {wheel_file} does not contain ai_devkit/__init__.py")
+        if expected_version is not None:
+            extracted_ver = _read_devkit_version(stage)
+            if extracted_ver != expected_version:
+                raise DevKitVersionError(
+                    _format_version_mismatch_error(
+                        expected_version,
+                        f"v{expected_version}",
+                        [("wheel", wheel_file, extracted_ver)],
+                    )
+                )
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        stage.replace(target_dir)
+
+
+def _clone_repo_to_dir(
+    repo_url: str,
+    ref: str,
+    target_dir: Path,
+    *,
+    expected_version: str | None = None,
+) -> None:
+    if not repo_url:
+        raise RuntimeError(
+            "AI_DEVKIT_REPO_URL is not configured and no matching wheel was found; "
+            "pass --repo-url, set AI_DEVKIT_REPO_URL, or provide AI_DEVKIT_WHEEL_PATH."
+        )
+    target_dir.parent.mkdir(parents=True, exist_ok=True)
+    env = os.environ.copy()
+    token = (env.get("AI_DEVKIT_REPO_TOKEN") or "").strip()
+    if token and repo_url.startswith("https://"):
+        host_prefix = repo_url.split("/", 3)[:3]
+        origin = "/".join(host_prefix) + "/"
+        user = "x-access-token" if "github.com" in origin else "oauth2"
+        b64 = base64.b64encode(f"{user}:{token}".encode("utf-8")).decode("ascii")
+        env["GIT_CONFIG_COUNT"] = "1"
+        env["GIT_CONFIG_KEY_0"] = f"http.{origin}.extraheader"
+        env["GIT_CONFIG_VALUE_0"] = f"AUTHORIZATION: basic {b64}"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    with tempfile.TemporaryDirectory(prefix="ai-devkit-git-", dir=str(target_dir.parent)) as tmp:
+        clone_dir = Path(tmp) / "repo"
+        stage = Path(tmp) / "pkg"
+        proc = subprocess.run(
+            ["git", "clone", "--depth", "1", "--branch", ref, repo_url, str(clone_dir)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout).strip()
+            if token:
+                err = err.replace(token, "[REDACTED]")
+            raise RuntimeError(
+                f"git clone {repo_url}@{ref} failed (rc={proc.returncode}): {err[:300]}. "
+                "Configure AI_DEVKIT_REPO_TOKEN or place the wheel under <cache>/wheels/."
+            )
+        src_pkg = clone_dir / "ai_devkit"
+        if not (src_pkg / "__init__.py").is_file():
+            raise RuntimeError(f"Cloned repository {repo_url}@{ref} missing ai_devkit/__init__.py")
+        stage.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(src_pkg, stage / "ai_devkit")
+        if expected_version is not None:
+            cloned_ver = _read_devkit_version(stage)
+            if cloned_ver != expected_version:
+                raise DevKitVersionError(
+                    _format_version_mismatch_error(
+                        expected_version,
+                        ref,
+                        [("git-clone", Path(repo_url), cloned_ver)],
+                    )
+                )
+        if target_dir.exists():
+            shutil.rmtree(target_dir)
+        stage.replace(target_dir)
+
+
+def _export_github_env(devkit_root: Path, *, prepend_pythonpath: bool = False) -> None:
+    gh_env = (os.environ.get("GITHUB_ENV") or "").strip()
+    if not gh_env:
+        return
+    resolved = devkit_root.resolve()
+    if _is_site_packages_path(resolved):
+        return
+    lines = [f"AI_DEVKIT_PATH={resolved}\n"]
+    if prepend_pythonpath:
+        s = str(resolved)
+        existing = [
+            entry for entry in (os.environ.get("PYTHONPATH") or "").split(os.pathsep) if entry and entry != s
+        ]
+        lines.append(f"PYTHONPATH={os.pathsep.join([s, *existing])}\n")
+    with Path(gh_env).open("a", encoding="utf-8") as fh:
+        fh.writelines(lines)
+
+
+def ensure_devkit_installed(
+    *,
+    ref: str = "",
+    repo_url: str = "",
+    cache_dir: str = "",
+    wheel_path: str = "",
+) -> Path:
+    """Ensure `ai-team-devkit` matching expected ref/version is present locally."""
+    _allow_dev_version()
+    eff_ref = (ref or os.environ.get("AI_DEVKIT_REF") or PINNED_DEVKIT_REF).strip()
+    expected = _expected_version_for_ref(eff_ref)
+    root, env_spec_mismatched, mismatches = _resolve_existing_devkit(eff_ref)
+    if root is not None:
+        _export_github_env(root, prepend_pythonpath=env_spec_mismatched)
+        return root
+
+    cache_root = _resolve_cache_root(cache_dir)
+    target_dir = cache_root / "ai-devkit" / eff_ref
+    with _file_lock(cache_root / "locks" / f"ai-devkit-{eff_ref}.lock"):
+        if not _dir_matches_expected(target_dir, expected):
+            if _is_devkit_root(target_dir):
+                bad_ver = _read_devkit_version(target_dir)
+                t_res = target_dir.resolve()
+                if not any(p == t_res and v == bad_ver for _, p, v in mismatches):
+                    mismatches.append(("cache", t_res, bad_ver))
+            wheel = _find_wheel(cache_root, expected, wheel_path, mismatches=mismatches)
+            if wheel is not None:
+                _extract_pkg_from_wheel(wheel, target_dir, expected_version=expected)
+            else:
+                eff_repo = (repo_url or os.environ.get("AI_DEVKIT_REPO_URL") or DEFAULT_DEVKIT_REPO).strip()
+                try:
+                    _clone_repo_to_dir(eff_repo, eff_ref, target_dir, expected_version=expected)
+                except DevKitVersionError:
+                    raise
+                except RuntimeError as exc:
+                    if mismatches:
+                        raise DevKitVersionError(
+                            _format_version_mismatch_error(expected, eff_ref, mismatches, extra=str(exc))
+                        ) from exc
+                    raise
+
+    root = _prepend_sys_path(target_dir)
+    _export_github_env(root, prepend_pythonpath=env_spec_mismatched)
+    return root
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ensure", action="store_true", help="Resolve or install ai-team-devkit into CI cache.")
+    parser.add_argument("--ref", default="", help=f"Git tag/ref to resolve (default: {PINNED_DEVKIT_REF}).")
+    parser.add_argument("--repo-url", default="", help="Override ai-team-devkit git URL.")
+    parser.add_argument("--cache-dir", default="", help="Override shared CI cache directory.")
+    parser.add_argument("--wheel", default="", help="Explicit path to ai_team_devkit wheel.")
+    parser.add_argument("--print-path", action="store_true", help="Print resolved import root path.")
+    args = parser.parse_args(argv)
+
+    eff_ref = (args.ref or os.environ.get("AI_DEVKIT_REF") or PINNED_DEVKIT_REF).strip()
+    root = (
+        ensure_devkit_installed(
+            ref=eff_ref,
+            repo_url=args.repo_url,
+            cache_dir=args.cache_dir,
+            wheel_path=args.wheel,
+        )
+        if args.ensure
+        else ensure_devkit_importable(ref=eff_ref)
+    )
+    if args.print_path:
+        print(root)
+    else:
+        ver = _read_devkit_version(root) or "<unknown>"
+        print(f"[devkit-loader] READY ai_devkit (ref={eff_ref}, version={ver}) -> {root}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

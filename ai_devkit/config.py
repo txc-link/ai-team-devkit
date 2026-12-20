@@ -322,13 +322,22 @@ class DevKitConfig:
     required_agents: tuple[str, ...] = ("AGENTS.md",)
     required_skills: tuple[str, ...] = DEFAULT_REQUIRED_SKILLS
     boundary_rules: list[dict[str, Any]] = field(default_factory=list)
+    gate_options: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     ci_reuse_domains: dict[str, list[str]] = field(default_factory=dict)
     ci_npm_registry: str = ""
     ci_pip_index_url: str = ""
     ci_cache_dir: str = ""
+    ci_frontend_dir: str = ""
+    ci_frontend_routes: tuple[str, ...] = ("/",)
+    ci_qa_marker: str = "<!-- ai-devkit-qa-smoke -->"
+    ci_pytest_db_patterns: tuple[str, ...] = ()
+    ci_pytest_pg_env_keys: tuple[str, ...] = ()
 
     review_marker: str = "<!-- ai-devkit-review -->"
+    inline_marker_prefix: str = "ai-devkit-inline"
+    diag_marker: str = "<!-- ai-devkit-ci-diagnostic -->"
+    overlap_note_prefix: str = "ai-devkit-mr-overlap"
     mq_status_marker: str = "<!-- ai-devkit-mq-status -->"
     conflict_marker: str = "<!-- ai-devkit-mq-conflict -->"
     stacked_target_marker: str = "<!-- ai-devkit-stacked-target-warn -->"
@@ -347,6 +356,12 @@ class DevKitConfig:
     chunk_char_limit: int = 18000
     max_chunks: int = 6
     max_inline_p1: int = 5
+
+    def gate_option(self, gate_name: str, key: str, default: Any = None) -> Any:
+        opts = self.gate_options.get(gate_name)
+        if isinstance(opts, dict) and key in opts:
+            return opts[key]
+        return default
 
     def resolve_multica_auth(self, env: Mapping[str, str] | None = None) -> tuple[str, str, str]:
         p = self.env_prefix.upper().strip("_")
@@ -372,7 +387,7 @@ class DevKitConfig:
             self.gitlab_project_id,
         )
         tok = get_env(
-            (f"{p}_GITLAB_TOKEN", "GITLAB_TOKEN", "GITLAB_REVIEW_TOKEN", "GITLAB_WRITE_TOKEN"),
+            (f"{p}_GITLAB_TOKEN", "GITLAB_TOKEN", "GITLAB_REVIEW_TOKEN", "GITLAB_WRITE_TOKEN", "GITLAB_MQ_TOKEN"),
             env,
             "",
         )
@@ -496,6 +511,22 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         if isinstance(v, list)
     }
 
+    raw_gate_opts = gt.get("options") if isinstance(gt.get("options"), dict) else gt.get("gate_options")
+    gate_options: dict[str, dict[str, Any]] = {}
+    if isinstance(raw_gate_opts, dict):
+        for gname, gopts in raw_gate_opts.items():
+            if isinstance(gopts, dict):
+                gate_options[str(gname).strip()] = dict(gopts)
+    for flat_key, target_gate, target_key in (
+        ("required_gitignore", "evolution_sync", "required_gitignore"),
+        ("require_non_empty_ledger", "evolution_sync", "require_non_empty_ledger"),
+        ("extra_bypass_markers", "anti_cheat", "extra_bypass_markers"),
+        ("file_sizes_exclude_tests", "file_sizes", "exclude_tests"),
+    ):
+        if flat_key in gt and gt[flat_key] is not None:
+            bucket = gate_options.setdefault(target_gate, {})
+            bucket.setdefault(target_key, gt[flat_key])
+
     return DevKitConfig(
         repo_root=root,
         config_path=chosen,
@@ -551,11 +582,20 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         required_agents=_tup(gt.get("required_agents"), ("AGENTS.md",)),
         required_skills=_tup(gt.get("required_skills"), DEFAULT_REQUIRED_SKILLS),
         boundary_rules=_list_of_dicts(gt.get("boundary_rules")),
+        gate_options=gate_options,
         ci_reuse_domains=reuse_domains,
         ci_npm_registry=str(ci_sec.get("npm_registry") or "").strip(),
         ci_pip_index_url=str(ci_sec.get("pip_index_url") or "").strip(),
         ci_cache_dir=str(ci_sec.get("cache_dir") or "").strip(),
+        ci_frontend_dir=str(ci_sec.get("frontend_dir") or "").strip(),
+        ci_frontend_routes=_tup(ci_sec.get("frontend_routes"), ("/",)),
+        ci_qa_marker=str(ci_sec.get("qa_marker") or "<!-- ai-devkit-qa-smoke -->").strip(),
+        ci_pytest_db_patterns=_tup(ci_sec.get("pytest_db_patterns"), ()),
+        ci_pytest_pg_env_keys=_tup(ci_sec.get("pytest_pg_env_keys"), ()),
         review_marker=str(rv.get("marker") or "<!-- ai-devkit-review -->").strip(),
+        inline_marker_prefix=str(rv.get("inline_marker_prefix") or "ai-devkit-inline").strip(),
+        diag_marker=str(rv.get("diag_marker") or "<!-- ai-devkit-ci-diagnostic -->").strip(),
+        overlap_note_prefix=str(rv.get("overlap_note_prefix") or "ai-devkit-mr-overlap").strip(),
         mq_status_marker=str(rv.get("mq_status_marker") or "<!-- ai-devkit-mq-status -->").strip(),
         conflict_marker=str(rv.get("conflict_marker") or "<!-- ai-devkit-mq-conflict -->").strip(),
         stacked_target_marker=str(rv.get("stacked_target_marker") or "<!-- ai-devkit-stacked-target-warn -->").strip(),

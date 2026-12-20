@@ -1,0 +1,390 @@
+"""Dual-forge PR/MR review chunk merging, overlap detection, note/inline publishing & label sync."""
+from __future__ import annotations
+
+import os
+import re
+import sys
+from typing import Any, Callable, Mapping
+
+from ..config import DevKitConfig
+from ..forge.github import GitHubClient
+from ..forge.gitlab import gitlab_get_paginated, gitlab_request
+
+DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
+DEFAULT_SKIP_PREFIXES = ("docs/", ".gitlab/", ".github/issue_template/", ".agents/", "tools/gates/baselines/")
+DEFAULT_SKIP_SUFFIXES = (".md", ".lock", ".min.js", ".min.css", ".map", ".svg", ".png", ".jpg")
+
+
+def extract_visible_diff_files(diff_excerpt: str) -> set[str]:
+    visible: set[str] = set()
+    for m in DIFF_FILE_RE.finditer(diff_excerpt or ""):
+        visible.add(m.group(1).strip())
+        visible.add(m.group(2).strip())
+    return visible
+
+
+def filter_truncated_p1_findings(
+    findings: list[dict[str, Any]],
+    visible_files: set[str],
+    diff_was_truncated: bool,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Demote speculative P1s on files truncated out of the diff excerpt into spot-check hints."""
+    real_p1s: list[dict[str, Any]] = []
+    spot_checks: list[str] = []
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        file_ref = str(item.get("file") or "").strip().split(":", 1)[0]
+        line_ref = str(item.get("line") or "").lower()
+        issue_txt = str(item.get("issue") or item.get("reason") or "").lower()
+        admits_truncated = any(
+            tok in line_ref or tok in issue_txt
+            for tok in ("truncated", "diff is truncated", "diff truncated", "截断", "未完整展示")
+        )
+        unseen_file = bool(diff_was_truncated and file_ref and visible_files and file_ref not in visible_files)
+        if admits_truncated or unseen_file:
+            spot_checks.append(f"`{file_ref or '?'}` (diff truncated — manual spot-check recommended)")
+            continue
+        real_p1s.append(item)
+    return real_p1s, spot_checks
+
+
+def merge_chunk_reviews(
+    chunk_results: list[dict[str, Any]],
+    *,
+    reviewed_files: list[str],
+    omitted_files: list[str],
+    contracts: list[Any] | None = None,
+    max_chunks: int = 8,
+) -> dict[str, Any]:
+    """Merge and deduplicate chunk-level AI review outputs into one cockpit verdict."""
+    seen_p1: set[tuple[str, str, str]] = set()
+    p1s: list[dict[str, Any]] = []
+    spot_checks: list[str] = []
+    reverse_questions: list[str] = []
+    summaries: list[str] = []
+    errors: list[str] = []
+    any_ok = False
+    any_err = False
+    for res in chunk_results:
+        st = str(res.get("status") or "")
+        if st == "completed":
+            any_ok = True
+        elif st in ("error", "partial_llm_error"):
+            any_err = True
+            errors.append(str(res.get("summary") or "chunk error"))
+        for f in res.get("p1_findings") or []:
+            if not isinstance(f, dict):
+                continue
+            issue_txt = str(f.get("issue") or f.get("reason") or "").strip().lower()[:60]
+            key = (str(f.get("file") or "").strip(), str(f.get("line") or "").strip(), issue_txt)
+            if key not in seen_p1:
+                seen_p1.add(key)
+                p1s.append(f)
+        for s in res.get("spot_checks") or []:
+            ss = str(s).strip()
+            if ss and ss not in spot_checks:
+                spot_checks.append(ss)
+        for q in (res.get("reverse_questions") or []) + (res.get("tier3_questions") or []):
+            qs = str(q).strip()
+            if qs and qs not in reverse_questions:
+                reverse_questions.append(qs)
+        sm = str(res.get("summary") or "").strip()
+        if st == "completed" and sm and sm not in summaries:
+            summaries.append(sm)
+    for rel in omitted_files:
+        hint = f"`{rel}` (exceeded {max_chunks}-chunk review budget — manual spot-check recommended)"
+        if hint not in spot_checks:
+            spot_checks.append(hint)
+    contract_names: list[str] = []
+    for c in contracts or []:
+        if isinstance(c, tuple) and c:
+            contract_names.append(str(c[0]))
+        elif isinstance(c, str) and c.startswith("[") and "]" in c:
+            contract_names.append(c[1 : c.index("]")])
+    total = len(reviewed_files) + len(omitted_files)
+    coverage = f"{len(reviewed_files)}/{total} files across {len(chunk_results)} chunk(s)"
+    if contract_names:
+        coverage += " | Contracts: " + ", ".join(dict.fromkeys(contract_names))
+    if any_err and not any_ok:
+        status = "error"
+    elif any_err:
+        status = "partial_llm_error"
+    else:
+        status = "completed"
+    verdict = (
+        (summaries[0] if len(summaries) == 1 else f"Reviewed {coverage}; {len(p1s)} P1 blocker(s) found.")
+        if any_ok
+        else ("; ".join(errors[:2]) or "Reviewer API call failed.")
+    )
+    return {
+        "status": status,
+        "p1_findings": p1s,
+        "spot_checks": spot_checks,
+        "reverse_questions": reverse_questions[:3],
+        "tier3_questions": reverse_questions[:3],
+        "summary": verdict,
+        "coverage": coverage,
+        "chunks_reviewed": len(chunk_results),
+        "reviewed_files_count": len(reviewed_files),
+        "omitted_files_count": len(omitted_files),
+    }
+
+
+def _default_skip(rel: str) -> bool:
+    low = str(rel or "").strip().lower()
+    return not low or low.startswith(DEFAULT_SKIP_PREFIXES) or low.endswith(DEFAULT_SKIP_SUFFIXES)
+
+
+def find_overlapping_files(
+    my_files: list[str],
+    other_mr_files: dict[str, list[str]],
+    *,
+    skip_fn: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Return active MR/PR file collisions excluding docs/lockfiles/baselines."""
+    checker = skip_fn or _default_skip
+    my_code = {f for f in my_files if f and not checker(f) and not f.lower().endswith(".md") and not f.lower().startswith(DEFAULT_SKIP_PREFIXES)}
+    if not my_code:
+        return []
+    overlaps: list[dict[str, Any]] = []
+    for label, files in other_mr_files.items():
+        shared = sorted(my_code.intersection(files))
+        if shared:
+            overlaps.append({"mr": label, "files": shared})
+    return overlaps
+
+
+def detect_active_mr_overlaps(
+    api_url: str,
+    project_id: str,
+    current_mr_iid: str | int,
+    token: str,
+    my_files: list[str],
+    *,
+    current_target_branch: str = "",
+    current_source_branch: str = "",
+    skip_fn: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Query opened GitLab MRs (paginated `/diffs`) and warn on concurrent file overlaps."""
+    cur_iid = str(current_mr_iid or "").strip().lstrip("!")
+    if not (api_url and project_id and cur_iid and token and my_files):
+        return []
+    other_map: dict[str, list[str]] = {}
+    try:
+        open_mrs = gitlab_get_paginated(
+            api_url, token, f"projects/{project_id}/merge_requests?state=opened", per_page=100, max_pages=3, timeout=10
+        )
+        for mr in open_mrs[:30]:
+            iid = str(mr.get("iid") or "")
+            if not iid or iid == cur_iid:
+                continue
+            if current_target_branch and str(mr.get("source_branch") or "") == current_target_branch:
+                continue
+            if current_source_branch and str(mr.get("target_branch") or "") == current_source_branch:
+                continue
+            diffs = gitlab_get_paginated(
+                api_url, token, f"projects/{project_id}/merge_requests/{iid}/diffs", per_page=100, max_pages=3, timeout=10
+            )
+            paths = [str(c.get("new_path") or c.get("old_path") or "") for c in diffs if isinstance(c, dict)]
+            other_map[f"[MR !{iid}]({mr.get('web_url', '')}) (`{mr.get('source_branch', '')}`)"] = paths
+    except Exception:
+        return []
+    return find_overlapping_files(my_files, other_map, skip_fn=skip_fn)
+
+
+def detect_active_pr_overlaps_github(
+    gh_client: GitHubClient,
+    current_pr_number: str | int,
+    my_files: list[str],
+    *,
+    current_target_branch: str = "",
+    current_source_branch: str = "",
+    skip_fn: Callable[[str], bool] | None = None,
+) -> list[dict[str, Any]]:
+    cur_num = str(current_pr_number or "").strip().lstrip("#")
+    if not (gh_client and cur_num and my_files):
+        return []
+    other_map: dict[str, list[str]] = {}
+    try:
+        open_prs = gh_client.list_pull_requests(state="open", max_pages=2)
+        for pr in open_prs[:30]:
+            num = str(pr.get("number") or "")
+            if not num or num == cur_num:
+                continue
+            head_ref = str(((pr.get("head") or {}).get("ref")) or "")
+            base_ref = str(((pr.get("base") or {}).get("ref")) or "")
+            if current_target_branch and head_ref == current_target_branch:
+                continue
+            if current_source_branch and base_ref == current_source_branch:
+                continue
+            paths = gh_client.list_pr_files(num)
+            other_map[f"[PR #{num}]({pr.get('html_url', '')}) (`{head_ref}`)"] = paths
+    except Exception:
+        return []
+    return find_overlapping_files(my_files, other_map, skip_fn=skip_fn)
+
+
+def parse_positive_line(line_val: Any) -> int | None:
+    m = re.match(r"^\s*(\d+)", str(line_val or ""))
+    if not m:
+        return None
+    num = int(m.group(1))
+    return num if num > 0 else None
+
+
+def upsert_gitlab_mr_note(
+    cfg: DevKitConfig,
+    mr_iid: int,
+    body: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    api, proj, tok = cfg.resolve_gitlab_auth(env)
+    if not (api and proj and tok):
+        return {"posted": False, "reason": "GITLAB_API_URL / PROJECT_ID / TOKEN not configured"}
+    notes = gitlab_get_paginated(
+        api, tok, f"projects/{proj}/merge_requests/{mr_iid}/notes", per_page=100, max_pages=10, timeout=20
+    )
+    for note in notes:
+        if cfg.review_marker in str(note.get("body") or ""):
+            res = gitlab_request(
+                api, tok, f"projects/{proj}/merge_requests/{mr_iid}/notes/{note['id']}",
+                method="PUT", body={"body": body}, timeout=20,
+            )
+            return {"posted": True, "action": "updated", "note_id": res.get("id") if isinstance(res, dict) else note["id"]}
+    created = gitlab_request(
+        api, tok, f"projects/{proj}/merge_requests/{mr_iid}/notes",
+        method="POST", body={"body": body}, timeout=20,
+    )
+    return {"posted": True, "action": "created", "note_id": created.get("id") if isinstance(created, dict) else None}
+
+
+def post_gitlab_inline_p1_discussions(
+    cfg: DevKitConfig,
+    mr_iid: int | str,
+    p1_findings: list[dict[str, Any]],
+    *,
+    marker_prefix: str = "",
+    max_inline: int | None = None,
+    env: Mapping[str, str] | None = None,
+) -> int:
+    """Post idempotent inline GitLab diff discussions for P1 blockers (with MR-level fallback)."""
+    if not p1_findings:
+        return 0
+    api, proj, tok = cfg.resolve_gitlab_auth(env)
+    mr_s = str(mr_iid or "").strip().lstrip("!")
+    if not (api and proj and mr_s and tok):
+        return 0
+    prefix = marker_prefix or getattr(cfg, "inline_marker_prefix", "ai-devkit-inline")
+    cap = cfg.max_inline_p1 if max_inline is None else max_inline
+    try:
+        mr = gitlab_request(api, tok, f"projects/{proj}/merge_requests/{mr_s}", timeout=15)
+        refs = (mr.get("diff_refs") or {}) if isinstance(mr, dict) else {}
+        discussions = gitlab_get_paginated(
+            api, tok, f"projects/{proj}/merge_requests/{mr_s}/discussions", per_page=100, max_pages=10, timeout=15
+        )
+    except Exception:
+        return 0
+    pat = re.compile(rf"<!--\s*{re.escape(prefix)}:[^>\s]+\s*-->")
+    existing = {
+        m.group(0)
+        for d in discussions
+        for note in (d.get("notes") or [])
+        if isinstance(note, dict)
+        for m in pat.finditer(str(note.get("body") or ""))
+    }
+    posted = 0
+    for item in p1_findings:
+        if posted >= cap:
+            break
+        if not isinstance(item, dict):
+            continue
+        rel = str(item.get("file") or "").strip().split(":", 1)[0]
+        line_num = parse_positive_line(item.get("line"))
+        if not rel or not line_num:
+            continue
+        marker = f"<!-- {prefix}:{rel}:{line_num} -->"
+        if marker in existing:
+            continue
+        issue_txt = str(item.get("issue") or item.get("reason") or item.get("title") or "").strip()
+        body_txt = f"{marker}\n**[AI P1 阻断项]** `{rel}:{line_num}` — {issue_txt}\n\n**修复建议**：{item.get('fix', '')}"
+        disc_path = f"projects/{proj}/merge_requests/{mr_s}/discussions"
+        ok_post = False
+        if refs.get("base_sha") and refs.get("start_sha") and refs.get("head_sha"):
+            payload = {
+                "body": body_txt,
+                "position": {
+                    "base_sha": refs["base_sha"],
+                    "start_sha": refs["start_sha"],
+                    "head_sha": refs["head_sha"],
+                    "position_type": "text",
+                    "new_path": rel,
+                    "new_line": line_num,
+                },
+            }
+            try:
+                gitlab_request(api, tok, disc_path, method="POST", body=payload, timeout=15)
+                ok_post = True
+            except Exception:
+                ok_post = False
+        if not ok_post:
+            try:
+                gitlab_request(api, tok, disc_path, method="POST", body={"body": body_txt}, timeout=15)
+                ok_post = True
+            except Exception:
+                continue
+        if ok_post:
+            existing.add(marker)
+            posted += 1
+    return posted
+
+
+def sync_github_pr_review_labels(
+    gh_client: GitHubClient,
+    pr_num: int | str,
+    tier: str,
+    p1_findings: list[dict[str, Any]],
+    status: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Keep `tier:*` and `ai:fix-review` labels aligned with review output (respecting `ai:fixing`)."""
+    src = env if env is not None else os.environ
+    auto_fix = str(src.get("AI_REVIEW_AUTO_LABEL_FIX") or "1").strip() != "0"
+    try:
+        pr = gh_client.get_pull_request(pr_num)
+        cur = [str(lb.get("name") or "") for lb in (pr.get("labels") or []) if isinstance(lb, dict)]
+        want_tier = f"tier:{tier.split('-', 1)[1]}" if "-" in tier else tier.lower()
+        nxt = [lb for lb in cur if lb.lower() not in ("tier:1", "tier:2", "tier:3")]
+        if want_tier in ("tier:1", "tier:2", "tier:3"):
+            nxt.append(want_tier)
+        low = {lb.lower() for lb in nxt}
+        if p1_findings:
+            if auto_fix and "ai:fixing" not in low and "ai:fix-review" not in low:
+                nxt.append("ai:fix-review")
+        elif status == "completed":
+            stale_fix = [lb for lb in ("ai:fix-review", "ai:fixing", "ai:fix-failed") if lb in low]
+            if stale_fix:
+                threads = gh_client.list_review_threads(pr_num)
+                if isinstance(threads, list) and (not threads or all(bool(t.get("isResolved")) for t in threads)):
+                    nxt = [lb for lb in nxt if lb.lower() not in set(stale_fix)]
+                elif not isinstance(threads, list):
+                    nxt = [lb for lb in nxt if lb.lower() != "ai:fix-review"]
+        if [x.lower() for x in nxt] != [x.lower() for x in cur]:
+            if hasattr(gh_client, "req"):
+                gh_client.req("PUT", f"repos/{gh_client.repo}/issues/{pr_num}/labels", {"labels": nxt})
+            else:
+                cur_low = {x.lower() for x in cur}
+                nxt_low = {x.lower() for x in nxt}
+                for lb in cur:
+                    if lb.lower() not in nxt_low:
+                        gh_client.set_pr_labels(pr_num, current_labels=cur, remove=lb)
+                for lb in nxt:
+                    if lb.lower() not in cur_low:
+                        gh_client.set_pr_labels(pr_num, current_labels=cur, add=lb)
+            return {"updated": True, "labels": nxt}
+        return {"updated": False, "labels": cur}
+    except Exception as exc:
+        print(f"[mr_review] WARN: failed to sync GitHub PR #{pr_num} labels: {exc}", file=sys.stderr)
+        return {"updated": False, "error": str(exc)}

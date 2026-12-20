@@ -58,6 +58,12 @@ jobs:
           GITHUB_PR_BASE_SHA: ${{{{ github.event.pull_request.base.sha }}}}
           GITHUB_PR_BODY: ${{{{ github.event.pull_request.body }}}}
         run: |
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
           python -m ai_devkit gates --format agent
           python -m ai_devkit onboard --skip-gates
       - name: Secret scan (gitleaks fail-closed)

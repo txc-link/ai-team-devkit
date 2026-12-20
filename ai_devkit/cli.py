@@ -13,7 +13,8 @@ from .blueprint import BLUEPRINTS, run_blueprint
 from .ci.cli_subcommands import register_ci_subcommands
 from .config import load_config
 from .dev_cli_subcommands import register_dev_subcommands
-from .gates.engine import GATE_REGISTRY, format_gate_output, run_gates
+from .gates.engine import format_gate_output, run_gates
+from .loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_bypass
 from .multica import (
     classify_execution_mode,
     find_sandbox_agent_id,
@@ -61,6 +62,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         ci_python_image=args.ci_image,
         runner_tags=tags,
         with_ci=not args.no_ci,
+        with_loader=args.with_loader,
         force=args.force,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -69,7 +71,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 def _cmd_gates(args: argparse.Namespace) -> int:
     cfg = _load(args)
-    report = run_gates(cfg, only=args.only or None, write_baselines=args.write_baselines)
+    report = run_gates(cfg, only=args.only or None, write_baselines=args.write_baselines, workers=args.workers)
     print(format_gate_output(report, fmt=args.format))
     return 0 if report["ok"] else 1
 
@@ -244,12 +246,14 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--ci-image", default="python:3.12-slim")
     p_init.add_argument("--runner-tags", default="docker,linux")
     p_init.add_argument("--no-ci", action="store_true")
+    p_init.add_argument("--with-loader", action="store_true", help="Also scaffold tools/ci/_devkit_loader.py with CI hard-lock")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
     p_gates = sub.add_parser("gates", help="Run mechanical ratchet gates")
     p_gates.add_argument("--format", choices=("human", "agent", "json"), default="human")
-    p_gates.add_argument("--only", action="append", choices=sorted(GATE_REGISTRY), default=[])
+    p_gates.add_argument("--only", action="append", default=[], help="Built-in or custom gate name (repeatable)")
+    p_gates.add_argument("--workers", type=int, default=None, help="Max concurrent gate workers (1 for serial)")
     p_gates.add_argument("--write-baselines", action="store_true")
     p_gates.set_defaults(func=_cmd_gates)
 
@@ -327,8 +331,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
+    try:
+        assert_no_ci_dev_version_bypass()
+    except DevKitLoaderPolicyError as exc:
+        print(f"[ai-devkit] ERROR: {exc}", file=sys.stderr)
+        return 2
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    passthrough: list[str] = []
+    if "--" in raw_argv:
+        sep_idx = raw_argv.index("--")
+        if "parallel-pytest" in raw_argv[:sep_idx]:
+            passthrough = raw_argv[sep_idx + 1 :]
+            raw_argv = raw_argv[:sep_idx]
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
+    args.passthrough_args = passthrough
     return int(args.func(args))
 
 

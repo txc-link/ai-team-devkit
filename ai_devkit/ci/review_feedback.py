@@ -6,9 +6,15 @@ import datetime as dt
 import re
 from typing import Any, Callable
 
-INLINE_MARKER_RE = re.compile(r"<!--\s*ai-devkit-inline:([^:>]+):(\d+)\s*-->")
-FP_RE = re.compile(r"<!--\s*ai-devkit-verdict:fp\s*-->|核查结论[：:]\s*确认误报|确认误报|false\s+positive", re.I)
-TP_RE = re.compile(r"<!--\s*ai-devkit-verdict:tp\s*-->|核查结论[：:]\s*确认真缺陷|确认真缺陷|部分采纳|已在提交|已修复", re.I)
+INLINE_MARKER_RE = re.compile(r"<!--\s*(?:ai-devkit-inline|[a-z0-9_-]+-ai-inline):([^:>]+):(\d+)\s*-->")
+FP_RE = re.compile(
+    r"<!--\s*(?:ai-devkit|[a-z0-9_-]+)-verdict:fp\s*-->|核查结论[：:]\s*确认误报|确认误报|false\s+positive",
+    re.I,
+)
+TP_RE = re.compile(
+    r"<!--\s*(?:ai-devkit|[a-z0-9_-]+)-verdict:tp\s*-->|核查结论[：:]\s*确认真缺陷|确认真缺陷|部分采纳|已在提交|已修复",
+    re.I,
+)
 ADOPTION_TARGET_PCT = 70.0
 FPR_REDLINE_PCT = 15.0
 

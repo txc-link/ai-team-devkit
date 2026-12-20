@@ -33,3 +33,9 @@ ai-devkit github runner-setup --set-runner self-hosted
 ai-devkit github runner-setup --set-runner ubuntu-latest
 ```
 私有仓若官方托管分钟数/预算受限，推荐切至自建 `self-hosted` Runner 并配合 `ai-devkit ci dep-cache` 加速依赖挂载。
+
+## 4. Loader CI 硬锁与通用 CI 工具
+
+- **Loader CI 硬锁**：CI 模板与 `ai-devkit` 启动入口均在 `CI` / `GITHUB_ACTIONS` / `GITLAB_CI` 为真值时 fail-closed 禁止 `AI_DEVKIT_ALLOW_DEV_VERSION=1/true/yes`。如需在业务仓使用离线/缓存 loader，请运行 `ai-devkit init --with-loader` 生成 `tools/ci/_devkit_loader.py`。
+- **并行 pytest 分库分片**：`ai-devkit ci parallel-pytest tests/unit --workers 4 -- -k smoke`（有 PG + `psycopg` 时自动按 shard 克隆隔离库；离线自动将 DB 用例收敛至串行 `shard-db`）。
+- **前端无头 Chromium 冒烟 QA**：`ai-devkit ci frontend-smoke-qa --forge github --frontend-dir frontend --routes /,/health`。

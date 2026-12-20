@@ -119,7 +119,7 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
             REPO_ROOT / "deploy" / "rancher" / "multica" / "github-pr-radar.example.yaml"
         ).read_text(encoding="utf-8")
         self.assertIn('command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon"]', radar_yaml)
-        self.assertIn("multica-agent-runtime:devkit2.2.2", radar_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.3.0", radar_yaml)
         self.assertNotIn("configMap", radar_yaml)
         self.assertNotIn("radar-loop.py", radar_yaml)
         self.assertNotIn("git clone", radar_yaml)
@@ -127,22 +127,22 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         agent_df = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "Dockerfile.agent-runtime"
         ).read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.2.2", agent_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.3.0", agent_df)
         self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", agent_df)
         self.assertIn("radar-daemon --help", agent_df)
 
         arc_df = (REPO_ROOT / "deploy" / "rancher" / "arc" / "Dockerfile.arc-runner").read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.2.2", arc_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.3.0", arc_df)
 
         runner_vals = (
             REPO_ROOT / "deploy" / "rancher" / "arc" / "values-runner.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("arc-runner:2.339.1-devkit2.2.2", runner_vals)
+        self.assertIn("arc-runner:2.339.1-devkit2.3.0", runner_vals)
 
         runtime_yaml = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "multica-agent-runtime.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("multica-agent-runtime:devkit2.2.2", runtime_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.3.0", runtime_yaml)
 
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
         for needle in (
@@ -234,6 +234,47 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
                         re.search(r"<<-?\s*['\"]?[A-Za-z_]", stmt),
                         f"{df}:{lineno}: bare heredoc in RUN without BuildKit syntax directive",
                     )
+
+    def test_v23_gitlab_ci_template_parity_and_yaml_lint_guards(self):
+        expected_sha = "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+        raw = (REPO_ROOT / "ai_devkit" / "templates" / "gitlab-ci.yml.tmpl").read_text(encoding="utf-8")
+        rendered = raw.format(ci_python_image="python:3.12-slim", runner_tags_yaml="    - docker")
+        for needle in (
+            expected_sha,
+            "sha256sum -c -",
+            "conflict-fast-fail:",
+            "mechanical-gates-and-secrets:",
+            "rebase-reuse --forge gitlab --plan",
+            "--emit-verdict unit-tests",
+            "mr-ai-review:",
+            "overlap-notify --forge gitlab",
+            "ai-review-fix-dispatch:",
+            "ai-autofix-generate:",
+            "multica-notify --forge gitlab --pipeline-status auto",
+            "multica-kb-sync:",
+            "weekly-northstar-and-entropy-gc:",
+            "optional: true",
+            "GIT_DEPTH: \"0\"",
+            "CI_MERGE_REQUEST_DIFF_BASE_SHA",
+        ):
+            self.assertIn(needle, rendered)
+        for bad in (
+            r"10\.103\.",
+            r"192\.168\.",
+            r"sleepnow\.top",
+            "uni" + "stip",
+            "gep-stack-" + "poc",
+        ):
+            self.assertIsNone(re.search(bad, rendered, re.I), f"gitlab-ci.yml.tmpl matched forbidden pattern {bad}")
+
+        # GitLab CI lint guard: never mix top-level `when:` with `rules:` in the same job.
+        job_blocks = re.split(r"(?m)^(?=[A-Za-z0-9_.-]+:\s*$)", rendered)
+        for blk in job_blocks:
+            if not blk.strip():
+                continue
+            has_rules = bool(re.search(r"(?m)^  rules:\s*$", blk))
+            has_top_when = bool(re.search(r"(?m)^  when:\s*\S+", blk))
+            self.assertFalse(has_rules and has_top_when, f"Job mixes top-level when: with rules:\n{blk[:200]}")
 
 
 if __name__ == "__main__":

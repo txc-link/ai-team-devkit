@@ -55,13 +55,20 @@ def _git(repo_root: Path, *args: str) -> tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
-def _is_business_file(rel: str) -> bool:
+def _is_business_file(
+    rel: str,
+    *,
+    extra_prefixes: tuple[str, ...] = (),
+    extra_suffixes: tuple[str, ...] = (),
+) -> bool:
     low = rel.replace("\\", "/").lower()
-    if low in NON_BUSINESS_EXACT or low.startswith(NON_BUSINESS_PREFIXES):
+    all_prefixes = NON_BUSINESS_PREFIXES + tuple(p.lower() for p in extra_prefixes)
+    all_suffixes = NON_BUSINESS_SUFFIXES + tuple(s.lower() for s in extra_suffixes)
+    if low in NON_BUSINESS_EXACT or low.startswith(all_prefixes):
         return False
     if "/tests/" in f"/{low}" or "/__tests__/" in f"/{low}":
         return False
-    if low.endswith(NON_BUSINESS_SUFFIXES):
+    if low.endswith(all_suffixes):
         return False
     return True
 
@@ -107,7 +114,14 @@ def _intersect_numstat_excluding_main(base_lines: list[str], main_lines: list[st
     return out
 
 
-def check_ai_diff_budget(numstat_lines: list[str], *, max_files: int, max_lines: int) -> list[str]:
+def check_ai_diff_budget(
+    numstat_lines: list[str],
+    *,
+    max_files: int = 8,
+    max_lines: int = 350,
+    extra_prefixes: tuple[str, ...] = (),
+    extra_suffixes: tuple[str, ...] = (),
+) -> list[str]:
     files: set[str] = set()
     net_lines = 0
     for line in numstat_lines:
@@ -115,7 +129,7 @@ def check_ai_diff_budget(numstat_lines: list[str], *, max_files: int, max_lines:
         if len(parts) < 3:
             continue
         added_s, deleted_s, rel = parts[0], parts[1], parts[2]
-        if not _is_business_file(rel):
+        if not _is_business_file(rel, extra_prefixes=extra_prefixes, extra_suffixes=extra_suffixes):
             continue
         files.add(rel)
         net_lines += _numstat_effective_net(added_s, deleted_s)
@@ -127,17 +141,16 @@ def check_ai_diff_budget(numstat_lines: list[str], *, max_files: int, max_lines:
     return failures
 
 
-def _resolve_merged_main_ref(repo_root: Path, base_sha: str, default_branch: str = "main") -> str:
+def _resolve_merged_main_ref(repo_root: Path, base_sha: str, default_branch: str = "main", env_prefix: str = "AI_DEVKIT") -> str:
     if not base_sha or base_sha == "HEAD":
         return ""
+    p = env_prefix.upper().strip("_")
     target = (os.environ.get("CI_DEFAULT_BRANCH") or os.environ.get("GITHUB_BASE_REF") or default_branch or "main").strip()
-    for cand in (
-        os.environ.get("AI_DEVKIT_MAIN_REF", "").strip(),
-        f"refs/remotes/origin/{target}",
-        f"origin/{target}",
-        "origin/main",
-        target,
-    ):
+    candidates = [os.environ.get("AI_DEVKIT_MAIN_REF", "").strip()]
+    if p and p != "AI_DEVKIT":
+        candidates.append(os.environ.get(f"{p}_GATE_MAIN_REF", "").strip())
+    candidates.extend((f"refs/remotes/origin/{target}", f"origin/{target}", "origin/main", target))
+    for cand in candidates:
         if not cand:
             continue
         rc, _ = _git(repo_root, "cat-file", "-e", f"{cand}^{{commit}}")
@@ -157,16 +170,44 @@ def _required_templates(cfg: DevKitConfig, *, in_gitlab_mr: bool, in_github_pr: 
     has_gl = (root / ".gitlab").is_dir()
     has_gh = (root / ".github").is_dir()
     if cfg.forge_provider == "dual":
-        return {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
-    if cfg.forge_provider == "github" or (in_github_pr and not in_gitlab_mr):
-        return dict(GITHUB_REQUIRED_TEMPLATES)
-    if cfg.forge_provider == "gitlab" or in_gitlab_mr:
-        return dict(GITLAB_REQUIRED_TEMPLATES)
-    if has_gh and has_gl:
-        return {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
-    if has_gh and not has_gl:
-        return dict(GITHUB_REQUIRED_TEMPLATES)
-    return dict(GITLAB_REQUIRED_TEMPLATES)
+        specs = {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
+    elif cfg.forge_provider == "github":
+        specs = dict(GITHUB_REQUIRED_TEMPLATES)
+    elif cfg.forge_provider == "gitlab":
+        specs = dict(GITLAB_REQUIRED_TEMPLATES)
+    elif in_github_pr and not in_gitlab_mr:
+        specs = dict(GITHUB_REQUIRED_TEMPLATES)
+    elif in_gitlab_mr:
+        specs = dict(GITLAB_REQUIRED_TEMPLATES)
+    elif has_gh and has_gl:
+        specs = {**GITLAB_REQUIRED_TEMPLATES, **GITHUB_REQUIRED_TEMPLATES}
+    elif has_gh and not has_gl:
+        specs = dict(GITHUB_REQUIRED_TEMPLATES)
+    else:
+        specs = dict(GITLAB_REQUIRED_TEMPLATES)
+
+    extra_tpls = cfg.gate_option("mr_hygiene", "required_templates", {})
+    if isinstance(extra_tpls, dict):
+        if cfg.forge_provider == "dual":
+            allow_gh, allow_gl = True, True
+        elif cfg.forge_provider == "github":
+            allow_gh, allow_gl = True, has_gl
+        elif cfg.forge_provider == "gitlab":
+            allow_gh, allow_gl = has_gh, True
+        else:
+            allow_gh = has_gh or in_github_pr
+            allow_gl = has_gl or in_gitlab_mr
+        for rel, markers in extra_tpls.items():
+            rel_s = str(rel).strip()
+            if not rel_s:
+                continue
+            if rel_s.startswith(".github/") and not allow_gh:
+                continue
+            if rel_s.startswith(".gitlab/") and not allow_gl:
+                continue
+            if isinstance(markers, (list, tuple)):
+                specs[rel_s] = tuple(str(m) for m in markers if str(m))
+    return specs
 
 
 def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str]:
@@ -205,13 +246,21 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
         if not gh_base and isinstance(gh_pr.get("base"), dict):
             gh_base = str(gh_pr["base"].get("sha") or "").strip()
 
+    p = cfg.env_prefix.upper().strip("_")
+    prefixed_base = os.environ.get(f"{p}_GATE_BASE_REF", "").strip() if (p and p != "AI_DEVKIT") else ""
     base_sha = (
         os.environ.get("CI_MERGE_REQUEST_DIFF_BASE_SHA")
         or os.environ.get("AI_DEVKIT_BASE_REF")
+        or prefixed_base
         or gh_base
         or ""
     ).strip()
     is_ai_branch = branch.startswith("ai/")
+
+    raw_ep = cfg.gate_option("mr_hygiene", "extra_non_business_prefixes", [])
+    raw_es = cfg.gate_option("mr_hygiene", "extra_non_business_suffixes", [])
+    extra_prefixes = tuple(str(x).strip() for x in raw_ep if str(x).strip()) if isinstance(raw_ep, (list, tuple)) else ()
+    extra_suffixes = tuple(str(x).strip() for x in raw_es if str(x).strip()) if isinstance(raw_es, (list, tuple)) else ()
 
     if in_mr and not base_sha:
         missing = "GITHUB_PR_BASE_SHA" if in_github_pr and not in_gitlab_mr else "CI_MERGE_REQUEST_DIFF_BASE_SHA"
@@ -225,7 +274,7 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
                     "(fail-closed; set GIT_DEPTH=0 / fetch-depth: 0)"
                 )
         else:
-            merged_main = _resolve_merged_main_ref(cfg.repo_root, base_sha, cfg.default_branch)
+            merged_main = _resolve_merged_main_ref(cfg.repo_root, base_sha, cfg.default_branch, p)
             if is_ai_branch:
                 log_args = (
                     ("log", "--format=%B%x1e", "HEAD", f"^{base_sha}", f"^{merged_main}")
@@ -266,6 +315,8 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
                             eff_lines,
                             max_files=cfg.max_ai_business_files,
                             max_lines=cfg.max_ai_net_lines,
+                            extra_prefixes=extra_prefixes,
+                            extra_suffixes=extra_suffixes,
                         )
                     )
 

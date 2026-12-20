@@ -10,13 +10,12 @@ import os
 import re
 import subprocess
 import time
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
 
 from ..config import DevKitConfig
-from ..forge.gitlab import gitlab_download_artifact_json, gitlab_get_paginated
 from ..tier_policy import classify_mr_tier as _classify_mr_tier_ssot
 from ..tier_policy import explain_mr_tier
 from .health_radar import RadarState, notify_skipped_upvote, run_health_radar_tick
@@ -58,6 +57,43 @@ class GitLabMergeQueueClient:
                 cmd += ["-f", f"{k}={v}"]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=True)
         return json.loads(proc.stdout) if proc.stdout.strip() else {}
+
+    def req_raw(self, path: str) -> str:
+        if self.token:
+            headers = {"PRIVATE-TOKEN": self.token}
+            r = urllib.request.Request(f"{self.api_url}/{path.lstrip('/')}", method="GET", headers=headers)
+            with urllib.request.urlopen(r, timeout=20) as resp:
+                return resp.read().decode("utf-8", errors="replace")
+        proc = subprocess.run(["glab", "api", path.lstrip("/")], capture_output=True, text=True, check=True)
+        return proc.stdout
+
+
+def _fetch_paginated_client(
+    client: GitLabMergeQueueClient, base_path: str, *, max_pages: int = 10
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    sep = "&" if "?" in base_path else "?"
+    for page in range(1, max_pages + 1):
+        batch = client.req("GET", f"{base_path}{sep}per_page=100&page={page}")
+        if not isinstance(batch, list) or not batch:
+            break
+        items.extend(entry for entry in batch if isinstance(entry, dict))
+        if len(batch) < 100:
+            break
+    return items
+
+
+def _resolve_mq_gitlab_auth(
+    cfg: DevKitConfig,
+    env: Mapping[str, str] | None = None,
+    *,
+    api_url: str = "",
+    project_id: str = "",
+) -> tuple[str, str, str]:
+    src = env if env is not None else os.environ
+    cfg_api, cfg_proj, cfg_tok = cfg.resolve_gitlab_auth(src)
+    mq_tok = str(src.get("GITLAB_MQ_TOKEN") or "").strip()
+    return (api_url or cfg_api).rstrip("/"), str(project_id or cfg_proj).strip(), (mq_tok or cfg_tok)
 
 
 def classify_mr_tier(cfg: DevKitConfig, mr: dict[str, Any], changed_files: list[str] | None = None) -> str:
@@ -278,9 +314,9 @@ def _detect_require_ff_rebase(client: GitLabMergeQueueClient, project_id: str) -
     return True
 
 
-def _fetch_project_members(api_url: str, token: str, project_id: str) -> dict[int, dict[str, Any]]:
+def _fetch_project_members(client: GitLabMergeQueueClient, project_id: str) -> dict[int, dict[str, Any]]:
     members: dict[int, dict[str, Any]] = {}
-    for m in gitlab_get_paginated(api_url, token, f"projects/{project_id}/members/all", max_pages=10):
+    for m in _fetch_paginated_client(client, f"projects/{project_id}/members/all", max_pages=10):
         if isinstance(m.get("id"), int):
             members[m["id"]] = m
     return members
@@ -314,8 +350,7 @@ def _fetch_mr_changes(client: GitLabMergeQueueClient, project_id: str, mr_iid: i
 
 def _fetch_mr_ai_p1(
     cfg: DevKitConfig,
-    api_url: str,
-    token: str,
+    client: GitLabMergeQueueClient,
     project_id: str,
     mr: dict[str, Any],
     members: dict[int, dict[str, Any]],
@@ -326,28 +361,36 @@ def _fetch_mr_ai_p1(
     pipe_id = pipe.get("id")
     pipe_sha = str(pipe.get("sha") or "")
     if pipe_id and (not mr_sha or not pipe_sha or pipe_sha.startswith(mr_sha[:8])):
-        jobs = gitlab_get_paginated(api_url, token, f"projects/{project_id}/pipelines/{pipe_id}/jobs", max_pages=3)
-        review_jobs = [
-            j for j in jobs
-            if str(j.get("name") or "") in ("mr-ai-review", "heterogeneous-ai-review") and j.get("status") == "success"
-        ]
-        if review_jobs:
-            latest = max(review_jobs, key=lambda j: int(j.get("id") or 0))
-            for art_path in (cfg.review_artifact_path, "artifacts/mr-review.json", "artifacts/ai-review.json"):
-                data = gitlab_download_artifact_json(api_url, token, project_id, latest["id"], art_path)
-                if not data:
-                    continue
-                review_obj = data.get("review")
-                art_sha = str(data.get("commit_sha") or "")
+        try:
+            jobs = _fetch_paginated_client(client, f"projects/{project_id}/pipelines/{pipe_id}/jobs", max_pages=3)
+            review_jobs = [
+                j for j in jobs
+                if str(j.get("name") or "") in ("mr-ai-review", "heterogeneous-ai-review") and j.get("status") == "success"
+            ]
+            if review_jobs:
+                latest = max(review_jobs, key=lambda j: int(j.get("id") or 0))
+                raw_art = ""
+                for art_path in (cfg.review_artifact_path, "artifacts/mr-review.json", "artifacts/ai-review.json"):
+                    try:
+                        raw_art = client.req_raw(f"projects/{project_id}/jobs/{latest['id']}/artifacts/{art_path}")
+                        if raw_art.strip():
+                            break
+                    except Exception:
+                        continue
+                data = json.loads(raw_art) if raw_art.strip() else None
+                review_obj = data.get("review") if isinstance(data, dict) else None
+                art_sha = str(data.get("commit_sha") or "") if isinstance(data, dict) else ""
                 sha_ok = (not mr_sha) or (bool(art_sha) and art_sha.startswith(mr_sha[:8])) or (bool(pipe_sha) and pipe_sha.startswith(mr_sha[:8]))
-                if isinstance(review_obj, dict) and review_obj.get("status") == "completed" and sha_ok:
+                if isinstance(data, dict) and isinstance(review_obj, dict) and review_obj.get("status") == "completed" and sha_ok:
                     return int(data.get("p1_count", len(review_obj.get("p1_findings") or [])))
+        except Exception:
+            pass
 
     trusted_ids = {uid for uid, m in members.items() if int(m.get("access_level") or 0) >= 40}
     extra_users = {u.strip().lower() for u in os.environ.get("MQ_TRUSTED_REVIEW_USERS", "").split(",") if u.strip()}
     if extra_users:
         trusted_ids.update(uid for uid, m in members.items() if str(m.get("username") or "").lower() in extra_users)
-    notes = gitlab_get_paginated(api_url, token, f"projects/{project_id}/merge_requests/{mr_iid}/notes", max_pages=5)
+    notes = _fetch_paginated_client(client, f"projects/{project_id}/merge_requests/{mr_iid}/notes", max_pages=5)
     return parse_ai_review_p1_count(cfg, notes, trusted_author_ids=trusted_ids, expected_sha=mr_sha)
 
 
@@ -374,42 +417,75 @@ def process_gitlab_queue(
     auto_tier1: bool = False,
     accept_upvotes: bool = True,
     dry_run: bool = False,
+    client: GitLabMergeQueueClient | None = None,
+    project_id: str = "",
+    api_url: str = "",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    api, proj, tok = cfg.resolve_gitlab_auth(env)
-    if not (api and proj and tok):
-        return {"queue_length": 0, "action": "idle", "skipped": True, "reason": "GITLAB_API_URL / PROJECT_ID / TOKEN not configured"}
-    client = GitLabMergeQueueClient(api, tok)
-    members = _fetch_project_members(api, tok, proj)
+    api, proj, tok = _resolve_mq_gitlab_auth(cfg, env, api_url=api_url, project_id=project_id)
+    if client is None:
+        if not (api and proj and tok):
+            return {"queue_length": 0, "action": "idle", "skipped": True, "reason": "GITLAB_API_URL / PROJECT_ID / TOKEN not configured"}
+        client = GitLabMergeQueueClient(api, tok)
+    elif not proj:
+        return {"queue_length": 0, "action": "idle", "skipped": True, "reason": "GITLAB_PROJECT_ID not configured"}
+
+    members = _fetch_project_members(client, proj)
     require_ff = _detect_require_ff_rebase(client, proj)
     allow_maint_self = env_truthy("MQ_ALLOW_MAINTAINER_SELF_APPROVE", default=True)
-    open_mrs = gitlab_get_paginated(api, tok, f"projects/{proj}/merge_requests?state=opened&order_by=created_at&sort=asc", max_pages=5)
-    if not open_mrs:
-        return {"queue_length": 0, "action": "idle", "detail": "No open MRs"}
+    req_tiers = set(getattr(cfg, "mq_require_ai_zero_p1_tiers", ("Tier-1",)) or ("Tier-1",))
 
     enrolled: list[tuple[int, int, dict[str, Any], list[str], str]] = []
-    for raw in open_mrs:
-        lbs_low = [str(x).lower() for x in (raw.get("labels") or [])]
-        has_label = label.lower() in lbs_low
-        if not has_label and (raw.get("draft") or raw.get("work_in_progress")):
-            continue
-        has_upvote = accept_upvotes and int(raw.get("upvotes") or 0) >= 1
-        if not (has_label or has_upvote or auto_tier1):
-            continue
-        iid = int(raw["iid"])
-        files = _fetch_mr_changes_cached(client, proj, iid, str(raw.get("sha") or ""))
-        tier, reasons = explain_mr_tier(raw, files, cfg)
-        if has_label:
+    if not (accept_upvotes or auto_tier1):
+        q = urllib.parse.quote(label)
+        labeled_mrs = _fetch_paginated_client(
+            client, f"projects/{proj}/merge_requests?state=opened&labels={q}&order_by=created_at&sort=asc", max_pages=3
+        )
+        if not labeled_mrs:
+            return {"queue_length": 0, "action": "idle", "detail": "No open MRs"}
+        for raw in labeled_mrs:
+            iid = int(raw["iid"])
+            files = _fetch_mr_changes_cached(client, proj, iid, str(raw.get("sha") or ""))
             enrolled.append((0, iid, raw, files, "label"))
-        elif has_upvote and (tier in ("Tier-1", "Tier-2") or "tier3:approved" in lbs_low):
-            enrolled.append((1, iid, raw, files, "upvote"))
-        elif has_upvote:
-            notify_skipped_upvote(
-                client, proj, raw, tier=tier, tier_reasons=reasons,
-                reason="命中 Tier-3 单向门规则，缺少架构师签字标签 `tier3:approved`", dry_run=dry_run,
-            )
-        elif auto_tier1 and tier == "Tier-1":
-            enrolled.append((2, iid, raw, files, "auto_tier1"))
+    else:
+        open_mrs = _fetch_paginated_client(
+            client, f"projects/{proj}/merge_requests?state=opened&order_by=created_at&sort=asc", max_pages=5
+        )
+        if not open_mrs:
+            return {"queue_length": 0, "action": "idle", "detail": "No open MRs"}
+
+        for raw in open_mrs:
+            lbs_low = [str(x).lower() for x in (raw.get("labels") or [])]
+            has_label = label.lower() in lbs_low
+            if not has_label and (raw.get("draft") or raw.get("work_in_progress")):
+                continue
+            has_upvote = accept_upvotes and int(raw.get("upvotes") or 0) >= 1
+            if not (has_label or has_upvote or auto_tier1):
+                continue
+            iid = int(raw["iid"])
+            files = _fetch_mr_changes_cached(client, proj, iid, str(raw.get("sha") or ""))
+            tier, reasons = explain_mr_tier(raw, files, cfg)
+            if has_label:
+                enrolled.append((0, iid, raw, files, "label"))
+                continue
+            if raw.get("has_conflicts") or raw.get("blocking_discussions_resolved") is False:
+                if has_upvote:
+                    why = "MR 存在合并冲突，请先变基解决" if raw.get("has_conflicts") else "MR 存在未解决评审讨论线程"
+                    notify_skipped_upvote(
+                        client, proj, raw, tier=tier, tier_reasons=reasons,
+                        reason=why, dry_run=dry_run, marker=cfg.mq_status_marker,
+                    )
+                continue
+            if has_upvote and (tier in ("Tier-1", "Tier-2") or "tier3:approved" in lbs_low):
+                enrolled.append((1, iid, raw, files, "upvote"))
+            elif has_upvote:
+                notify_skipped_upvote(
+                    client, proj, raw, tier=tier, tier_reasons=reasons,
+                    reason="命中 Tier-3 单向门规则，缺少架构师签字标签 `tier3:approved`",
+                    dry_run=dry_run, marker=cfg.mq_status_marker,
+                )
+            elif auto_tier1 and tier == "Tier-1":
+                enrolled.append((2, iid, raw, files, "auto_tier1"))
 
     if not enrolled:
         return {"queue_length": 0, "action": "idle", "detail": "No eligible MRs in merge queue"}
@@ -427,12 +503,12 @@ def process_gitlab_queue(
         def _events() -> list[dict[str, Any]]:
             nonlocal events
             if events is None:
-                events = gitlab_get_paginated(api, tok, f"projects/{proj}/merge_requests/{iid}/resource_label_events")
+                events = _fetch_paginated_client(client, f"projects/{proj}/merge_requests/{iid}/resource_label_events")
             return events
 
         up_ok: bool | None = None
         if trigger == "upvote":
-            awards = gitlab_get_paginated(api, tok, f"projects/{proj}/merge_requests/{iid}/award_emoji")
+            awards = _fetch_paginated_client(client, f"projects/{proj}/merge_requests/{iid}/award_emoji")
             up_ok, _ = verify_human_upvote(awards, mr_author_id=author_id, members=members, allow_maintainer_self=allow_maint_self)
         elif trigger == "label" and tier in ("Tier-2", "Tier-3"):
             up_ok, _ = verify_human_label_actor(
@@ -440,16 +516,20 @@ def process_gitlab_queue(
                 mr_author_id=author_id, allow_maintainer_self=allow_maint_self,
             )
         t3_ok = verify_tier3_label_actor(_events(), members=members)[0] if tier == "Tier-3" else None
-        ai_p1 = _fetch_mr_ai_p1(cfg, api, tok, proj, mr, members) if trigger == "auto_tier1" else None
+        need_zero_p1 = (trigger == "auto_tier1") or (tier in req_tiers and tier != "Tier-1")
+        ai_p1 = _fetch_mr_ai_p1(cfg, client, proj, mr, members) if need_zero_p1 else None
         decision, reason = evaluate_mr_candidate(
-            cfg, mr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=(trigger == "auto_tier1"),
+            cfg, mr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=need_zero_p1,
             auto_tier1=auto_tier1, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
             upvote_verified=up_ok, require_ff_rebase=require_ff,
         )
         if decision == "dequeue" and trigger != "label":
             if trigger == "upvote":
                 _, t_reasons = explain_mr_tier(mr, files, cfg)
-                notify_skipped_upvote(client, proj, mr, tier=tier, tier_reasons=t_reasons, reason=reason, dry_run=dry_run)
+                notify_skipped_upvote(
+                    client, proj, mr, tier=tier, tier_reasons=t_reasons,
+                    reason=reason, dry_run=dry_run, marker=cfg.mq_status_marker,
+                )
             continue
         res: dict[str, Any] = {
             "queue_length": len(enrolled), "head_mr_iid": iid, "title": mr.get("title"),
@@ -505,24 +585,71 @@ def run_merge_queue_once(
 def watch_merge_queue(
     cfg: DevKitConfig,
     *,
+    label: str = "mq:ready",
+    api_url: str = "",
+    project_id: str = "",
     poll_seconds: int = 30,
     auto_tier1: bool = False,
     accept_upvotes: bool = True,
+    radar_only: bool = False,
+    queue_only: bool = False,
+    fix_dispatcher_fn: Callable[[int, str], dict[str, Any]] | None = None,
     dry_run: bool = False,
+    max_iterations: int = 0,
+    env: Mapping[str, str] | None = None,
 ) -> None:
-    api, proj, tok = cfg.resolve_gitlab_auth()
+    api, proj, tok = _resolve_mq_gitlab_auth(cfg, env, api_url=api_url, project_id=project_id)
     client = GitLabMergeQueueClient(api, tok) if api and tok else None
     radar_state = RadarState()
+    last_sig = ""
+    iteration = 0
     while True:
+        iteration += 1
         try:
-            res = process_gitlab_queue(cfg, auto_tier1=auto_tier1, accept_upvotes=accept_upvotes, dry_run=dry_run)
-            print(f"[merge-queue] {json.dumps(res, ensure_ascii=False)}", flush=True)
-            if client and proj:
-                radar = run_health_radar_tick(
-                    cfg, client, proj, state=radar_state, fetch_files_fn=_fetch_mr_changes_cached, dry_run=dry_run
+            if not radar_only:
+                res = process_gitlab_queue(
+                    cfg,
+                    label=label,
+                    auto_tier1=auto_tier1,
+                    accept_upvotes=accept_upvotes,
+                    dry_run=dry_run,
+                    client=client,
+                    project_id=proj,
+                    api_url=api,
+                    env=env,
                 )
-                if radar.get("conflicts_flagged") or radar.get("conflicts_cleared") or radar.get("multica_synced"):
+                sig = json.dumps(
+                    {k: res.get(k) for k in ("queue_length", "head_mr_iid", "decision", "executed", "reason")},
+                    sort_keys=True,
+                )
+                if sig != last_sig or res.get("executed") in (
+                    "triggered_rebase",
+                    "merged_fast_forward",
+                    "dequeued_with_note",
+                    "dequeued_after_http_errors",
+                ):
+                    print(f"[merge-queue] {json.dumps(res, ensure_ascii=False)}", flush=True)
+                    last_sig = sig
+            if not queue_only and client and proj:
+                radar = run_health_radar_tick(
+                    cfg,
+                    client,
+                    proj,
+                    state=radar_state,
+                    fetch_files_fn=_fetch_mr_changes_cached,
+                    fix_dispatcher_fn=fix_dispatcher_fn,
+                    dry_run=dry_run,
+                    env=env,
+                )
+                if (
+                    radar.get("conflicts_flagged")
+                    or radar.get("conflicts_cleared")
+                    or radar.get("multica_synced")
+                    or radar.get("fix_dispatches")
+                ):
                     print(f"[health-radar] {json.dumps(radar, ensure_ascii=False)}", flush=True)
         except Exception as exc:
             print(f"[merge-queue] poll error (will retry): {exc}", flush=True)
+        if max_iterations > 0 and iteration >= max_iterations:
+            break
         time.sleep(max(5, poll_seconds))

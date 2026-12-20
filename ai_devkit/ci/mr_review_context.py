@@ -10,6 +10,7 @@ from typing import Any, Callable, Mapping
 import urllib.request
 
 from ..config import DevKitConfig
+from ..forge.env import resolve_change_context
 
 HUNK_NEW_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@(.*)$", re.M)
 SYMBOL_RE = re.compile(
@@ -387,6 +388,28 @@ def pack_review_chunks(
         cur_trunc = cur_trunc or diff_trunc
     _flush()
     return chunks, omitted
+
+
+def resolve_review_context(
+    cfg: DevKitConfig,
+    base_arg: str = "",
+    *,
+    forge: str = "auto",
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve dual-forge PR/MR review context with optional `base_arg` override."""
+    ctx = resolve_change_context(
+        repo_root=cfg.repo_root,
+        explicit_forge="" if forge == "auto" else forge,
+        env=env,
+        env_prefix=cfg.env_prefix,
+    )
+    cleaned = str(base_arg or "").strip()
+    if cleaned and cleaned != "HEAD~1":
+        ctx["base_sha"] = cleaned
+    elif not ctx.get("base_sha"):
+        ctx["base_sha"] = cleaned or f"origin/{cfg.default_branch}"
+    return ctx
 
 
 def split_diff_by_file(raw_diff: str) -> list[tuple[str, str]]:
