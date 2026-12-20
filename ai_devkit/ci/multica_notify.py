@@ -4,16 +4,20 @@ Synchronizes GitLab MR & GitHub PR + default-branch merge pipelines onto Multica
   - Dedicated `Work-Item: <PREFIX>-<N>` (not in ignore list): updates existing card description & status.
   - Otherwise (T3 Code / ADHOC PRs/MRs): promotes an existing `[WIP]` branch card in-place or creates an
     unassigned `[PR #<num>]` / `[MR !<iid>]` mirror card (never wakes or assigns a cloud Bot).
-  - Status transitions: Draft -> `in_progress`, Ready -> `in_review`, merged main success -> `done`,
-    failed non-draft -> `blocked`.
+  - Status transitions: Draft -> `in_progress`, Ready -> `in_review`, merged -> `done`,
+    closed (unmerged) -> `cancelled`, failed non-draft -> `blocked`.
+  - On terminal PR transitions (`done` / `cancelled`), cascades the same terminal status to any matching
+    non-terminal `[Fix-review]` / `[Fix-conflict]` sub-cards for that PR.
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 from pathlib import Path
 import re
 from typing import Any, Mapping
+import urllib.request
 
 from ..config import DevKitConfig
 from ..multica import BRANCH_MARKER_PREFIX, MR_MARKER_PREFIX, fetch_all_issues, multica_request
@@ -25,6 +29,9 @@ GH_SYNC_END = "<!-- github-ci-sync:end -->"
 GH_PR_MARKER_PREFIX = "github-pr-mirror"
 GH_BRANCH_MARKER_PREFIX = "github-branch-mirror"
 AUTHOR_MODEL_RE = re.compile(r"AI-Author-Model:\s*([^\s\r\n]+)", re.I)
+GH_MERGE_PR_RE = re.compile(r"(?:Merge pull request #(\d+)|\(#(\d+)\))", re.I)
+GH_PR_MARKER_RE = re.compile(r"<!--\s*github-pr-mirror:([^:]+):(\d+)\s*-->")
+FIX_CARD_MARKER_RE = re.compile(r"<!--\s*(?:ai-devkit|github)-fix-(?:review|conflict):([^:]+):(\d+):[^>]*-->")
 
 
 def extract_work_item(texts: list[str], *, prefix: str, ignore: set[str] | None = None) -> str | None:
@@ -42,15 +49,51 @@ def extract_work_item(texts: list[str], *, prefix: str, ignore: set[str] | None 
     return None
 
 
+def extract_pr_number_from_commit(texts: list[str]) -> int | None:
+    for txt in texts:
+        m = GH_MERGE_PR_RE.search(txt or "")
+        if m:
+            raw = m.group(1) or m.group(2)
+            if raw and raw.isdigit():
+                return int(raw)
+    return None
+
+
+def _lookup_pr_number_by_commit(api_url: str, repo: str, sha: str, token: str = "") -> int | None:
+    if not (api_url and repo and sha):
+        return None
+    hdrs = {"Accept": "application/vnd.github+json", "User-Agent": "ai-team-devkit"}
+    if token:
+        hdrs["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(
+        f"{api_url.rstrip('/')}/repos/{repo.strip('/')}/commits/{sha}/pulls", headers=hdrs
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            items = json.loads(resp.read().decode("utf-8"))
+        if isinstance(items, list):
+            merged = [p for p in items if isinstance(p, dict) and p.get("merged_at") and p.get("number")]
+            pick = merged[0] if merged else (items[0] if items and isinstance(items[0], dict) and items[0].get("number") else None)
+            if pick:
+                return int(pick["number"])
+    except Exception:
+        pass
+    return None
+
+
 def compute_board_status(
     *,
     is_default_branch_merge: bool,
     is_draft: bool,
     pipeline_status: str,
+    pr_state: str = "",
+    is_merged: bool = False,
 ) -> str:
     norm = str(pipeline_status or "").strip().lower()
-    if is_default_branch_merge and norm in ("success", "passed"):
+    if is_merged or (is_default_branch_merge and norm in ("success", "passed")):
         return "done"
+    if str(pr_state or "").strip().lower() == "closed":
+        return "cancelled"
     if is_draft:
         return "in_progress"
     if norm in ("failed", "failure", "canceled", "cancelled", "timed_out"):
@@ -86,6 +129,39 @@ def _load_github_event(env: Mapping[str, str]) -> dict[str, Any]:
         return {}
 
 
+def _cascade_fix_subcards(
+    url: str,
+    token: str,
+    ws_id: str,
+    issues: list[dict[str, Any]],
+    *,
+    repo: str,
+    pr_num: int,
+    target_status: str,
+    sync_summary: str,
+    sync_start: str,
+    sync_end: str,
+    exclude_id: str = "",
+) -> list[str]:
+    cascaded: list[str] = []
+    for it in issues:
+        if str(it.get("id") or "") == exclude_id:
+            continue
+        cur = str(it.get("status") or "").lower()
+        if cur in ("done", "cancelled"):
+            continue
+        desc = str(it.get("description") or "")
+        m = FIX_CARD_MARKER_RE.search(desc)
+        if m and m.group(1).lower() == repo.lower() and int(m.group(2)) == pr_num:
+            new_desc = upsert_ci_sync_block(desc, sync_summary, start_marker=sync_start, end_marker=sync_end)
+            multica_request(
+                url, token, ws_id, "PUT", f"/api/issues/{it['id']}",
+                {"title": it.get("title"), "description": new_desc, "status": target_status},
+            )
+            cascaded.append(str(it.get("identifier") or it.get("id") or ""))
+    return cascaded
+
+
 def sync_ci_event_to_multica(
     cfg: DevKitConfig,
     *,
@@ -117,6 +193,8 @@ def sync_ci_event_to_multica(
     eff_pipe_url = pipeline_url
     eff_draft = is_draft
     eff_default_merge = is_default_branch_merge
+    pr_state = ""
+    is_merged = False
 
     if is_gh:
         ev = _load_github_event(src)
@@ -138,13 +216,24 @@ def sync_ci_event_to_multica(
         if not eff_pipe_url and src.get("GITHUB_RUN_ID") and src.get("GITHUB_REPOSITORY"):
             srv = str(src.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
             eff_pipe_url = f"{srv}/{src['GITHUB_REPOSITORY']}/actions/runs/{src['GITHUB_RUN_ID']}"
+        if pr_obj:
+            pr_state = str(pr_obj.get("state") or "").lower()
+            is_merged = bool(pr_obj.get("merged") or pr_obj.get("merged_at"))
         if not eff_draft:
             eff_draft = bool(pr_obj.get("draft")) or eff_title.lower().startswith(("draft:", "wip:", "[draft]", "[wip]"))
-        if not eff_default_merge and not item_num and eff_src_br == cfg.default_branch:
+        if not eff_default_merge and not pr_obj and eff_src_br == cfg.default_branch:
             eff_default_merge = True
         pid = str(src.get("GITHUB_REPOSITORY") or cfg.github_repo or cfg.project_slug or "repo")
+        if item_num is None and eff_default_merge:
+            item_num = extract_pr_number_from_commit([eff_commit_msg, eff_title])
+            if item_num is None and str(src.get("GITHUB_SHA") or "").strip():
+                api_url = str(src.get("GITHUB_API_URL") or cfg.github_api_url or "https://api.github.com")
+                item_num = _lookup_pr_number_by_commit(
+                    api_url, pid, str(src["GITHUB_SHA"]).strip(),
+                    token=str(src.get("GITHUB_TOKEN") or src.get("GH_TOKEN") or "").strip(),
+                )
         mr_marker = f"<!-- {GH_PR_MARKER_PREFIX}:{pid}:{item_num} -->" if item_num else ""
-        br_marker = f"<!-- {GH_BRANCH_MARKER_PREFIX}:{pid}:{eff_src_br} -->" if eff_src_br else ""
+        br_marker = f"<!-- {GH_BRANCH_MARKER_PREFIX}:{pid}:{eff_src_br} -->" if (eff_src_br and eff_src_br != cfg.default_branch) else ""
         sync_start, sync_end = GH_SYNC_START, GH_SYNC_END
         card_prefix = f"[PR #{item_num}]" if item_num else ""
         forge_label = "GitHub"
@@ -165,6 +254,8 @@ def sync_ci_event_to_multica(
         is_default_branch_merge=eff_default_merge,
         is_draft=eff_draft,
         pipeline_status=pipeline_status,
+        pr_state=pr_state,
+        is_merged=is_merged,
     )
     work_item = extract_work_item(
         [eff_commit_msg, eff_title, eff_src_br],
@@ -206,6 +297,7 @@ def sync_ci_event_to_multica(
     if target_issue is None and br_marker:
         target_issue = next((it for it in issues if br_marker in str(it.get("description") or "")), None)
 
+    cascaded: list[str] = []
     if target_issue is not None:
         desc = str(target_issue.get("description") or "")
         if mr_marker and mr_marker not in desc:
@@ -218,19 +310,94 @@ def sync_ci_event_to_multica(
         )
         payload = {"title": new_title, "description": new_desc, "status": status}
         multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", payload)
-        return {"ok": True, "forge": eff_forge, "action": "updated", "identifier": target_issue.get("identifier"), "status": status}
+        if is_gh and status in ("done", "cancelled") and item_num is not None:
+            cascaded = _cascade_fix_subcards(
+                url, token, ws_id, issues,
+                repo=pid, pr_num=item_num, target_status=status,
+                sync_summary=sync_summary, sync_start=sync_start, sync_end=sync_end,
+                exclude_id=str(target_issue.get("id") or ""),
+            )
+        out: dict[str, Any] = {"ok": True, "forge": eff_forge, "action": "updated", "identifier": target_issue.get("identifier"), "status": status}
+        if cascaded:
+            out["cascaded_fix_cards"] = cascaded
+        return out
 
     if not item_num:
         return {"skipped": True, "reason": "no matching card and no pr/mr number to mirror"}
 
+    if is_gh and status in ("done", "cancelled"):
+        cascaded = _cascade_fix_subcards(
+            url, token, ws_id, issues,
+            repo=pid, pr_num=item_num, target_status=status,
+            sync_summary=sync_summary, sync_start=sync_start, sync_end=sync_end,
+        )
+        if cascaded:
+            return {"ok": True, "forge": eff_forge, "action": "cascaded_only", "status": status, "cascaded_fix_cards": cascaded}
+        return {"skipped": True, "reason": f"PR #{item_num} already {status} and no mirror card found"}
+
     header_markers = "\n".join(x for x in (mr_marker, br_marker) if x)
     desc = upsert_ci_sync_block(f"{header_markers}\n{auto_label}", sync_summary, start_marker=sync_start, end_marker=sync_end)
     created = multica_request(
-        url,
-        token,
-        ws_id,
-        "POST",
-        "/api/issues",
+        url, token, ws_id, "POST", "/api/issues",
         {"title": f"{card_prefix} {eff_title or eff_src_br}"[:160], "description": desc, "status": status},
     )
     return {"ok": True, "forge": eff_forge, "action": "created", "identifier": created.get("identifier"), "status": status}
+
+
+def reconcile_multica_board(
+    cfg: DevKitConfig,
+    client: Any,
+    *,
+    repo_slug: str = "",
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Reconcile non-terminal GitHub PR mirror & fix sub-cards against live GitHub PR state."""
+    url, ws_id, token = cfg.resolve_multica_auth(env)
+    if not (url and ws_id and token):
+        return {"ok": False, "skipped": True, "checked": 0, "updated": []}
+    repo = (repo_slug or getattr(client, "repo", "") or cfg.github_repo or cfg.project_slug).strip()
+    issues = fetch_all_issues(url, token, ws_id)
+    pr_cache: dict[int, dict[str, Any]] = {}
+    checked = 0
+    updated: list[dict[str, str]] = []
+    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    for it in issues:
+        cur = str(it.get("status") or "").lower()
+        if cur in ("done", "cancelled"):
+            continue
+        desc = str(it.get("description") or "")
+        m_pr = GH_PR_MARKER_RE.search(desc)
+        m_fix = FIX_CARD_MARKER_RE.search(desc)
+        hit = m_pr or m_fix
+        if not hit or hit.group(1).lower() != repo.lower():
+            continue
+        pr_num = int(hit.group(2))
+        checked += 1
+        if pr_num not in pr_cache:
+            pr_cache[pr_num] = client.get_pull_request(pr_num)
+        pr = pr_cache[pr_num]
+        merged_at = pr.get("merged_at")
+        state = str(pr.get("state") or "").lower()
+        is_draft = bool(pr.get("draft"))
+        target = ""
+        if merged_at:
+            target = "done"
+        elif state == "closed":
+            target = "cancelled"
+        elif m_pr and state == "open":
+            if is_draft and cur == "in_review":
+                target = "in_progress"
+            elif (not is_draft) and cur == "in_progress":
+                target = "in_review"
+        if target and target != cur:
+            if not dry_run:
+                st_label = state + ("/merged" if merged_at else "")
+                summary = f"- **看板对账同步**（`{now_iso}`）：GitHub PR `#{pr_num}` 实时状态 `{st_label}` -> `{target}`"
+                new_desc = upsert_ci_sync_block(desc, summary, start_marker=GH_SYNC_START, end_marker=GH_SYNC_END)
+                multica_request(
+                    url, token, ws_id, "PUT", f"/api/issues/{it['id']}",
+                    {"title": it.get("title"), "description": new_desc, "status": target},
+                )
+            updated.append({"identifier": str(it.get("identifier") or ""), "pr": str(pr_num), "from": cur, "to": target})
+    return {"ok": True, "repo": repo, "dry_run": dry_run, "checked": checked, "updated": updated}

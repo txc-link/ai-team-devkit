@@ -246,6 +246,81 @@ class MulticaAndWipTests(unittest.TestCase):
         self.assertEqual(calls[0][0], "PUT")
         self.assertEqual(calls[0][2]["status"], "done")
 
+    def test_v221_merge_commit_pr_resolution_closed_cancel_and_fix_cascade(self):
+        cfg = DevKitConfig(
+            repo_root=Path("."), project_name="demo", github_repo="acme/demo",
+            forge_provider="github", work_item_prefix="DEMO",
+        )
+        mc_env = {
+            "GITHUB_REPOSITORY": "acme/demo",
+            "AI_DEVKIT_MULTICA_URL": "https://mc.example",
+            "AI_DEVKIT_MULTICA_WORKSPACE_ID": "ws-1",
+            "AI_DEVKIT_MULTICA_TOKEN": "tok",
+        }
+        existing = [
+            {
+                "id": "pr-14", "identifier": "DEMO-14", "title": "[PR #14] feat: demo",
+                "description": "<!-- github-pr-mirror:acme/demo:14 -->\nbody", "status": "in_review",
+            },
+            {
+                "id": "fix-14", "identifier": "DEMO-15", "title": "[Fix-review] PR #14",
+                "description": "<!-- ai-devkit-fix-review:acme/demo:14:abc12345 -->\nfix", "status": "in_review",
+            },
+        ]
+        calls: list[tuple[str, str, dict]] = []
+
+        def _fake_mc(url, tok, ws, method, path, body=None):
+            calls.append((method, path, body or {}))
+            return {}
+
+        with (
+            mock.patch.object(multica_notify, "fetch_all_issues", return_value=existing),
+            mock.patch.object(multica_notify, "multica_request", side_effect=_fake_mc),
+        ):
+            res = multica_notify.sync_ci_event_to_multica(
+                cfg, forge="github", source_branch="main",
+                commit_message="Merge pull request #14 from acme/feat-demo",
+                pipeline_status="success", is_default_branch_merge=True, env=mc_env,
+            )
+        self.assertEqual(res["identifier"], "DEMO-14")
+        self.assertEqual(res["status"], "done")
+        self.assertEqual(res["cascaded_fix_cards"], ["DEMO-15"])
+        self.assertEqual([c[1] for c in calls], ["/api/issues/pr-14", "/api/issues/fix-14"])
+        self.assertTrue(all(c[2]["status"] == "done" for c in calls))
+
+        # Closed unmerged PR event transitions both PR mirror and fix sub-card to cancelled.
+        self.assertEqual(
+            multica_notify.compute_board_status(
+                is_default_branch_merge=False, is_draft=False, pipeline_status="success",
+                pr_state="closed", is_merged=False,
+            ),
+            "cancelled",
+        )
+        # Reconciler moves stale merged PR + fix card to done and draft open PR to in_progress.
+        rec_issues = existing + [
+            {
+                "id": "pr-16", "identifier": "DEMO-16", "title": "[PR #16] draft",
+                "description": "<!-- github-pr-mirror:acme/demo:16 -->", "status": "in_review",
+            }
+        ]
+        fake_gh = mock.Mock(repo="acme/demo")
+        fake_gh.get_pull_request.side_effect = lambda n: (
+            {"state": "closed", "merged_at": "2026-12-20T00:00:00Z", "draft": False}
+            if n == 14 else {"state": "open", "merged_at": None, "draft": True}
+        )
+        calls.clear()
+        with (
+            mock.patch.object(multica_notify, "fetch_all_issues", return_value=rec_issues),
+            mock.patch.object(multica_notify, "multica_request", side_effect=_fake_mc),
+        ):
+            rec = multica_notify.reconcile_multica_board(cfg, fake_gh, env=mc_env)
+        self.assertEqual(rec["checked"], 3)
+        self.assertEqual(len(rec["updated"]), 3)
+        self.assertEqual(
+            {u["identifier"]: u["to"] for u in rec["updated"]},
+            {"DEMO-14": "done", "DEMO-15": "done", "DEMO-16": "in_progress"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

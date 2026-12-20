@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest import mock
 
 from ai_devkit import __version__, github_ops, multica, multica_kb, radar, radar_cache
 from ai_devkit.cli import main as cli_main
@@ -110,6 +111,45 @@ class RadarGithubOpsAndKbTests(unittest.TestCase):
             self.assertEqual(res["synced"], [{"path": "docs/ARCH.md", "folder_id": "f1", "action": "would_sync"}])
             rendered = multica_kb.render_mirror_document(cfg, "docs/ARCH.md", "# Arch\n")
             self.assertIn(multica_kb.MIRROR_MARKER_PREFIX, rendered)
+
+    def test_multica_kb_017_patch_and_folder_autocreate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "docs" / "ARCH.md").write_text("# Arch v2\n", encoding="utf-8")
+            cfg = DevKitConfig(
+                repo_root=root,
+                project_slug="acme/demo",
+                multica_kb_mirrors=[{"folder_title": "Arch", "paths": ["docs/*.md"]}],
+            )
+            calls: list[tuple[str, str, dict]] = []
+            env = {
+                "AI_DEVKIT_MULTICA_URL": "https://mc.example",
+                "AI_DEVKIT_MULTICA_WORKSPACE_ID": "ws-1",
+                "AI_DEVKIT_MULTICA_TOKEN": "tok",
+            }
+            existing_body = multica_kb.render_mirror_document(cfg, "docs/ARCH.md", "# Arch v1\n")
+
+            def _fake_mc(url, tok, ws, method, path, body=None):
+                calls.append((method, path, body or {}))
+                if method == "GET" and path == "/api/docs":
+                    return {"docs": [{"id": "d1", "title": "ARCH", "folder_id": "f-new", "revision": 3}], "folders": []}
+                if method == "POST" and path == "/api/doc-folders":
+                    return {"id": "f-new", "title": body["title"], "parent_id": ""}
+                if method == "GET" and path == "/api/docs/d1":
+                    return {"id": "d1", "title": "ARCH", "folder_id": "f-new", "revision": 3, "content": existing_body}
+                if method == "PATCH" and path == "/api/docs/d1":
+                    return {"id": "d1", "revision": 4}
+                return {}
+
+            with mock.patch.object(multica_kb, "multica_request", side_effect=_fake_mc):
+                res = multica_kb.sync_git_docs_to_multica(cfg, env=env)
+            self.assertEqual(res["synced"], [{"path": "docs/ARCH.md", "action": "updated"}])
+            methods = [(m, p) for m, p, _ in calls]
+            self.assertIn(("POST", "/api/doc-folders"), methods)
+            self.assertIn(("PATCH", "/api/docs/d1"), methods)
+            patch_body = next(b for m, p, b in calls if m == "PATCH")
+            self.assertEqual(patch_body["base_revision"], 3)
 
 
 if __name__ == "__main__":
