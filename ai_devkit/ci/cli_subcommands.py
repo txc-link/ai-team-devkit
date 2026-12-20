@@ -23,6 +23,7 @@ from . import (
     multica_notify,
     northstar,
     overlap_notifier,
+    radar_daemon,
     rebase_reuse,
     review_fix_dispatch,
 )
@@ -222,6 +223,31 @@ def register_ci_subcommands(
         print(json.dumps(digest, indent=2, ensure_ascii=False) if args.json else northstar.render_weekly_markdown(digest))
         return 0
 
+    def _cmd_radar_daemon(args: argparse.Namespace) -> int:
+        try:
+            dcfg = radar_daemon.load_daemon_config(
+                repos=args.repos if args.repos != "" else None,
+                work_dir=args.work_dir or None,
+                poll_seconds=args.poll_seconds,
+                reconcile_seconds=args.reconcile_seconds,
+                github_app_scope=args.scope or None,
+                default_branch=args.default_branch or None,
+                fallback_pat_file=args.fallback_pat_file or None,
+                multica_token_file=args.multica_token_file or None,
+                enable_local_fix_dispatch=False if args.no_local_fix_dispatch else None,
+                dispatch_fixes=not args.no_dispatch_fixes,
+                reconcile_board=not args.no_reconcile,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            print(f"[radar-daemon] ERROR: {exc}", file=sys.stderr)
+            return 2
+        if not dcfg.repos:
+            print("[radar-daemon] ERROR: RADAR_REPOS or --repos is required", file=sys.stderr)
+            return 2
+        radar_daemon.run_daemon(dcfg, once=args.once, emit_json=args.json)
+        return 0
+
     p_ci = sub.add_parser("ci", help="Dual-forge CI & continuous engineering automation subcommands")
     csub = p_ci.add_subparsers(dest="ci_cmd", required=True)
 
@@ -342,3 +368,20 @@ def register_ci_subcommands(
     cns.add_argument("--json", action="store_true")
     cns.add_argument("--post-issue", action="store_true")
     cns.set_defaults(func=_cmd_northstar)
+
+    crd = csub.add_parser("radar-daemon", help="Run persistent multi-repo GitHub PR Radar & Multica reconciler")
+    crd.add_argument("--repos", default="", help="Comma-separated owner/repo slugs (env: RADAR_REPOS)")
+    crd.add_argument("--work-dir", default="", help="Scratch clone & heartbeat dir (env: RADAR_WORK_DIR)")
+    crd.add_argument("--poll-seconds", type=int, default=None, help="Polling interval >=15s (env: RADAR_POLL_SECONDS)")
+    crd.add_argument("--reconcile-seconds", type=int, default=None, help="Board reconcile interval >=60s (env: RADAR_RECONCILE_SECONDS)")
+    crd.add_argument("--scope", default="", help="GitHub App token scope (env: AI_DEVKIT_GITHUB_APP_SCOPE)")
+    crd.add_argument("--default-branch", default="", help="Target branch to mirror (env: RADAR_DEFAULT_BRANCH)")
+    crd.add_argument("--fallback-pat-file", default="", help="Fallback static PAT path (env: RADAR_FALLBACK_PAT_FILE)")
+    crd.add_argument("--multica-token-file", default="", help="Fallback Multica token path (env: RADAR_MULTICA_TOKEN_FILE)")
+    crd.add_argument("--no-local-fix-dispatch", action="store_true", help="Disable repo-local review_fix_dispatch.py hook")
+    crd.add_argument("--no-dispatch-fixes", action="store_true", help="Disable automatic fix card dispatching")
+    crd.add_argument("--no-reconcile", action="store_true", help="Disable Multica board reconciliation")
+    crd.add_argument("--once", action="store_true", help="Run a single polling cycle and exit")
+    crd.add_argument("--dry-run", action="store_true")
+    crd.add_argument("--json", action="store_true")
+    crd.set_defaults(func=_cmd_radar_daemon)

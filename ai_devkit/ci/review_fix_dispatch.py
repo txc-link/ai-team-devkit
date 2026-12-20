@@ -308,10 +308,11 @@ def dispatch_fix_task(
     number: int | str,
     mode: str = "review",
     dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch an idempotent review/conflict remediation task (Multica first, GitHub Issue fallback)."""
-    eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge)
-    mc_url, mc_ws, mc_tok = cfg.resolve_multica_auth()
+    eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=env)
+    mc_url, mc_ws, mc_tok = cfg.resolve_multica_auth(env)
     default_agent = cfg.review_fix_agent or cfg.multica_sandbox_agent
     gh: GitHubClient | None = None
     pr_labels: list[str] = []
@@ -321,7 +322,7 @@ def dispatch_fix_task(
     eff_mode = mode
 
     if eff_forge == "github":
-        api_url, repo, gh_tok = cfg.resolve_github_auth()
+        api_url, repo, gh_tok = cfg.resolve_github_auth(env)
         gh = GitHubClient(repo, gh_tok, api_url=api_url)
         pr = gh.get_pull_request(number)
         sha = str(((pr.get("head") or {}).get("sha")) or "")

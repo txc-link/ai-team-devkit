@@ -23,32 +23,35 @@ spec:
         fsGroup: 1002
       containers:
         - name: radar
-          image: <REGISTRY>/ci/multica-agent-runtime:v1
+          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.2.2
           imagePullPolicy: IfNotPresent
+          command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon"]
           env:
-            - name: GH_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: multica-agent-secrets
-                  key: gh_token
-            - name: GITHUB_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: multica-agent-secrets
-                  key: gh_token
+            - name: AI_DEVKIT_GITHUB_APP_ID
+              value: "<GITHUB_APP_ID>"
+            - name: AI_DEVKIT_GITHUB_APP_INSTALLATION_ID
+              value: "<GITHUB_APP_INSTALLATION_ID>"
+            - name: AI_DEVKIT_GITHUB_APP_PRIVATE_KEY_FILE
+              value: "/run/secrets/agent/github_app_private_key"
+            - name: AI_DEVKIT_GITHUB_APP_SCOPE
+              value: "radar"
+            - name: AI_DEVKIT_MULTICA_URL
+              value: "http://multica-backend.multica.svc.cluster.local:8080"
+            - name: AI_DEVKIT_MULTICA_WORKSPACE_ID
+              value: "<MULTICA_WORKSPACE_ID>"
             - name: AI_DEVKIT_MULTICA_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: multica-agent-secrets
                   key: multica_pat
-            - name: AI_DEVKIT_MULTICA_URL
-              value: "http://multica-backend.multica.svc.cluster.local:8080"
-            - name: AI_DEVKIT_MULTICA_WORKSPACE_ID
-              value: "<MULTICA_WORKSPACE_ID>"
             - name: RADAR_REPOS
               value: "<ORG>/<REPO_A>,<ORG>/<REPO_B>"
             - name: RADAR_POLL_SECONDS
               value: "60"
+            - name: RADAR_RECONCILE_SECONDS
+              value: "300"
+            - name: RADAR_WORK_DIR
+              value: "/tmp/radar"
           livenessProbe:
             exec:
               command:
@@ -64,40 +67,6 @@ spec:
               readOnly: true
             - name: work
               mountPath: /tmp/radar
-          command:
-            - bash
-            - -lc
-            - |
-              set -euo pipefail
-              export GH_TOKEN="$(printf '%s' "${GH_TOKEN:-}" | tr -d '\r\n')"
-              export GITHUB_TOKEN="$(printf '%s' "${GITHUB_TOKEN:-}" | tr -d '\r\n')"
-              mkdir -p /home/agent/.ssh /tmp/radar
-              if [ -f /run/secrets/agent/github_ssh_key ]; then
-                cp -f /run/secrets/agent/github_ssh_key /home/agent/.ssh/id_ed25519
-                chmod 600 /home/agent/.ssh/id_ed25519
-                ssh-keyscan -t ed25519,rsa github.com >> /home/agent/.ssh/known_hosts 2>/dev/null || true
-              fi
-              IFS=',' read -ra REPOS <<< "${RADAR_REPOS}"
-              while true; do
-                for repo in "${REPOS[@]}"; do
-                  repo="$(echo "${repo}" | xargs)"
-                  [ -z "${repo}" ] && continue
-                  name="${repo##*/}"
-                  dir="/tmp/radar/${name}"
-                  if [ ! -d "${dir}/.git" ]; then
-                    git clone --depth 1 "git@github.com:${repo}.git" "${dir}" || continue
-                  fi
-                  (
-                    cd "${dir}"
-                    git fetch --depth 1 origin HEAD --quiet || true
-                    git reset --hard FETCH_HEAD --quiet || true
-                    echo "[radar $(date -u +%H:%M:%SZ)] polling ${repo}..."
-                    GITHUB_REPOSITORY="${repo}" python3 -m ai_devkit ci merge-queue --forge github --radar-only
-                  ) || echo "[radar] WARN: ${repo} cycle failed" >&2
-                done
-                date +%s > /tmp/radar/heartbeat
-                sleep "${RADAR_POLL_SECONDS:-60}"
-              done
       volumes:
         - name: agent-secrets
           secret:

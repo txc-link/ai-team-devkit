@@ -8,4 +8,5 @@ __all__ = [
     "mr_review",
     "multica_notify",
     "northstar",
+    "radar_daemon",
 ]

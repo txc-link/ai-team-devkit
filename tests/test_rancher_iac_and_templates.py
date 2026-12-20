@@ -114,6 +114,67 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
             self.assertIn("Tier B", text)
             self.assertIn("Tier C", text)
 
+    def test_v222_radar_daemon_dual_image_workflow_and_agents_contract(self):
+        radar_yaml = (
+            REPO_ROOT / "deploy" / "rancher" / "multica" / "github-pr-radar.example.yaml"
+        ).read_text(encoding="utf-8")
+        self.assertIn('command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon"]', radar_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.2.2", radar_yaml)
+        self.assertNotIn("configMap", radar_yaml)
+        self.assertNotIn("radar-loop.py", radar_yaml)
+        self.assertNotIn("git clone", radar_yaml)
+
+        agent_df = (
+            REPO_ROOT / "deploy" / "rancher" / "multica" / "Dockerfile.agent-runtime"
+        ).read_text(encoding="utf-8")
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.2.2", agent_df)
+        self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", agent_df)
+        self.assertIn("radar-daemon --help", agent_df)
+
+        arc_df = (REPO_ROOT / "deploy" / "rancher" / "arc" / "Dockerfile.arc-runner").read_text(encoding="utf-8")
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.2.2", arc_df)
+
+        runner_vals = (
+            REPO_ROOT / "deploy" / "rancher" / "arc" / "values-runner.example.yaml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("arc-runner:2.339.1-devkit2.2.2", runner_vals)
+
+        runtime_yaml = (
+            REPO_ROOT / "deploy" / "rancher" / "multica" / "multica-agent-runtime.example.yaml"
+        ).read_text(encoding="utf-8")
+        self.assertIn("multica-agent-runtime:devkit2.2.2", runtime_yaml)
+
+        build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
+        for needle in (
+            "build_arc_runner:",
+            "build_agent_runtime:",
+            "open_gitops_bump_pr:",
+            "default: false",
+            "deploy/rancher/multica/Dockerfile.agent-runtime",
+            "devkit${DEVKIT_VER}",
+            "vars.AI_DEVKIT_GITOPS_REPO",
+            "secrets.AI_DEVKIT_GITOPS_BUMP_TOKEN",
+            "AGENT_BUILD_CONTEXT_DIR",
+            "ARC_BUILD_CONTEXT_DIR",
+            "radar-daemon --help",
+        ):
+            self.assertIn(needle, build_wf)
+        self.assertNotIn("ailink-gitops", build_wf)
+        self.assertNotIn("uni-ai-platform", build_wf)
+        self.assertIsNone(re.search(r"run:.*\$\{\{\s*inputs\.", build_wf, re.S))
+
+        agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+        self.assertLessEqual(len(agents_md.splitlines()), 120)
+        for needle in (
+            "ai-team-devkit",
+            "ailink-gitops",
+            "Upstream-First",
+            "Expand-Contract",
+            "devkit → gitops → consumer",
+            "radar-daemon",
+        ):
+            self.assertIn(needle, agents_md)
+
 
 if __name__ == "__main__":
     unittest.main()

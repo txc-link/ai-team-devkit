@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       devkit_version:
-        description: "ai-team-devkit semver to bake (e.g. 2.2.1)"
+        description: "ai-team-devkit semver to bake (e.g. 2.2.2)"
         required: true
         type: string
       runner_version:
@@ -13,12 +13,27 @@ on:
         default: "2.339.1"
         type: string
       agent_tag:
-        description: "Tag suffix for multica-agent-runtime (when build context exists)"
+        description: "Optional tag override for multica-agent-runtime (defaults to devkit<devkit_version>)"
         required: false
-        default: "v6"
+        default: ""
         type: string
+      build_arc_runner:
+        description: "Build arc-runner image"
+        required: false
+        default: true
+        type: boolean
+      build_agent_runtime:
+        description: "Build multica-agent-runtime image"
+        required: false
+        default: true
+        type: boolean
       push_images:
         description: "Push built images to configured registry"
+        required: false
+        default: false
+        type: boolean
+      open_gitops_bump_pr:
+        description: "Open/update a GitOps PR bumping image tags (requires push_images=true)"
         required: false
         default: false
         type: boolean
@@ -27,7 +42,7 @@ permissions:
   contents: read
 
 jobs:
-  build-arc-runner:
+  build-rancher-images:
     runs-on: ${{ vars.AI_DEVKIT_IMAGE_BUILDER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
@@ -35,13 +50,18 @@ jobs:
       DEVKIT_VER: ${{ inputs.devkit_version }}
       RUNNER_VER: ${{ inputs.runner_version }}
       AGENT_TAG: ${{ inputs.agent_tag }}
+      BUILD_ARC_RUNNER: ${{ inputs.build_arc_runner }}
+      BUILD_AGENT_RUNTIME: ${{ inputs.build_agent_runtime }}
       PUSH_IMAGES: ${{ inputs.push_images }}
+      OPEN_GITOPS_BUMP_PR: ${{ inputs.open_gitops_bump_pr }}
       HARBOR_REGISTRY: ${{ vars.AI_DEVKIT_HARBOR_REGISTRY }}
       PIP_INDEX_URL: ${{ vars.AI_DEVKIT_PIP_INDEX_URL }}
-      BUILD_CONTEXT_DIR: ${{ vars.AI_DEVKIT_BUILD_CONTEXT_DIR || '/opt/arc-config/build' }}
+      ARC_BUILD_CONTEXT_DIR: ${{ vars.AI_DEVKIT_BUILD_CONTEXT_DIR || '/opt/arc-config/build' }}
+      AGENT_BUILD_CONTEXT_DIR: ${{ vars.AI_DEVKIT_AGENT_BUILD_CONTEXT_DIR || '/opt/multica-agent/build' }}
+      AGENT_BASE_IMAGE: ${{ vars.AI_DEVKIT_AGENT_BASE_IMAGE }}
+      GITOPS_REPO: ${{ vars.AI_DEVKIT_GITOPS_REPO }}
+      GITOPS_BASE_BRANCH: ${{ vars.AI_DEVKIT_GITOPS_BASE_BRANCH || 'main' }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      HARBOR_USERNAME: ${{ secrets.AI_DEVKIT_HARBOR_USERNAME }}
-      HARBOR_PASSWORD: ${{ secrets.AI_DEVKIT_HARBOR_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -49,7 +69,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Validate inputs and prepare build context
+      - name: Validate inputs and prepare build contexts
         id: prep
         run: |
           set -euo pipefail
@@ -61,39 +81,89 @@ jobs:
             echo "[build-images] ERROR: invalid runner_version '${RUNNER_VER}'" >&2
             exit 1
           fi
-          if [[ ! "${AGENT_TAG}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-            echo "[build-images] ERROR: invalid agent_tag '${AGENT_TAG}'" >&2
+          EFF_AGENT_TAG="${AGENT_TAG:-devkit${DEVKIT_VER}}"
+          if [[ ! "${EFF_AGENT_TAG}" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+            echo "[build-images] ERROR: invalid agent_tag '${EFF_AGENT_TAG}'" >&2
             exit 1
           fi
           if [ -z "${HARBOR_REGISTRY}" ]; then
             echo "[build-images] ERROR: vars.AI_DEVKIT_HARBOR_REGISTRY is required" >&2
             exit 1
           fi
-          if [ ! -d "${BUILD_CONTEXT_DIR}" ]; then
-            echo "[build-images] ERROR: BUILD_CONTEXT_DIR '${BUILD_CONTEXT_DIR}' not found" >&2
+          if [ "${BUILD_ARC_RUNNER}" != "true" ] && [ "${BUILD_AGENT_RUNTIME}" != "true" ]; then
+            echo "[build-images] ERROR: at least one of build_arc_runner or build_agent_runtime must be true" >&2
             exit 1
           fi
-          STAGE="${RUNNER_TEMP:-/tmp}/arc-build-ctx"
-          rm -rf "${STAGE}"
-          cp -a "${BUILD_CONTEXT_DIR}" "${STAGE}"
+          if [ "${BUILD_ARC_RUNNER}" = "true" ] && [ ! -d "${ARC_BUILD_CONTEXT_DIR}" ]; then
+            echo "[build-images] ERROR: ARC_BUILD_CONTEXT_DIR '${ARC_BUILD_CONTEXT_DIR}' not found" >&2
+            exit 1
+          fi
+          if [ "${BUILD_AGENT_RUNTIME}" = "true" ]; then
+            if [ ! -d "${AGENT_BUILD_CONTEXT_DIR}" ]; then
+              echo "[build-images] ERROR: AGENT_BUILD_CONTEXT_DIR '${AGENT_BUILD_CONTEXT_DIR}' not found" >&2
+              exit 1
+            fi
+            if [ ! -f deploy/rancher/multica/Dockerfile.agent-runtime ]; then
+              echo "[build-images] ERROR: deploy/rancher/multica/Dockerfile.agent-runtime not found" >&2
+              exit 1
+            fi
+          fi
+          if [ "${OPEN_GITOPS_BUMP_PR}" = "true" ]; then
+            if [ "${PUSH_IMAGES}" != "true" ]; then
+              echo "[build-images] ERROR: open_gitops_bump_pr requires push_images=true" >&2
+              exit 1
+            fi
+            if [[ ! "${GITOPS_REPO}" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "[build-images] ERROR: vars.AI_DEVKIT_GITOPS_REPO must be '<owner>/<repo>'" >&2
+              exit 1
+            fi
+            if [[ ! "${GITOPS_BASE_BRANCH}" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+              echo "[build-images] ERROR: invalid GITOPS_BASE_BRANCH '${GITOPS_BASE_BRANCH}'" >&2
+              exit 1
+            fi
+          fi
+          WHEEL_DIR="${RUNNER_TEMP:-/tmp}/devkit-wheel"
+          rm -rf "${WHEEL_DIR}"
+          mkdir -p "${WHEEL_DIR}"
           WHL_NAME="ai_team_devkit-${DEVKIT_VER}-py3-none-any.whl"
           PKG_VER="$(python -c 'import ai_devkit; print(ai_devkit.__version__)')"
-          if gh release download "v${DEVKIT_VER}" --pattern "${WHL_NAME}" --pattern "SHA256SUMS.txt" --dir "${STAGE}" --clobber; then
-            (cd "${STAGE}" && grep "  ${WHL_NAME}$" SHA256SUMS.txt | sha256sum -c -)
+          if gh release download "v${DEVKIT_VER}" --pattern "${WHL_NAME}" --pattern "SHA256SUMS.txt" --dir "${WHEEL_DIR}" --clobber; then
+            (cd "${WHEEL_DIR}" && grep "  ${WHL_NAME}$" SHA256SUMS.txt | sha256sum -c -)
           elif [ "${PKG_VER}" = "${DEVKIT_VER}" ]; then
             python -c "import setuptools, wheel" >/dev/null 2>&1 || python -m pip install --quiet setuptools wheel
-            python -m pip wheel --no-deps --no-build-isolation -w "${STAGE}" .
+            python -m pip wheel --no-deps --no-build-isolation -w "${WHEEL_DIR}" .
           else
             echo "[build-images] ERROR: release v${DEVKIT_VER} missing and HEAD is ${PKG_VER}" >&2
             exit 1
           fi
-          IMAGE_TAG="${HARBOR_REGISTRY}/ci/arc-runner:${RUNNER_VER}-devkit${DEVKIT_VER}"
-          echo "stage=${STAGE}" >> "$GITHUB_OUTPUT"
-          echo "image=${IMAGE_TAG}" >> "$GITHUB_OUTPUT"
+          ARC_STAGE="${RUNNER_TEMP:-/tmp}/arc-build-ctx"
+          ARC_TAG="${RUNNER_VER}-devkit${DEVKIT_VER}"
+          ARC_IMAGE="${HARBOR_REGISTRY}/ci/arc-runner:${ARC_TAG}"
+          if [ "${BUILD_ARC_RUNNER}" = "true" ]; then
+            rm -rf "${ARC_STAGE}"
+            cp -a "${ARC_BUILD_CONTEXT_DIR}" "${ARC_STAGE}"
+            cp -f "${WHEEL_DIR}/${WHL_NAME}" "${ARC_STAGE}/${WHL_NAME}"
+          fi
+          AGENT_STAGE="${RUNNER_TEMP:-/tmp}/agent-build-ctx"
+          AGENT_IMAGE="${HARBOR_REGISTRY}/ci/multica-agent-runtime:${EFF_AGENT_TAG}"
+          if [ "${BUILD_AGENT_RUNTIME}" = "true" ]; then
+            rm -rf "${AGENT_STAGE}"
+            cp -a "${AGENT_BUILD_CONTEXT_DIR}" "${AGENT_STAGE}"
+            cp -f "${WHEEL_DIR}/${WHL_NAME}" "${AGENT_STAGE}/${WHL_NAME}"
+          fi
+          {
+            echo "arc_stage=${ARC_STAGE}"
+            echo "arc_tag=${ARC_TAG}"
+            echo "arc_image=${ARC_IMAGE}"
+            echo "agent_stage=${AGENT_STAGE}"
+            echo "agent_tag=${EFF_AGENT_TAG}"
+            echo "agent_image=${AGENT_IMAGE}"
+          } >> "$GITHUB_OUTPUT"
       - name: Build and smoke-test arc-runner image
+        if: env.BUILD_ARC_RUNNER == 'true'
         env:
-          STAGE: ${{ steps.prep.outputs.stage }}
-          IMAGE_TAG: ${{ steps.prep.outputs.image }}
+          STAGE: ${{ steps.prep.outputs.arc_stage }}
+          IMAGE_TAG: ${{ steps.prep.outputs.arc_image }}
         run: |
           set -euo pipefail
           docker build \
@@ -105,10 +175,34 @@ jobs:
             "${STAGE}"
           docker run --rm -e "EXPECTED_VER=${DEVKIT_VER}" "${IMAGE_TAG}" \
             bash -c 'gh --version && py="$(echo /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3)"; LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -c "import os, ai_devkit, setuptools, wheel; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]"'
-      - name: Push image and record digest
+      - name: Build and smoke-test multica-agent-runtime image
+        if: env.BUILD_AGENT_RUNTIME == 'true'
+        env:
+          STAGE: ${{ steps.prep.outputs.agent_stage }}
+          IMAGE_TAG: ${{ steps.prep.outputs.agent_image }}
+        run: |
+          set -euo pipefail
+          build_args=(
+            --build-arg "AI_DEVKIT_VERSION=${DEVKIT_VER}"
+            --build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}"
+          )
+          if [ -n "${AGENT_BASE_IMAGE}" ]; then
+            build_args+=(--build-arg "BASE_NODE_IMAGE=${AGENT_BASE_IMAGE}")
+          fi
+          docker build \
+            "${build_args[@]}" \
+            -f deploy/rancher/multica/Dockerfile.agent-runtime \
+            -t "${IMAGE_TAG}" \
+            "${STAGE}"
+          docker run --rm -e "EXPECTED_VER=${DEVKIT_VER}" "${IMAGE_TAG}" \
+            bash -c 'python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]" && python3 -m ai_devkit ci radar-daemon --help >/dev/null'
+      - name: Push images and record digests
         if: env.PUSH_IMAGES == 'true'
         env:
-          IMAGE_TAG: ${{ steps.prep.outputs.image }}
+          ARC_IMAGE: ${{ steps.prep.outputs.arc_image }}
+          AGENT_IMAGE: ${{ steps.prep.outputs.agent_image }}
+          HARBOR_USERNAME: ${{ secrets.AI_DEVKIT_HARBOR_USERNAME }}
+          HARBOR_PASSWORD: ${{ secrets.AI_DEVKIT_HARBOR_PASSWORD }}
         run: |
           set -euo pipefail
           if [ -z "${HARBOR_USERNAME}" ] || [ -z "${HARBOR_PASSWORD}" ]; then
@@ -116,10 +210,107 @@ jobs:
             exit 1
           fi
           printf '%s' "${HARBOR_PASSWORD}" | docker login "${HARBOR_REGISTRY}" -u "${HARBOR_USERNAME}" --password-stdin
-          docker push "${IMAGE_TAG}"
-          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE_TAG}")"
-          echo "### Published Image" >> "$GITHUB_STEP_SUMMARY"
-          echo "- \`${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "### Published Images" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${BUILD_ARC_RUNNER}" = "true" ]; then
+            docker push "${ARC_IMAGE}"
+            ARC_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${ARC_IMAGE}")"
+            echo "- \`${ARC_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "${BUILD_AGENT_RUNTIME}" = "true" ]; then
+            docker push "${AGENT_IMAGE}"
+            AGENT_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${AGENT_IMAGE}")"
+            echo "- \`${AGENT_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - name: Logout from registry
         if: always() && env.PUSH_IMAGES == 'true' && env.HARBOR_REGISTRY != ''
         run: docker logout "${HARBOR_REGISTRY}" || true
+      - name: Open or update GitOps bump PR
+        if: env.OPEN_GITOPS_BUMP_PR == 'true' && env.PUSH_IMAGES == 'true'
+        env:
+          ARC_TAG: ${{ steps.prep.outputs.arc_tag }}
+          AGENT_TAG_EFF: ${{ steps.prep.outputs.agent_tag }}
+          GITOPS_BUMP_TOKEN: ${{ secrets.AI_DEVKIT_GITOPS_BUMP_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GITOPS_BUMP_TOKEN}" ]; then
+            echo "[build-images] ERROR: secrets.AI_DEVKIT_GITOPS_BUMP_TOKEN is required" >&2
+            exit 1
+          fi
+          GITOPS_DIR="${RUNNER_TEMP:-/tmp}/gitops-bump"
+          rm -rf "${GITOPS_DIR}"
+          AUTH_HDR="$(python -c 'import base64, os; print("AUTHORIZATION: basic " + base64.b64encode(("x-access-token:" + os.environ["GITOPS_BUMP_TOKEN"]).encode("ascii")).decode("ascii"))')"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.https://github.com/.extraheader"
+          export GIT_CONFIG_VALUE_0="${AUTH_HDR}"
+          export GIT_TERMINAL_PROMPT=0
+          git clone --depth 1 --branch "${GITOPS_BASE_BRANCH}" "https://github.com/${GITOPS_REPO}.git" "${GITOPS_DIR}"
+          python - "${GITOPS_DIR}" <<'PY'
+          from pathlib import Path
+          import os, re, sys
+
+          root = Path(sys.argv[1])
+          updates = []
+          if os.environ.get("BUILD_ARC_RUNNER") == "true":
+              updates.append((
+                  re.compile(r"(/arc-runner:)([A-Za-z0-9._-]+(?:@sha256:[a-f0-9]+)?)"),
+                  os.environ["ARC_TAG"],
+              ))
+          if os.environ.get("BUILD_AGENT_RUNTIME") == "true":
+              updates.append((
+                  re.compile(r"(/multica-agent-runtime:)([A-Za-z0-9._-]+(?:@sha256:[a-f0-9]+)?)"),
+                  os.environ["AGENT_TAG_EFF"],
+              ))
+          changed = []
+          for fp in sorted(root.rglob("*")):
+              if not fp.is_file() or ".git" in fp.parts or fp.suffix.lower() not in (".yml", ".yaml"):
+                  continue
+              orig = fp.read_text(encoding="utf-8")
+              out_lines = []
+              for ln in orig.splitlines(keepends=True):
+                  if ln.lstrip().startswith("#"):
+                      out_lines.append(ln)
+                      continue
+                  nxt = ln
+                  for pat, tag in updates:
+                      nxt = pat.sub(lambda m, t=tag: f"{m.group(1)}{t}", nxt)
+                  out_lines.append(nxt)
+              new_txt = "".join(out_lines)
+              if new_txt != orig:
+                  fp.write_text(new_txt, encoding="utf-8")
+                  changed.append(str(fp.relative_to(root)))
+          print(f"[gitops-bump] updated {len(changed)} file(s): {changed}")
+          PY
+          if [ -z "$(git -C "${GITOPS_DIR}" status --porcelain)" ]; then
+            echo "[gitops-bump] No image tag changes detected; skipping PR creation."
+            exit 0
+          fi
+          BRANCH="chore/bump-devkit-${DEVKIT_VER}"
+          git -C "${GITOPS_DIR}" config user.name "github-actions[bot]"
+          git -C "${GITOPS_DIR}" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "${GITOPS_DIR}" checkout -B "${BRANCH}"
+          git -C "${GITOPS_DIR}" add -A
+          git -C "${GITOPS_DIR}" commit \
+            -m "chore(images): bump devkit images to ${DEVKIT_VER}" \
+            -m "AI-Author-Model: automation" \
+            -m "Work-Item: DEVKIT-BUMP-${DEVKIT_VER}"
+          git -C "${GITOPS_DIR}" fetch origin "${BRANCH}" --depth 1 2>/dev/null || true
+          git -C "${GITOPS_DIR}" push --force-with-lease origin "${BRANCH}"
+          export GH_TOKEN="${GITOPS_BUMP_TOKEN}"
+          PR_TITLE="chore(images): bump devkit images to ${DEVKIT_VER}"
+          TAGS_MD=""
+          if [ "${BUILD_ARC_RUNNER}" = "true" ]; then
+            TAGS_MD="${TAGS_MD}- \`arc-runner\`: \`${ARC_TAG}\`\n"
+          fi
+          if [ "${BUILD_AGENT_RUNTIME}" = "true" ]; then
+            TAGS_MD="${TAGS_MD}- \`multica-agent-runtime\`: \`${AGENT_TAG_EFF}\`\n"
+          fi
+          PR_BODY="$(printf '自动更新 `ai-team-devkit` 相关镜像标签至 `%s`（不自动合并）。\n\n%b\nAI-Author-Model: automation\nWork-Item: DEVKIT-BUMP-%s\n' "${DEVKIT_VER}" "${TAGS_MD}" "${DEVKIT_VER}")"
+          EXISTING_PR="$(gh pr list --repo "${GITOPS_REPO}" --head "${BRANCH}" --state open --json number --jq '.[0].number // ""')"
+          if [ -n "${EXISTING_PR}" ]; then
+            gh pr edit "${EXISTING_PR}" --repo "${GITOPS_REPO}" --title "${PR_TITLE}" --body "${PR_BODY}"
+            PR_URL="$(gh pr view "${EXISTING_PR}" --repo "${GITOPS_REPO}" --json url --jq '.url')"
+          else
+            PR_URL="$(gh pr create --repo "${GITOPS_REPO}" --base "${GITOPS_BASE_BRANCH}" --head "${BRANCH}" --title "${PR_TITLE}" --body "${PR_BODY}")"
+          fi
+          echo "### GitOps Bump PR" >> "$GITHUB_STEP_SUMMARY"
+          echo "- ${PR_URL}" >> "$GITHUB_STEP_SUMMARY"
