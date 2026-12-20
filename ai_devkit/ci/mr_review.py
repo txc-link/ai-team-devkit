@@ -16,11 +16,13 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Mapping
 import urllib.request
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient
+from ..telemetry import deterministic_trace_id, emit_otel_span
 from ..tier_policy import classify_files_tier
 from .mr_review_context import (
     build_reviewer_extra_payload,
@@ -448,6 +450,7 @@ def run_mr_review(
     env: Mapping[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     src = env if env is not None else os.environ
+    start_ns = time.time_ns()
     eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=src)
     resolved_base = base_ref or src.get("CI_MERGE_REQUEST_DIFF_BASE_SHA") or src.get("GITHUB_PR_BASE_SHA") or f"origin/{cfg.default_branch}"
     numstat = _git(cfg.repo_root, "diff", "--numstat", f"{resolved_base}...HEAD")
@@ -560,6 +563,19 @@ def run_mr_review(
     }
     if write_artifact:
         meta["artifact_path"] = _write_review_artifact(cfg, meta, p1_findings, coverage)
+    repo_or_proj = cfg.github_repo or cfg.gitlab_project_id or cfg.project_name
+    meta["telemetry"] = emit_otel_span(
+        name="ai_devkit.mr_review",
+        trace_id=deterministic_trace_id(repo_or_proj, mr_iid or 0, commit_sha),
+        attributes={
+            "tier": tier, "author_model": author_model, "reviewer_model": reviewer_model,
+            "p1_count": len(p1_findings), "status": status, "reused": reused is not None, "forge": eff_forge,
+        },
+        start_ns=start_ns,
+        tags=[eff_forge, tier],
+        cfg=cfg,
+        env=src,
+    )
     if post_comment and mr_iid:
         if eff_forge == "github" and gh_client is not None:
             meta["github_comment"] = gh_client.upsert_pr_comment(mr_iid, cfg.review_marker, markdown)
