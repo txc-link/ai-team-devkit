@@ -188,6 +188,15 @@ class GitHubAppTests(unittest.TestCase):
         self.assertNotIn("workflows", manifest["recommended_permissions"])
         self.assertIn("workflows", manifest["explicitly_excluded"])
 
+    def test_parse_iso_epoch_public_api_and_compat_alias(self):
+        self.assertIs(github_app._parse_iso_epoch, github_app.parse_iso_epoch)
+        expected = dt.datetime(2026, 12, 20, 0, 0, tzinfo=dt.timezone.utc).timestamp()
+        self.assertEqual(github_app.parse_iso_epoch("2026-12-20T00:00:00Z"), expected)
+        self.assertEqual(github_app.parse_iso_epoch("2026-12-20T08:00:00+08:00"), expected)
+        self.assertEqual(github_app.parse_iso_epoch("2026-12-20T00:00:00"), expected)
+        self.assertEqual(github_app.parse_iso_epoch("not-a-timestamp"), 0.0)
+        self.assertEqual(github_app.parse_iso_epoch(""), 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

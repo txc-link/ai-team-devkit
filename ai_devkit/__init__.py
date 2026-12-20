@@ -1,7 +1,7 @@
 """ai-team-devkit: Reusable Dual-Forge Team AI Engineering Workflow Toolkit."""
 from __future__ import annotations
 
-__version__ = "2.2.1"
+__version__ = "2.2.2"
 
 from .config import DevKitConfig, load_config
 

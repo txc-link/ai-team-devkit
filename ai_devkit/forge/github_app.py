@@ -31,12 +31,17 @@ def _b64u(data: bytes) -> str:
     return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
-def _parse_iso_epoch(ts: str) -> float:
+def parse_iso_epoch(ts: str) -> float:
+    """Parse an ISO-8601 timestamp string into UTC epoch seconds (0.0 on invalid input)."""
     try:
         parsed = dt.datetime.fromisoformat(str(ts or "").replace("Z", "+00:00"))
         return (parsed if parsed.tzinfo else parsed.replace(tzinfo=dt.timezone.utc)).timestamp()
     except ValueError:
         return 0.0
+
+
+# Backward-compatible alias during Expand-Contract migration.
+_parse_iso_epoch = parse_iso_epoch
 
 
 def load_private_key_pem(raw: str = "", path: str = "") -> str:
@@ -140,7 +145,7 @@ def mint_installation_token(
         raise RuntimeError("GitHub App access_tokens response missing token")
     exp_str = str(resp.get("expires_at") or "")
     perms = resp.get("permissions") if isinstance(resp.get("permissions"), dict) else (eff_perms or {})
-    _TOKEN_CACHE[cache_key] = (tok, exp_str, _parse_iso_epoch(exp_str) or (time.time() + 3600), perms)
+    _TOKEN_CACHE[cache_key] = (tok, exp_str, parse_iso_epoch(exp_str) or (time.time() + 3600), perms)
     return {"token": tok, "expires_at": exp_str, "permissions": perms, "scope": eff_scope, "cached": False}
 
 

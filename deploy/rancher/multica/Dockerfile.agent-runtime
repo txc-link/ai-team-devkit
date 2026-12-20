@@ -1,9 +1,15 @@
 ARG BASE_NODE_IMAGE=node:22-bookworm
 FROM ${BASE_NODE_IMAGE}
 
-ARG AI_DEVKIT_VERSION=2.2.1
+ARG AI_DEVKIT_VERSION=2.2.2
+ARG PIP_INDEX_URL=""
 ARG AGENT_UID=1002
 ARG AGENT_GID=1002
+
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV AI_DEVKIT_VERSION=${AI_DEVKIT_VERSION}
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -13,12 +19,26 @@ RUN apt-get update && \
 # Install gh CLI, Magpie CLI, Multica daemon, Claude Code, Codex CLI, and Pi CLI in your build layer.
 # Copy the pre-built ai-team-devkit wheel matching AI_DEVKIT_VERSION into the build context:
 COPY ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl /tmp/
-RUN python3 -m pip install --no-cache-dir --break-system-packages \
+RUN set -euo pipefail && \
+    idx_args=() && \
+    if [ -n "${PIP_INDEX_URL}" ]; then idx_args=(--index-url "${PIP_INDEX_URL}"); fi && \
+    python3 -m pip install --no-cache-dir --break-system-packages "${idx_args[@]}" \
       "/tmp/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl" pytest pytest-asyncio pytest-xdist && \
+    python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']" && \
+    python3 -m ai_devkit ci radar-daemon --help >/dev/null && \
+    for p in /opt/hostedtoolcache/Python/3.*/x64; do \
+      if [ -x "${p}/bin/python3" ]; then \
+        LD_LIBRARY_PATH="${p}/lib" PIP_ROOT_USER_ACTION=ignore \
+          "${p}/bin/python3" -m pip install --no-cache-dir --no-deps \
+          "/tmp/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl" && \
+        LD_LIBRARY_PATH="${p}/lib" "${p}/bin/python3" -c \
+          "import os, ai_devkit; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']"; \
+      fi; \
+    done && \
     rm -f /tmp/ai_team_devkit-*.whl
 
-RUN groupadd -g "${AGENT_GID}" agent && \
-    useradd -m -u "${AGENT_UID}" -g "${AGENT_GID}" -s /bin/bash agent
+RUN (getent group "${AGENT_GID}" >/dev/null || groupadd -g "${AGENT_GID}" agent) && \
+    (id -u agent >/dev/null 2>&1 || useradd -m -u "${AGENT_UID}" -g "${AGENT_GID}" -s /bin/bash agent)
 
 USER agent
 WORKDIR /home/agent

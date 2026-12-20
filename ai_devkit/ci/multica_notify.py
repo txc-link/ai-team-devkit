@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any, Mapping
 import urllib.request
 
@@ -375,7 +376,15 @@ def reconcile_multica_board(
         pr_num = int(hit.group(2))
         checked += 1
         if pr_num not in pr_cache:
-            pr_cache[pr_num] = client.get_pull_request(pr_num)
+            try:
+                pr_cache[pr_num] = client.get_pull_request(pr_num)
+            except Exception as exc:
+                print(
+                    f"[radar-reconcile] WARN: {repo}#{pr_num} fetch failed ({type(exc).__name__})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                continue
         pr = pr_cache[pr_num]
         merged_at = pr.get("merged_at")
         state = str(pr.get("state") or "").lower()
