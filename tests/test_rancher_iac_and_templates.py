@@ -175,6 +175,66 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         ):
             self.assertIn(needle, agents_md)
 
+    def test_rancher_dockerfiles_have_valid_instructions_and_no_bare_heredoc(self):
+        valid_instructions = {
+            "ARG",
+            "FROM",
+            "USER",
+            "SHELL",
+            "ENV",
+            "RUN",
+            "COPY",
+            "ADD",
+            "WORKDIR",
+            "EXPOSE",
+            "ENTRYPOINT",
+            "CMD",
+            "LABEL",
+            "VOLUME",
+            "HEALTHCHECK",
+            "STOPSIGNAL",
+            "ONBUILD",
+        }
+        dockerfiles = sorted((REPO_ROOT / "deploy" / "rancher").rglob("Dockerfile*"))
+        self.assertGreaterEqual(len(dockerfiles), 2)
+        for df in dockerfiles:
+            raw_lines = df.read_text(encoding="utf-8").splitlines()
+            has_syntax_directive = any(
+                ln.strip().lower().startswith("# syntax=docker/dockerfile:1") for ln in raw_lines[:5]
+            )
+            logical_lines: list[tuple[int, str]] = []
+            buf = ""
+            start_lineno = 0
+            for lineno, line in enumerate(raw_lines, start=1):
+                stripped = line.strip()
+                if not buf:
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    start_lineno = lineno
+                    buf = stripped
+                else:
+                    if stripped.startswith("#"):
+                        continue
+                    buf = f"{buf} {stripped}"
+                if buf.endswith("\\"):
+                    buf = buf[:-1].rstrip()
+                else:
+                    logical_lines.append((start_lineno, buf))
+                    buf = ""
+            self.assertEqual(buf, "", f"{df}: dangling line continuation starting at line {start_lineno}")
+            for lineno, stmt in logical_lines:
+                kw = stmt.split(None, 1)[0]
+                self.assertIn(
+                    kw,
+                    valid_instructions,
+                    f"{df}:{lineno}: invalid Dockerfile instruction {kw!r} in {stmt[:80]!r}",
+                )
+                if kw == "RUN" and not has_syntax_directive:
+                    self.assertIsNone(
+                        re.search(r"<<-?\s*['\"]?[A-Za-z_]", stmt),
+                        f"{df}:{lineno}: bare heredoc in RUN without BuildKit syntax directive",
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()
