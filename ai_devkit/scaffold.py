@@ -246,6 +246,7 @@ def init_repository(
                 ("github_ci.yml.tmpl", ".github/workflows/ci.yml"),
                 ("github_merge_queue.yml.tmpl", ".github/workflows/pr-merge-queue-and-radar.yml"),
                 ("github_flywheel.yml.tmpl", ".github/workflows/scheduled-flywheel.yml"),
+                ("github_multica_triage_relay.yml.tmpl", ".github/workflows/multica-triage-relay.yml"),
             ):
                 tmpl = (TEMPLATES_DIR / src_name).read_text(encoding="utf-8")
                 rendered = tmpl.format(

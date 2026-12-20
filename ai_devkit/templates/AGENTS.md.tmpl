@@ -3,8 +3,12 @@
 ## Default Autopilot Protocol (T3 Code / Antigravity / Codex / Claude / Cursor / Multica)
 
 - **Zero-Manual-Step Execution**: On every coding, bugfix, feature, refactor, or delivery request, automatically follow [.agents/skills/ai-autopilot/SKILL.md](.agents/skills/ai-autopilot/SKILL.md) without requiring the user to invoke skill names, create branches, run gate commands, type Git trailers, or open MRs manually.
-- **Auto Mode A vs Mode B Routing**: Automatically decide and announce in 1 line whether to execute locally (**Mode A**: isolated branch/worktree -> implement -> mechanical gates + tests -> <=2-round `[AGENT_REPAIR]` -> trailer commit -> GitLab MR) or dispatch clean bounded `Tier-1`/`Tier-2` background/batch tasks to Multica (**Mode B**: `ai-devkit dispatch create ... --assign-sandbox`).
-- **Human-in-the-Loop Boundary**: Deliver a verified, conflict-free MR with Machine PoW; **never** auto-merge or push directly to `{default_branch}` unless explicitly instructed by the user.
+- **Three-Tier PR Cadence (Tier A / B / C)**:
+  - **Tier A (Reuse Open PR)**: If the current branch already has an open PR/MR, `commit + push` onto it; never open duplicate PRs for the same feature/milestone.
+  - **Tier B (Batch Micro-Edits)**: For exploratory tweaks or intermediate WIP, verify locally and commit on the branch (or push to a single `--draft` PR so heavy CI & AI review stay muted until `gh pr ready`), opening/marking Ready once a coherent slice (`<=350` net lines) is complete.
+  - **Tier C (Open PR Immediately)**: Independent bugfixes, accepted milestones, Tier-3 one-way doors, Mode B cloud dispatches, or explicit user PR requests open a Ready PR + `link_pull_request`.
+- **Auto Mode A vs Mode B Routing**: Automatically decide and announce in 1 line whether to execute locally (**Mode A**: isolated branch/worktree -> implement -> mechanical gates + tests -> <=2-round `[AGENT_REPAIR]` -> trailer commit -> GitHub PR / GitLab MR) or dispatch clean bounded `Tier-1`/`Tier-2` background/batch tasks to Multica (**Mode B**: `ai-devkit dispatch create ... --assign-sandbox`).
+- **Human-in-the-Loop Boundary**: Deliver a verified, conflict-free GitHub PR / GitLab MR with Machine PoW; **never** auto-merge or push directly to `{default_branch}` unless explicitly instructed by the user.
 
 ## Verification Commands (Run Before Every Commit / MR)
 
@@ -20,7 +24,7 @@ ai-devkit sync --dry-run
 - **Shared Repo Skills** (`.agents/skills/`, AAIF `SKILL.md` standard — run `ai-devkit sync` to mirror into ignored `.claude/skills/` and `.cursor/skills/`):
   - Autopilot & Mode A/B router: [.agents/skills/ai-autopilot/SKILL.md](.agents/skills/ai-autopilot/SKILL.md)
   - Verification baseline: [.agents/skills/verify-repo/SKILL.md](.agents/skills/verify-repo/SKILL.md)
-  - GitLab MR & PoW delivery: [.agents/skills/gitlab-mr-delivery/SKILL.md](.agents/skills/gitlab-mr-delivery/SKILL.md)
+  - GitLab MR / GitHub PR & PoW delivery: [.agents/skills/gitlab-mr-delivery/SKILL.md](.agents/skills/gitlab-mr-delivery/SKILL.md) · `github-pr-delivery` (when enabled)
   - Post-incident 5-layer RCA & gate evolution: [.agents/skills/incident-evolution/SKILL.md](.agents/skills/incident-evolution/SKILL.md)
 
 ## Three-Tier Operating Boundaries
@@ -32,7 +36,7 @@ ai-devkit sync --dry-run
 - Cap automated CI/gate self-repair loops at **2 attempts**; escalate to a human reviewer with diagnostics if still red.
 
 ### Ask First (Tier-3 One-Way Doors)
-- Database migrations, auth/OIDC/session contracts, `.gitlab-ci.yml`, and `tools/gates/` policy changes require human architectural review, 2–3 reverse self-check questions, and an explicit rollback plan.
+- Database migrations, auth/OIDC/session contracts, CI workflows (`.github/workflows/`, `.gitlab-ci.yml`), and `tools/gates/` policy changes require human architectural review, 2–3 reverse self-check questions, and an explicit rollback plan.
 
 ### Never
 - **Never** inflate shrink-only gate baselines (`tools/gates/baselines/*.json`) or disable/bypass gates to get green CI.

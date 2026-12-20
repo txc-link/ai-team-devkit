@@ -27,12 +27,16 @@ description: Always-on end-to-end engineering autopilot across T3 Code, Antigrav
    plus targeted unit/integration tests.
 3. On failure, follow `[AGENT_REPAIR]` hints for at most **2 automated rounds**; if still red, escalate to human with exact diagnostics. Never inflate baselines or bypass gates.
 
-## Step 4 — Trailer Commit, Dual-Forge Delivery & T3 Code Sync
+## Step 4 — Trailer Commit, Three-Tier PR Cadence & T3 Code Sync
+- **Three-Tier PR Cadence (deliver by semantic slice, not per session)**:
+  - **Tier A (Reuse Open PR)**: If the current branch already has an open PR/MR, `commit + push` directly onto it; never open duplicate PRs for the same feature or milestone.
+  - **Tier B (Batch Micro-Edits)**: For exploratory tweaks or intermediate WIP, verify locally and commit on the branch (or keep a single `gh pr create --draft` PR so heavy CI and AI review stay muted until `gh pr ready`), opening/marking Ready once a coherent slice (`<= 350` net lines) is complete.
+  - **Tier C (Open PR Immediately)**: Independent bugfixes, accepted milestones, Tier-3 one-way doors, Mode B cloud dispatches, or explicit user PR requests open a Ready PR + `link_pull_request`.
 - Commit with mandatory trailers:
   ```text
   AI-Author-Model: <claude|codex|gemini|human>
   Work-Item: <ID or ADHOC>
   ```
-- Push branch and open a GitHub PR (`gh pr create`) or GitLab MR (`glab mr create`) with Risk Tier, Machine Proof of Work, and (for Tier-3) Rollback Plan + 2–3 Reverse Self-Check Questions.
+- Push branch and open a GitHub PR (`gh pr create`; use `--draft` for WIP until `gh pr ready`) or GitLab MR (`glab mr create`) with Risk Tier, Machine Proof of Work, and (for Tier-3) Rollback Plan + 2–3 Reverse Self-Check Questions.
 - In T3 Code, immediately invoke `link_pull_request` after creating/pushing a PR/MR (and `watch_pull_request` when monitoring CI/reviews). Always query live forge API (`gh pr view` / `glab mr view`) before reporting merge status.
 - Never auto-merge unless explicitly instructed by the user.

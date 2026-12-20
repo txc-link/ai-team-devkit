@@ -1,7 +1,7 @@
 ARG RUNNER_VERSION=2.339.1
 FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
 
-ARG AI_DEVKIT_VERSION=2.2.0
+ARG AI_DEVKIT_VERSION=2.2.1
 ARG GITLEAKS_VERSION=8.24.2
 ARG GITLEAKS_SHA256=fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e
 ARG PIP_INDEX_URL=""
@@ -19,9 +19,10 @@ RUN apt-get update && \
       jq ripgrep curl ca-certificates git libexpat1 libstdc++6 zstd xz-utils && \
     rm -rf /var/lib/apt/lists/*
 
-# Pre-install gitleaks (provide local binary in build context or download during build).
+# Pre-install gitleaks and gh (provide local binaries in build context or download during build).
 COPY gitleaks /usr/local/bin/gitleaks
-RUN chmod +x /usr/local/bin/gitleaks && gitleaks version
+COPY gh /usr/local/bin/gh
+RUN chmod +x /usr/local/bin/gitleaks /usr/local/bin/gh && gitleaks version && gh --version
 
 # Pre-install offline Python toolcache archives (py311.tar.gz, py312.tar.gz) & Node 22.
 COPY py311.tar.gz py312.tar.gz /tmp/py-tc/
@@ -35,7 +36,7 @@ RUN set -euo pipefail && \
     done && \
     rm -rf /tmp/py-tc
 
-COPY node-22 /opt/hostedtoolcache/node/22.24.0
+COPY node-22.24.0 /opt/hostedtoolcache/node/22.24.0
 RUN touch /opt/hostedtoolcache/node/22.24.0/x64.complete
 
 COPY ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl /opt/ai-devkit-wheels/

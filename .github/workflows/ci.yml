@@ -92,7 +92,7 @@ jobs:
         run: python -m unittest discover -s tests -v
 
   pr-ai-review:
-    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true
     runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
     needs: [conflict-fast-fail, gates-and-tests]
     permissions:

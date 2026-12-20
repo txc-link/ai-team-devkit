@@ -115,6 +115,39 @@ review:
                 self.assertEqual(cli_main(["--repo", str(root), "gates", "--format", "agent"]), 0)
                 self.assertEqual(cli_main(["--repo", str(root), "onboard"]), 0)
 
+    def test_init_repository_github_scaffolds_relay_and_passes_gates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-b", "main")
+            _git(root, "config", "user.email", "dev@example.com")
+            _git(root, "config", "user.name", "Dev")
+
+            res = init_repository(
+                root,
+                project_name="gh-demo",
+                project_slug="acme/gh-demo",
+                work_item_prefix="GHD",
+                forge="github",
+                github_repo="acme/gh-demo",
+            )
+            self.assertTrue(res["ok"])
+            self.assertTrue((root / ".github" / "workflows" / "multica-triage-relay.yml").is_file())
+            agents_lines = (root / "AGENTS.md").read_text(encoding="utf-8").splitlines()
+            self.assertLessEqual(len(agents_lines), 120)
+
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "chore: init github devkit\n\nAI-Author-Model: gemini\nWork-Item: GHD-1")
+
+            cfg = load_config(root)
+            clean_env = {
+                k: v for k, v in os.environ.items() if not k.startswith(("GITHUB_", "GITLAB_", "CI_", "AI_DEVKIT_"))
+            }
+            with mock.patch.dict(os.environ, clean_env, clear=True):
+                report = run_gates(cfg)
+                self.assertTrue(report["ok"], report)
+                ssot = check_repo_ssot(cfg)
+                self.assertTrue(all(item["status"] == "PASS" for item in ssot), ssot)
+
 
 if __name__ == "__main__":
     unittest.main()
