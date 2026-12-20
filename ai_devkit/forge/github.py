@@ -5,7 +5,7 @@ import io
 import json
 import re
 import subprocess
-from typing import Any
+from typing import Any, Callable
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -227,10 +227,17 @@ def _aggregate_check_runs(
 class GitHubClient:
     """Thin stdlib-only GitHub REST + GraphQL client with `gh` CLI fallback."""
 
-    def __init__(self, repo: str, token: str = "", api_url: str = DEFAULT_GITHUB_API):
+    def __init__(
+        self,
+        repo: str,
+        token: str = "",
+        api_url: str = DEFAULT_GITHUB_API,
+        token_provider: Callable[[], str] | None = None,
+    ):
         self.repo = repo.strip().strip("/")
         self.token = token.strip()
         self.api_url = api_url.rstrip("/")
+        self._token_provider = token_provider
         self._opener = _build_opener()
         self._role_cache: dict[str, dict[str, Any]] = {}
 
@@ -272,26 +279,45 @@ class GitHubClient:
             raise RuntimeError(f"gh api {method} {rel} failed: {(proc.stderr or proc.stdout).strip()[:300]}")
         return proc.stdout
 
+    def _open_with_refresh(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> bytes:
+        for attempt in range(2):
+            try:
+                with self._opener.open(make_req(), timeout=timeout) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code == 401 and attempt == 0 and self._token_provider is not None:
+                    self.token = self._token_provider().strip()
+                    continue
+                raise
+        raise RuntimeError("GitHub request retry exhausted")
+
     def req(
         self, method: str, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None
     ) -> Any:
         if self.token:
             url = self._build_url(path, params)
             data = json.dumps(body).encode("utf-8") if body is not None else None
-            hdrs = self._headers(content_type="application/json" if body is not None else "")
-            request = urllib.request.Request(url, data=data, method=method, headers=hdrs)
-            with self._opener.open(request, timeout=25) as resp:
-                raw = resp.read().decode("utf-8", errors="replace")
-                return json.loads(raw) if raw.strip() else {}
+            raw_bytes = self._open_with_refresh(
+                lambda: urllib.request.Request(
+                    url,
+                    data=data,
+                    method=method,
+                    headers=self._headers(content_type="application/json" if body is not None else ""),
+                ),
+                timeout=25,
+            )
+            raw = raw_bytes.decode("utf-8", errors="replace")
+            return json.loads(raw) if raw.strip() else {}
         out = self._gh_api(method, path, body=body, params=params)
         return json.loads(out) if out.strip() else {}
 
     def req_bytes(self, path_or_url: str, *, accept: str = "application/vnd.github+json") -> bytes:
         if self.token:
             url = self._build_url(path_or_url)
-            request = urllib.request.Request(url, method="GET", headers=self._headers(accept=accept))
-            with self._opener.open(request, timeout=30) as resp:
-                return resp.read()
+            return self._open_with_refresh(
+                lambda: urllib.request.Request(url, method="GET", headers=self._headers(accept=accept)),
+                timeout=30,
+            )
         rel = path_or_url
         if rel.startswith(self.api_url):
             rel = rel[len(self.api_url) :].lstrip("/")
