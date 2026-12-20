@@ -8,6 +8,7 @@ import urllib.request
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient
+from ..telemetry import backfill_review_scores
 from .entropy_gc import summarize_debt_inventory
 from .review_feedback import collect_ai_review_feedback, collect_ai_review_feedback_github
 
@@ -50,12 +51,17 @@ def build_weekly_digest(
     days: int = 7,
     forge: str = "auto",
     env: Mapping[str, str] | None = None,
+    sync_telemetry: bool = True,
 ) -> dict[str, Any]:
     eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=env)
     merged_mrs = 0
     pipeline_total = 0
     pipeline_success = 0
-    kpi3: dict[str, Any] = {"adoption_rate_pct": None, "tp": 0, "fp": 0, "pending": 0, "total_inline_p1": 0}
+    kpi3: dict[str, Any] = {
+        "adoption_rate_pct": None, "fpr_pct": None, "fpr_alert": False,
+        "tp": 0, "fp": 0, "pending": 0, "total_inline_p1": 0, "fp_hotspots": [], "items": [],
+    }
+    telemetry_repo = cfg.github_repo or cfg.project_name
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
 
     if eff_forge == "github":
@@ -102,6 +108,7 @@ def build_weekly_digest(
     debt = summarize_debt_inventory(cfg)
     incidents = count_ledger_incidents(cfg, days=days)
     pass_rate = round(pipeline_success / pipeline_total, 4) if pipeline_total else None
+    telemetry_scores = backfill_review_scores(cfg, kpi3, repo=telemetry_repo, env=env) if sync_telemetry else {"enabled": False, "attempted": 0, "sent": 0, "failed": 0}
 
     return {
         "project": cfg.project_name,
@@ -113,11 +120,17 @@ def build_weekly_digest(
             "ci_pipeline_total": pipeline_total,
             "ci_pipeline_pass_rate": pass_rate,
             "ai_review_adoption_rate_pct": kpi3.get("adoption_rate_pct"),
+            "ai_review_fpr_pct": kpi3.get("fpr_pct"),
+            "ai_review_fpr_alert": bool(kpi3.get("fpr_alert")),
+            "ai_review_tp": int(kpi3.get("tp") or 0),
+            "ai_review_fp": int(kpi3.get("fp") or 0),
+            "ai_review_pending": int(kpi3.get("pending") or 0),
             "escaped_incidents_recent": incidents["recent_entries"],
             "evolution_ledger_total": incidents["total_entries"],
             "remaining_debt_classes": len(debt),
         },
         "review_feedback": kpi3,
+        "telemetry_scores": telemetry_scores,
         "debt_inventory": debt,
     }
 
@@ -126,6 +139,8 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
     k = digest["kpis"]
     rate = f"{k['ci_pipeline_pass_rate'] * 100:.1f}%" if k["ci_pipeline_pass_rate"] is not None else "N/A (offline)"
     adopt = f"{k['ai_review_adoption_rate_pct']:.1f}%" if k.get("ai_review_adoption_rate_pct") is not None else "N/A"
+    fpr = f"{k['ai_review_fpr_pct']:.1f}%" if k.get("ai_review_fpr_pct") is not None else "N/A"
+    fpr_badge = " 🚨 超过 15% 红线" if k.get("ai_review_fpr_alert") else ""
     lines = [
         f"# AI 工程效能北极星周报 — `{digest['project']}`（近 {digest['window_days']} 天）",
         "",
@@ -134,10 +149,16 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
         f"| 已合并 PR/MR 数 | **{k['merged_mrs']}** |",
         f"| CI 流水线一次通过率 | **{rate}** ({k['ci_pipeline_total']} 次) |",
         f"| AI 评审有效采纳率（KPI #3） | **{adopt}** |",
+        f"| AI 评审误报率 FPR（Tricorder <=15%） | **{fpr}**{fpr_badge} (TP={k.get('ai_review_tp', 0)} / FP={k.get('ai_review_fp', 0)} / Pending={k.get('ai_review_pending', 0)}) |",
         f"| 近 {digest['window_days']} 天新增逃逸故障 | **{k['escaped_incidents_recent']}** |",
         f"| 演进账本沉淀规则总数 | **{k['evolution_ledger_total']}** |",
         f"| 剩余基线债务类别 | **{k['remaining_debt_classes']}** |",
     ]
+    hotspots = (digest.get("review_feedback") or {}).get("fp_hotspots") or []
+    if hotspots:
+        lines += ["", "## AI 评审误报热点文件"]
+        for hs in hotspots:
+            lines.append(f"- `{hs['file']}`：FP={hs['fp_count']}")
     if digest["debt_inventory"]:
         lines += ["", "## 下周 Entropy GC 推荐单债务目标"]
         for item in digest["debt_inventory"]:
