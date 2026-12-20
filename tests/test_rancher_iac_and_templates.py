@@ -99,6 +99,8 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         self.assertEqual(relay_rendered, relay_wf)
         self.assertIn("permissions:\n  contents: read", relay_wf)
         self.assertIn("MULTICA_TRIAGE_WEBHOOK_URL", relay_wf)
+        self.assertIn("github.event.workflow_run.event == 'push'", relay_wf)
+        self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", relay_wf)
         self.assertIn("%{http_code}", relay_wf)
         for run_block in re.findall(r"run:\s*\|?\n((?:[ ]{10,}.*\n)+)", relay_wf):
             self.assertNotIn("${{ github.event.", run_block)
