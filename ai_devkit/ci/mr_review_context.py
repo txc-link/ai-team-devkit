@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 import urllib.request
 
 from ..config import DevKitConfig
@@ -21,6 +21,8 @@ LARGE_CONTEXT_MODEL_HINTS = (
     "deepseek-flash",
     "deepseek-chat",
     "deepseek-reasoner",
+    "glm-5",
+    "glm-4",
     "gemini",
     "claude",
     "gpt-5",
@@ -34,6 +36,25 @@ DEFAULT_SOURCE_CONTEXT_RADIUS = 30
 DEFAULT_SOURCE_CONTEXT_MAX_CHARS = 8_000
 FULL_FILE_DIRECT_MAX_CHARS = 12_000
 MAX_DYNAMIC_FILE_CONTEXT_CHARS = 18_000
+
+
+def chat_completions_endpoint(base_url: str) -> str:
+    """Build an OpenAI-compatible chat completions URL (supports `/v1`, `/api/paas/v4`, bare host)."""
+    base = str(base_url or "").rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    if re.search(r"/v\d+$", base):
+        return f"{base}/chat/completions"
+    return f"{base}/v1/chat/completions"
+
+
+def build_reviewer_extra_payload(model: str, env: Mapping[str, str] | None = None) -> dict[str, Any]:
+    """Return optional provider-specific payload flags (e.g. opt-in GLM thinking disable)."""
+    src = env if env is not None else os.environ
+    low = str(model or "").lower()
+    if "glm" in low and str(src.get("AI_REVIEW_DISABLE_THINKING") or "").strip().lower() in ("1", "true", "yes"):
+        return {"thinking": {"type": "disabled"}}
+    return {}
 
 
 def resolve_review_budgets(model: str) -> tuple[int, int]:
@@ -153,8 +174,7 @@ def triage_large_mr_files(
         'Respond strictly in JSON: {"focus_files": ["path1", ...], "cross_file_risks": ["简短中文跨文件抽查建议"]}.'
     )
     user_prompt = f"Risk tier: {tier}\nTotal reviewable files: {len(inventory)}\n\nFull inventory:\n{inv_text}"
-    base = base_url.rstrip("/")
-    endpoint = f"{base}/chat/completions" if base.endswith("/v1") else f"{base}/v1/chat/completions"
+    endpoint = chat_completions_endpoint(base_url)
     payload = {
         "model": model,
         "temperature": 0.0,
@@ -163,6 +183,7 @@ def triage_large_mr_files(
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
         ],
+        **build_reviewer_extra_payload(model),
     }
     try:
         req = urllib.request.Request(

@@ -15,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 from typing import Any, Mapping
 import urllib.request
 
@@ -22,7 +23,9 @@ from ..config import DevKitConfig
 from ..forge.github import GitHubClient
 from ..tier_policy import classify_files_tier
 from .mr_review_context import (
+    build_reviewer_extra_payload,
     build_stage1_risk_inventory,
+    chat_completions_endpoint,
     match_domain_contracts,
     pack_review_chunks,
     resolve_review_budgets,
@@ -49,6 +52,42 @@ def classify_tier(cfg: DevKitConfig, files: list[str]) -> str:
     return classify_files_tier(files, cfg)
 
 
+def _parse_override_map(raw: str) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for pair in str(raw or "").split(","):
+        if "=" not in pair:
+            continue
+        k, _, v = pair.partition("=")
+        k_s, v_s = k.strip().lower(), v.strip().lower()
+        if k_s and v_s:
+            out[k_s] = v_s
+    return out
+
+
+def normalize_model_family(name: str, overrides: Mapping[str, str] | None = None) -> str:
+    """Normalize a model/harness identifier to a canonical vendor family string."""
+    low = str(name or "").strip().lower()
+    if not low:
+        return "unknown"
+    if overrides:
+        for key, val in overrides.items():
+            kl = str(key or "").strip().lower()
+            vl = str(val or "").strip().lower()
+            if kl and vl and (low == kl or kl in low):
+                return normalize_model_family(vl, None)
+    if any(k in low for k in ("deepseek",)):
+        return "deepseek"
+    if any(k in low for k in ("glm", "bigmodel", "zhipu")):
+        return "zhipu"
+    if any(k in low for k in ("gpt", "codex", "openai", "o1", "o3")):
+        return "openai"
+    if "claude" in low or "anthropic" in low:
+        return "claude"
+    if "gemini" in low or "google" in low:
+        return "gemini"
+    return low.split("-", 1)[0]
+
+
 def select_heterogeneous_model(
     author_model: str,
     *,
@@ -60,14 +99,95 @@ def select_heterogeneous_model(
     src = env if env is not None else os.environ
     prim = primary_model or src.get("AI_REVIEW_MODEL") or src.get("AI_REVIEW_PRIMARY_MODEL") or "gpt-4.1"
     sec = secondary_model or src.get("AI_REVIEW_ALT_MODEL") or src.get("AI_REVIEW_SECONDARY_MODEL") or "claude-sonnet-4"
-    author_low = (author_model or "").lower()
-    if any(k in author_low for k in ("gpt", "codex", "openai", "o1", "o3")) and any(k in prim.lower() for k in ("gpt", "o1", "o3")):
-        return sec
-    if "claude" in author_low and "claude" in prim.lower():
-        return sec
-    if "gemini" in author_low and "gemini" in prim.lower():
+    overrides = _parse_override_map(src.get("AI_REVIEW_AUTHOR_FAMILY_OVERRIDES", ""))
+    author_fam = normalize_model_family(author_model, overrides)
+    prim_fam = normalize_model_family(prim)
+    if author_fam != "unknown" and author_fam == prim_fam:
         return sec
     return prim
+
+
+def select_reviewer_backend(
+    cfg: DevKitConfig,
+    author_model: str,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str, str, str]:
+    """Return `(api_base, api_key, model, family_note)` switching full alt credentials cross-family."""
+    src = env if env is not None else os.environ
+    prim_base = str(src.get("AI_REVIEW_API_BASE") or "").strip().rstrip("/")
+    prim_key = str(src.get("AI_REVIEW_API_KEY") or "").strip()
+    prim_model = str(src.get("AI_REVIEW_MODEL") or src.get("AI_REVIEW_PRIMARY_MODEL") or "deepseek-chat").strip()
+
+    alt_base = str(src.get("AI_REVIEW_ALT_API_BASE") or "").strip().rstrip("/")
+    alt_key = str(src.get("AI_REVIEW_ALT_API_KEY") or "").strip()
+    alt_model = str(src.get("AI_REVIEW_ALT_MODEL") or src.get("AI_REVIEW_SECONDARY_MODEL") or "").strip()
+
+    overrides: dict[str, str] = {
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in (getattr(cfg, "review_author_family_overrides", None) or {}).items()
+    }
+    overrides.update(_parse_override_map(src.get("AI_REVIEW_AUTHOR_FAMILY_OVERRIDES", "")))
+    author_fam = normalize_model_family(author_model, overrides)
+    prim_fam = normalize_model_family(f"{prim_base} {prim_model}")
+
+    if author_fam != "unknown" and author_fam == prim_fam:
+        if alt_base and alt_key and alt_model:
+            return alt_base, alt_key, alt_model, f"heterogeneous ({author_model} -> {alt_model})"
+        return (
+            prim_base,
+            prim_key,
+            prim_model,
+            f"same-family fallback ({author_model} -> {prim_model}; configure AI_REVIEW_ALT_* for strict cross-family)",
+        )
+    return prim_base, prim_key, prim_model, f"heterogeneous ({author_model} -> {prim_model})"
+
+
+def _normalize_p1_finding(item: dict[str, Any]) -> dict[str, Any]:
+    out = dict(item)
+    title = str(out.get("title") or "").strip()
+    reason = str(out.get("reason") or "").strip()
+    issue = str(out.get("issue") or "").strip()
+    if not issue:
+        issue = " — ".join(p for p in (title, reason) if p)
+    if not title and issue:
+        title = issue[:80]
+    if not reason and issue:
+        reason = issue
+    out["issue"] = issue
+    out["title"] = title
+    out["reason"] = reason
+    return out
+
+
+def _sync_github_pr_review_labels(
+    gh_client: GitHubClient,
+    pr_num: int | str,
+    tier: str,
+    p1_findings: list[dict[str, Any]],
+    status: str,
+) -> dict[str, Any]:
+    """Keep `tier:*` and `ai:fix-review` labels aligned with review output (respecting `ai:fixing`)."""
+    try:
+        pr = gh_client.get_pull_request(pr_num)
+        cur = [str(lb.get("name") or "") for lb in (pr.get("labels") or []) if isinstance(lb, dict)]
+        want_tier = f"tier:{tier.split('-', 1)[1]}" if "-" in tier else tier.lower()
+        nxt = [lb for lb in cur if lb.lower() not in ("tier:1", "tier:2", "tier:3")]
+        if want_tier in ("tier:1", "tier:2", "tier:3"):
+            nxt.append(want_tier)
+        low = {lb.lower() for lb in nxt}
+        if p1_findings:
+            if "ai:fixing" not in low and "ai:fix-review" not in low:
+                nxt.append("ai:fix-review")
+        elif status == "completed" and "ai:fix-review" in low:
+            nxt = [lb for lb in nxt if lb.lower() != "ai:fix-review"]
+        if [x.lower() for x in nxt] != [x.lower() for x in cur]:
+            gh_client.req("PUT", f"repos/{gh_client.repo}/issues/{pr_num}/labels", {"labels": nxt})
+            return {"updated": True, "labels": nxt}
+        return {"updated": False, "labels": cur}
+    except Exception as exc:
+        print(f"[mr_review] WARN: failed to sync GitHub PR #{pr_num} labels: {exc}", file=sys.stderr)
+        return {"updated": False, "error": str(exc)}
 
 
 def group_changes(numstat_lines: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
@@ -152,8 +272,11 @@ def call_openai_compatible_reviewer(
         '"tier3_questions": ["..."]}。'
         f"当前风险等级：{tier}。{domain_block}\n\nDiff 与源码上下文：\n{diff_chunk}"
     )
-    base = api_base.rstrip("/")
-    endpoint = f"{base}/chat/completions"
+    endpoint = chat_completions_endpoint(api_base)
+    try:
+        timeout_s = max(15, int(os.environ.get("AI_REVIEW_TIMEOUT_SECONDS") or 90))
+    except ValueError:
+        timeout_s = 90
     payload = {
         "model": model,
         "temperature": 0.1,
@@ -162,6 +285,7 @@ def call_openai_compatible_reviewer(
             {"role": "system", "content": "Output valid JSON only with keys p1_findings and tier3_questions."},
             {"role": "user", "content": prompt},
         ],
+        **build_reviewer_extra_payload(model),
     }
     req = urllib.request.Request(
         endpoint,
@@ -169,12 +293,20 @@ def call_openai_compatible_reviewer(
         method="POST",
         headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
     )
-    with urllib.request.urlopen(req, timeout=60) as resp:
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     content = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "{}")
     try:
         parsed = json.loads(content)
-        return parsed if isinstance(parsed, dict) else {"p1_findings": [], "tier3_questions": []}
+        if not isinstance(parsed, dict):
+            return {"p1_findings": [], "tier3_questions": []}
+        findings = [
+            _normalize_p1_finding(item)
+            for item in (parsed.get("p1_findings") or [])
+            if isinstance(item, dict)
+        ]
+        parsed["p1_findings"] = findings
+        return parsed
     except json.JSONDecodeError:
         return {"p1_findings": [], "tier3_questions": []}
 
@@ -230,9 +362,11 @@ def render_review_cockpit(
         lines.append("- Zero P1 blockers reported（未发现可证明的 P1 阻断级缺陷）。")
     else:
         for item in p1_findings[: cfg.max_inline_p1]:
+            desc = str(item.get("issue") or item.get("reason") or "").strip()
+            title = str(item.get("title") or "高危缺陷").strip()
+            detail = desc if (not title or desc.startswith(title)) else (f"**{title}**：{desc}" if desc else f"**{title}**")
             lines.append(
-                f"- **[P1]** `{item.get('file', '?')}:{item.get('line', '?')}` — **{item.get('title', '高危缺陷')}**："
-                f"{item.get('reason', '')}（修复建议：{item.get('fix', '')}）"
+                f"- **[P1]** `{item.get('file', '?')}:{item.get('line', '?')}` — {detail}（修复建议：{item.get('fix', '')}）"
             )
     if cross_file_risks:
         lines += ["", "### Stage-1 跨文件抽查提示"]
@@ -318,22 +452,26 @@ def run_mr_review(
     resolved_base = base_ref or src.get("CI_MERGE_REQUEST_DIFF_BASE_SHA") or src.get("GITHUB_PR_BASE_SHA") or f"origin/{cfg.default_branch}"
     numstat = _git(cfg.repo_root, "diff", "--numstat", f"{resolved_base}...HEAD")
     raw_diff = _git(cfg.repo_root, "diff", f"{resolved_base}...HEAD")
-    head_msg = _git(cfg.repo_root, "log", "-n", "1", "--format=%B", "HEAD")
+    log_txt = _git(cfg.repo_root, "log", "-n", "10", "--format=%B", f"{resolved_base}..HEAD")
+    if not log_txt.strip():
+        log_txt = _git(cfg.repo_root, "log", "-n", "1", "--format=%B", "HEAD")
+    pr_body = str(src.get("GITHUB_PR_BODY") or src.get("CI_MERGE_REQUEST_DESCRIPTION") or "")
+    combined_meta = f"{log_txt}\n{pr_body}"
     commit_sha = _git(cfg.repo_root, "rev-parse", "HEAD").strip()
     patch_id = compute_patch_id(cfg.repo_root, resolved_base) if commit_sha else ""
 
-    m_model = TRAILER_MODEL_RE.search(head_msg)
-    m_work = TRAILER_WORK_RE.search(head_msg)
+    m_model = TRAILER_MODEL_RE.search(combined_meta)
+    m_work = TRAILER_WORK_RE.search(combined_meta)
     author_model = m_model.group(1) if m_model else "unknown"
     work_item = m_work.group(1) if m_work else "ADHOC"
 
     logic, mechanical, area_counts = group_changes(numstat.splitlines())
     all_files = [x["path"] for x in logic + mechanical]
     tier = classify_tier(cfg, all_files)
-    reviewer_model = select_heterogeneous_model(author_model, env=src)
-
-    api_base = src.get("AI_REVIEW_API_BASE", "").strip()
-    api_key = src.get("AI_REVIEW_API_KEY", "").strip()
+    api_base, api_key, reviewer_model, family_note = select_reviewer_backend(cfg, author_model, env=src)
+    alt_base = str(src.get("AI_REVIEW_ALT_API_BASE") or "").strip().rstrip("/")
+    alt_key = str(src.get("AI_REVIEW_ALT_API_KEY") or "").strip()
+    alt_model = str(src.get("AI_REVIEW_ALT_MODEL") or src.get("AI_REVIEW_SECONDARY_MODEL") or "").strip()
     p1_findings: list[dict[str, Any]] = []
     tier3_questions: list[str] = []
     cross_file_risks: list[str] = []
@@ -379,16 +517,34 @@ def run_mr_review(
             weight_fn=lambda p: 2 if _file_priority(cfg, p) <= 1 else 1,
         )
         domain_prompts = match_domain_contracts(cfg, all_files)
+        can_failover = bool(alt_base and alt_key and alt_model and (alt_base, alt_model) != (api_base, reviewer_model))
+        used_failover = False
         for chunk in packed:
             try:
                 res = call_openai_compatible_reviewer(
                     api_base=api_base, api_key=api_key, model=reviewer_model,
                     diff_chunk=chunk["diff"], tier=tier, domain_prompts=domain_prompts,
                 )
-                p1_findings.extend(x for x in (res.get("p1_findings") or []) if isinstance(x, dict))
+                p1_findings.extend(_normalize_p1_finding(x) for x in (res.get("p1_findings") or []) if isinstance(x, dict))
                 tier3_questions.extend(str(q) for q in (res.get("tier3_questions") or []) if str(q).strip())
-            except Exception:
+            except Exception as exc:
+                print(f"[mr_review] WARN: reviewer chunk {chunk.get('index', '?')} failed on {reviewer_model}: {exc}", file=sys.stderr)
+                if can_failover:
+                    try:
+                        res = call_openai_compatible_reviewer(
+                            api_base=alt_base, api_key=alt_key, model=alt_model,
+                            diff_chunk=chunk["diff"], tier=tier, domain_prompts=domain_prompts,
+                        )
+                        p1_findings.extend(_normalize_p1_finding(x) for x in (res.get("p1_findings") or []) if isinstance(x, dict))
+                        tier3_questions.extend(str(q) for q in (res.get("tier3_questions") or []) if str(q).strip())
+                        used_failover = True
+                        continue
+                    except Exception as exc2:
+                        print(f"[mr_review] WARN: alt failover chunk {chunk.get('index', '?')} failed on {alt_model}: {exc2}", file=sys.stderr)
                 status = "partial_llm_error"
+        if used_failover:
+            reviewer_model = alt_model
+            family_note = f"alt-failover ({author_model} -> {alt_model})"
         coverage = f"{len(packed)} chunk(s), {len(omitted)} omitted"
 
     markdown = render_review_cockpit(
@@ -399,7 +555,7 @@ def run_mr_review(
     )
     meta: dict[str, Any] = {
         "forge": eff_forge, "tier": tier, "work_item": work_item, "author_model": author_model,
-        "reviewer_model": reviewer_model, "commit_sha": commit_sha, "patch_id": patch_id,
+        "reviewer_model": reviewer_model, "family_note": family_note, "commit_sha": commit_sha, "patch_id": patch_id,
         "p1_count": len(p1_findings), "status": status, "coverage": coverage, "reused": reused is not None,
     }
     if write_artifact:
@@ -411,6 +567,7 @@ def run_mr_review(
                 meta["inline_posted"] = gh_client.post_inline_p1_comments(
                     mr_iid, commit_sha, p1_findings, marker_prefix="ai-devkit-inline", max_inline=cfg.max_inline_p1
                 )
+            meta["label_sync"] = _sync_github_pr_review_labels(gh_client, mr_iid, tier, p1_findings, status)
         elif eff_forge == "gitlab":
             meta["gitlab_note"] = upsert_gitlab_mr_note(cfg, mr_iid, markdown, env=src)
     return markdown, meta

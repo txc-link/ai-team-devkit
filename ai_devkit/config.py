@@ -115,6 +115,26 @@ def _parse_scalar(raw: str) -> Any:
     return val
 
 
+def _split_yaml_key_val(txt: str) -> tuple[str, str] | None:
+    in_single = False
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(txt):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == "'" and not in_double:
+            in_single = not in_single
+        elif ch == '"' and not in_single:
+            in_double = not in_double
+        elif ch == ":" and not in_single and not in_double:
+            return txt[:idx].strip().strip("'\""), txt[idx + 1 :].strip()
+    return None
+
+
 def parse_simple_yaml(text: str) -> dict[str, Any]:
     """Parse standard config YAML (nested dicts, lists of scalars/dicts, inline JSON arrays) with stdlib only."""
     cleaned_lines: list[tuple[int, str]] = []
@@ -142,11 +162,10 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
                     child, index = _parse_block(index + 1, ind + 1)
                     items.append(child)
                     continue
-                if ":" in rest and not rest.startswith(('"', "'", "[", "{")):
-                    key, _, vraw = rest.partition(":")
+                kv = _split_yaml_key_val(rest) if not rest.startswith(("[", "{")) else None
+                if kv is not None:
+                    key_s, vraw_s = kv
                     entry: dict[str, Any] = {}
-                    vraw_s = vraw.strip()
-                    key_s = key.strip().strip("'\"")
                     if vraw_s:
                         entry[key_s] = _parse_scalar(vraw_s)
                         index += 1
@@ -159,11 +178,10 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
                             index += 1
                     while index < len(cleaned_lines) and cleaned_lines[index][0] > ind:
                         sub_ind, sub_txt = cleaned_lines[index]
-                        if sub_txt.startswith("- ") or ":" not in sub_txt:
+                        sub_kv = _split_yaml_key_val(sub_txt) if not sub_txt.startswith("- ") else None
+                        if sub_kv is None:
                             break
-                        sk, _, sv = sub_txt.partition(":")
-                        sk_s = sk.strip().strip("'\"")
-                        sv_s = sv.strip()
+                        sk_s, sv_s = sub_kv
                         if sv_s:
                             entry[sk_s] = _parse_scalar(sv_s)
                             index += 1
@@ -187,11 +205,10 @@ def parse_simple_yaml(text: str) -> dict[str, Any]:
                 break
             if ind > first_indent:
                 break
-            if txt.startswith("- ") or ":" not in txt:
+            kv = _split_yaml_key_val(txt) if not txt.startswith("- ") else None
+            if kv is None:
                 break
-            key, _, vraw = txt.partition(":")
-            key_s = key.strip().strip("'\"")
-            vraw_s = vraw.strip()
+            key_s, vraw_s = kv
             if vraw_s:
                 mapping[key_s] = _parse_scalar(vraw_s)
                 index += 1
@@ -318,6 +335,9 @@ class DevKitConfig:
     review_artifact_path: str = "artifacts/mr-review.json"
     review_fix_agent: str = ""
     review_domain_contracts: list[dict[str, Any]] = field(default_factory=list)
+    review_author_family_overrides: dict[str, str] = field(default_factory=dict)
+    review_bot_routing: dict[str, str] = field(default_factory=dict)
+    mq_require_ai_zero_p1_tiers: tuple[str, ...] = ("Tier-1",)
     large_mr_logic_lines: int = 600
     large_mr_logic_files: int = 12
     chunk_char_limit: int = 18000
@@ -525,6 +545,22 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         review_artifact_path=str(rv.get("artifact_path") or "artifacts/mr-review.json").strip(),
         review_fix_agent=str(rv.get("fix_agent") or "").strip(),
         review_domain_contracts=_list_of_dicts(rv.get("domain_contracts")),
+        review_author_family_overrides={
+            str(k).strip().lower(): str(v).strip().lower()
+            for k, v in (rv.get("author_family_overrides") if isinstance(rv.get("author_family_overrides"), dict) else {}).items()
+            if str(k).strip() and str(v).strip()
+        },
+        review_bot_routing={
+            str(k).strip().lower(): str(v).strip()
+            for k, v in (rv.get("bot_routing") if isinstance(rv.get("bot_routing"), dict) else {}).items()
+            if str(k).strip() and str(v).strip()
+        },
+        mq_require_ai_zero_p1_tiers=_tup(
+            rt.get("mq_require_ai_zero_p1_tiers")
+            if rt.get("mq_require_ai_zero_p1_tiers") is not None
+            else rv.get("mq_require_ai_zero_p1_tiers"),
+            ("Tier-1",),
+        ),
         large_mr_logic_lines=int(rv.get("large_mr_logic_lines") or 600),
         large_mr_logic_files=int(rv.get("large_mr_logic_files") or 12),
         chunk_char_limit=int(rv.get("chunk_char_limit") or 18000),
