@@ -117,8 +117,8 @@ def _intersect_numstat_excluding_main(base_lines: list[str], main_lines: list[st
 def check_ai_diff_budget(
     numstat_lines: list[str],
     *,
-    max_files: int,
-    max_lines: int,
+    max_files: int = 8,
+    max_lines: int = 350,
     extra_prefixes: tuple[str, ...] = (),
     extra_suffixes: tuple[str, ...] = (),
 ) -> list[str]:

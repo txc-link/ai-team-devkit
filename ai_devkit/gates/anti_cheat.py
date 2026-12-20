@@ -8,7 +8,7 @@ import re
 import subprocess
 from typing import Any
 
-from ..config import DevKitConfig
+from ..config import CONFIG_FILENAMES, DevKitConfig
 from ..forge.env import is_github_pr_env, resolve_github_pr_payload
 from ..loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_bypass
 
@@ -255,7 +255,8 @@ def check(
         if not rel.lower().endswith(SOURCE_SUFFIXES):
             continue
         txt = fp.read_text(encoding="utf-8", errors="ignore")
-        for marker in bypass_markers:
+        active_markers = FORBIDDEN_BYPASS_MARKERS if rel in CONFIG_FILENAMES else bypass_markers
+        for marker in active_markers:
             if marker in txt:
                 failures.append(f"forbidden gate-bypass marker {marker!r} in {rel}")
         if _is_ci_workflow_file(rel) and CI_ALLOW_DEV_VERSION_RE.search(txt):

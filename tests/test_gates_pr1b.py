@@ -275,6 +275,33 @@ class GatesPr1bTests(unittest.TestCase):
                 self.assertFalse(ok_ci)
                 self.assertIn("forbidden inside CI", msg_ci)
 
+    def test_anti_cheat_skips_self_match_for_extra_bypass_markers_in_config(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _git(root, "init", "-b", "main")
+            _git(root, "config", "user.email", "t@example.com")
+            _git(root, "config", "user.name", "T")
+            init_repository(root, project_name="demo")
+            _git(root, "add", "-A")
+            _git(root, "commit", "-m", "init\n\nAI-Author-Model: gemini\nWork-Item: D-1")
+            cfg_file = root / ".ai-devkit.yml"
+            cfg_file.write_text(
+                cfg_file.read_text(encoding="utf-8") + '  extra_bypass_markers: ["CUSTOM_SKIP_GATES=1"]\n',
+                encoding="utf-8",
+            )
+            _git(root, "add", ".ai-devkit.yml")
+            cfg = load_config(root)
+            ok_cfg, msg_cfg = anti_cheat.check(cfg, base_ref="HEAD", branch="feat/x")
+            self.assertTrue(ok_cfg, msg_cfg)
+
+            bad_py = root / "app.py"
+            bad_py.write_text("FLAG = 'CUSTOM_SKIP_GATES=1'\n", encoding="utf-8")
+            _git(root, "add", "app.py")
+            ok_py, msg_py = anti_cheat.check(cfg, base_ref="HEAD", branch="feat/x")
+            self.assertFalse(ok_py)
+            self.assertIn("CUSTOM_SKIP_GATES=1", msg_py)
+            self.assertIn("app.py", msg_py)
+
     def test_mr_hygiene_extra_templates_and_custom_non_business_prefix(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -293,6 +320,7 @@ class GatesPr1bTests(unittest.TestCase):
                 ),
                 [],
             )
+            self.assertTrue(mr_hygiene.check_ai_diff_budget(["400\t0\tsrc/a.py"]))
 
     def test_custom_gates_cli_only_workers_write_baselines_and_entropy_gc(self):
         with tempfile.TemporaryDirectory() as tmp:
