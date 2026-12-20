@@ -12,6 +12,8 @@ on:
     types: [completed]
   issue_comment:
     types: [created]
+  schedule:
+    - cron: "*/10 * * * *"
   workflow_dispatch:
 
 concurrency:
@@ -55,5 +57,18 @@ jobs:
           --slash-command "$COMMENT_BODY"
           --actor "$COMMENT_ACTOR"
       - name: Run conflict radar & tiered serial merge queue
-        if: github.event_name != 'issue_comment'
-        run: python -m ai_devkit ci merge-queue --forge github --accept-upvotes --auto-tier1
+        if: >-
+          github.event_name != 'issue_comment'
+          || (github.event.issue.pull_request != null
+              && (startsWith(github.event.comment.body, '/enqueue')
+                  || startsWith(github.event.comment.body, '/approve-tier3')
+                  || startsWith(github.event.comment.body, '/fix-review')
+                  || startsWith(github.event.comment.body, '/fix-conflict')))
+        env:
+          EXTERNAL_RADAR_DISPATCH: ${{{{ vars.AI_DEVKIT_EXTERNAL_RADAR_DISPATCH || '0' }}}}
+        run: |
+          EXTRA_ARGS=""
+          if [ "${{EXTERNAL_RADAR_DISPATCH}}" = "1" ] && python -m ai_devkit ci merge-queue --help 2>&1 | grep -q -- '--no-dispatch-fixes'; then
+            EXTRA_ARGS="--no-dispatch-fixes"
+          fi
+          python -m ai_devkit ci merge-queue --forge github --accept-upvotes --auto-tier1 ${{EXTRA_ARGS}}

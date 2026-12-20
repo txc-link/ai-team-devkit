@@ -1,0 +1,20 @@
+# Multica self-hosted Helm values template (chart: deploy/helm/multica).
+global:
+  publicUrl: "https://<MULTICA_DOMAIN>"
+
+postgres:
+  persistence:
+    enabled: true
+    storageClass: "<DB_STORAGE_CLASS>"
+    size: 10Gi
+
+backend:
+  replicaCount: 1
+  env:
+    CORS_ALLOWED_ORIGINS: "https://<MULTICA_DOMAIN>"
+    PUBLIC_URL: "https://<MULTICA_DOMAIN>"
+
+frontend:
+  replicaCount: 1
+  env:
+    NEXT_PUBLIC_API_URL: "https://<MULTICA_DOMAIN>"

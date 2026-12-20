@@ -1,0 +1,88 @@
+githubConfigUrl: "https://github.com/<ORG>/<REPO>"
+githubConfigSecret: "arc-github-pat"
+runnerScaleSetName: "<RUNNER_SCALE_SET_NAME>"
+minRunners: 0
+maxRunners: 4
+template:
+  spec:
+    initContainers:
+      - name: init-dind-externals
+        image: <REGISTRY>/ci/arc-runner:2.339.1-devkit2.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
+        volumeMounts:
+          - name: dind-externals
+            mountPath: /home/runner/tmpDir
+      - name: dind
+        image: <REGISTRY>/ci/docker:27-dind
+        imagePullPolicy: IfNotPresent
+        args:
+          - dockerd
+          - --host=unix:///var/run/docker.sock
+          - --group=$(DOCKER_GROUP_GID)
+        env:
+          - name: DOCKER_GROUP_GID
+            value: "123"
+          - name: DOCKER_TLS_CERTDIR
+            value: ""
+        securityContext:
+          privileged: true
+        restartPolicy: Always
+        startupProbe:
+          exec:
+            command: ["docker", "info"]
+          initialDelaySeconds: 0
+          failureThreshold: 24
+          periodSeconds: 5
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+          - name: dind-externals
+            mountPath: /home/runner/externals
+          - name: dind-storage
+            mountPath: /var/lib/docker
+    containers:
+      - name: runner
+        image: <REGISTRY>/ci/arc-runner:2.339.1-devkit2.1.0
+        imagePullPolicy: IfNotPresent
+        command: ["/home/runner/run.sh"]
+        env:
+          - name: DOCKER_HOST
+            value: unix:///var/run/docker.sock
+          - name: RUNNER_WAIT_FOR_DOCKER_IN_SECONDS
+            value: "120"
+          - name: RUNNER_TOOL_CACHE
+            value: /opt/hostedtoolcache
+          - name: AI_DEVKIT_PATH
+            value: /opt/ai-devkit
+          - name: AI_DEVKIT_CACHE_DIR
+            value: /opt/ci-cache
+        resources:
+          requests:
+            cpu: "500m"
+            memory: "1Gi"
+          limits:
+            cpu: "8"
+            memory: "12Gi"
+        volumeMounts:
+          - name: work
+            mountPath: /home/runner/_work
+          - name: dind-sock
+            mountPath: /var/run
+          - name: ci-cache
+            mountPath: /opt/ci-cache
+    volumes:
+      - name: work
+        emptyDir: {}
+      - name: dind-sock
+        emptyDir: {}
+      - name: dind-externals
+        emptyDir: {}
+      - name: dind-storage
+        emptyDir: {}
+      - name: ci-cache
+        hostPath:
+          path: <HOST_CI_CACHE_DIR>
+          type: DirectoryOrCreate

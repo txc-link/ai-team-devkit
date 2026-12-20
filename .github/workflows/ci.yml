@@ -8,14 +8,33 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
-  pull-requests: read
+  pull-requests: write
+  issues: write
+  checks: read
 
 jobs:
+  conflict-fast-fail:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Stage-1 merge conflict fail-fast
+        env:
+          PYTHONPATH: "."
+          GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_BASE_REF: ${{ github.base_ref }}
+        run: python -m ai_devkit ci conflict-fast-fail
+
   gates-and-tests:
     runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
     strategy:
@@ -28,11 +47,107 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Run mechanical gates
+      - name: Run mechanical gates and SSOT onboard check
         env:
+          PYTHONPATH: "."
           GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           GITHUB_PR_BODY: ${{ github.event.pull_request.body }}
-        run: python -m ai_devkit gates --format agent
+        run: |
+          python -m ai_devkit gates --format agent
+          python -m ai_devkit onboard --skip-gates
+      - name: Secret scan (gitleaks fail-closed)
+        if: matrix.python-version == '3.12'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if ! command -v gitleaks >/dev/null 2>&1; then
+            GL_DIR="${RUNNER_TOOL_CACHE:-$HOME/.local/bin}/gitleaks-8.24.2"
+            mkdir -p "${GL_DIR}"
+            curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz" -o "${RUNNER_TEMP:-/tmp}/gitleaks.tgz"
+            tar -xzf "${RUNNER_TEMP:-/tmp}/gitleaks.tgz" -C "${GL_DIR}" gitleaks
+            chmod +x "${GL_DIR}/gitleaks"
+            export PATH="${GL_DIR}:$PATH"
+          fi
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if [ -z "${BASE_SHA}" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "[gitleaks] ERROR: PR base SHA missing or unreachable (fail-closed)" >&2
+              exit 1
+            fi
+            gitleaks git -v --no-banner --redact --log-opts="${BASE_SHA}..HEAD" .
+          else
+            gitleaks git -v --no-banner --redact --log-opts="-n 5" .
+          fi
       - name: Run unit test suite
+        env:
+          PYTHONPATH: "."
         run: python -m unittest discover -s tests -v
+
+  pr-ai-review:
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
+    needs: [conflict-fast-fail, gates-and-tests]
+    env:
+      PYTHONPATH: "."
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+      AI_REVIEW_API_BASE: ${{ secrets.AI_REVIEW_API_BASE }}
+      AI_REVIEW_MODEL: ${{ secrets.AI_REVIEW_MODEL }}
+      AI_REVIEW_ALT_API_KEY: ${{ secrets.AI_REVIEW_ALT_API_KEY }}
+      AI_REVIEW_ALT_API_BASE: ${{ secrets.AI_REVIEW_ALT_API_BASE }}
+      AI_REVIEW_ALT_MODEL: ${{ secrets.AI_REVIEW_ALT_MODEL }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run heterogeneous P1-only PR review
+        env:
+          GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GITHUB_PR_BODY: ${{ github.event.pull_request.body }}
+        run: python -m ai_devkit ci mr-review --forge github --pr "$GITHUB_PR_NUMBER" --post
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mr-review-report
+          path: artifacts/
+          if-no-files-found: ignore
+
+  multica-notify:
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    needs: [gates-and-tests]
+    runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
+    continue-on-error: true
+    env:
+      PYTHONPATH: "."
+      AI_DEVKIT_MULTICA_URL: ${{ secrets.AI_DEVKIT_MULTICA_URL }}
+      AI_DEVKIT_MULTICA_WORKSPACE_ID: ${{ secrets.AI_DEVKIT_MULTICA_WORKSPACE_ID }}
+      AI_DEVKIT_MULTICA_TOKEN: ${{ secrets.AI_DEVKIT_MULTICA_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Mirror PR/push status to Multica
+        env:
+          GATES_RESULT: ${{ needs.gates-and-tests.result }}
+        run: |
+          if [ -z "${AI_DEVKIT_MULTICA_TOKEN:-}" ]; then
+            echo "[multica-notify] SKIP: token unset"
+            exit 0
+          fi
+          if ! python -m ai_devkit ci multica-notify --help 2>&1 | grep -q -- '--forge'; then
+            echo "[multica-notify] SKIP: GitHub --forge support pending PR #7 merge"
+            exit 0
+          fi
+          STATUS="success"
+          if [ "${GATES_RESULT}" = "failure" ]; then
+            STATUS="failed"
+          fi
+          python -m ai_devkit ci multica-notify --forge github --pipeline-status "${STATUS}"

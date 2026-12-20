@@ -1,0 +1,66 @@
+ARG RUNNER_VERSION=2.339.1
+FROM ghcr.io/actions/actions-runner:${RUNNER_VERSION}
+
+ARG AI_DEVKIT_VERSION=2.1.0
+ARG GITLEAKS_VERSION=8.24.2
+
+USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+ENV RUNNER_TOOL_CACHE=/opt/hostedtoolcache \
+    AI_DEVKIT_PATH=/opt/ai-devkit \
+    AI_DEVKIT_WHEEL_PATH=/opt/ai-devkit-wheels/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      jq ripgrep curl ca-certificates git libexpat1 libstdc++6 zstd xz-utils && \
+    rm -rf /var/lib/apt/lists/*
+
+# Pre-install gitleaks (provide local binary in build context or download during build).
+COPY gitleaks /usr/local/bin/gitleaks
+RUN chmod +x /usr/local/bin/gitleaks
+
+# Pre-install offline Python toolcache archives (py311.tar.gz, py312.tar.gz) & Node 22.
+COPY py311.tar.gz py312.tar.gz /tmp/py-tc/
+RUN set -euo pipefail && \
+    mkdir -p /opt/hostedtoolcache && \
+    for tgz in /tmp/py-tc/py311.tar.gz /tmp/py-tc/py312.tar.gz; do \
+      stage="$(mktemp -d)" && \
+      tar -xzf "${tgz}" -C "${stage}" && \
+      (cd "${stage}" && LD_LIBRARY_PATH="${stage}/lib" RUNNER_TOOL_CACHE=/opt/hostedtoolcache bash ./setup.sh) && \
+      rm -rf "${stage}"; \
+    done && \
+    rm -rf /tmp/py-tc
+
+COPY node-22 /opt/hostedtoolcache/node/22.24.0
+RUN touch /opt/hostedtoolcache/node/22.24.0/x64.complete
+
+COPY ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl /opt/ai-devkit-wheels/
+RUN set -euo pipefail && \
+    for p in /opt/hostedtoolcache/Python/*/x64; do \
+      LD_LIBRARY_PATH="${p}/lib" PIP_ROOT_USER_ACTION=ignore \
+        "${p}/bin/python3" -m pip install --no-cache-dir --no-deps \
+        "/opt/ai-devkit-wheels/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl"; \
+    done && \
+    python3 - << "PY"
+import os, shutil, zipfile
+from pathlib import Path
+ver = os.environ.get("AI_DEVKIT_VERSION", "2.1.0")
+whl = next(Path("/opt/ai-devkit-wheels").glob("ai_team_devkit-*.whl"))
+dest_root = Path("/opt/ai-devkit")
+dest_root.mkdir(parents=True, exist_ok=True)
+with zipfile.ZipFile(whl, "r") as zf:
+    for member in zf.namelist():
+        if not member.startswith("ai_devkit/") or member.endswith("/"):
+            continue
+        dest = dest_root / member
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(member, "r") as src, dest.open("wb") as dst:
+            shutil.copyfileobj(src, dst)
+assert (dest_root / "ai_devkit" / "__init__.py").is_file()
+PY
+
+RUN chown -R 1001:1001 /opt/hostedtoolcache /opt/ai-devkit /opt/ai-devkit-wheels && \
+    chmod -R a+rX /opt/hostedtoolcache /opt/ai-devkit /opt/ai-devkit-wheels
+
+USER runner

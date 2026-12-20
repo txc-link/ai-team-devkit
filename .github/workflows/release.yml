@@ -1,0 +1,65 @@
+name: Release Wheel & GitHub Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v2.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Verify gates and full unit tests
+        env:
+          PYTHONPATH: "."
+        run: |
+          python -m ai_devkit gates --format agent
+          python -m unittest discover -s tests -v
+      - name: Verify tag matches package version and build wheel/sdist
+        id: build
+        env:
+          RAW_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${RAW_TAG}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            echo "[release] ERROR: tag must start with vX.Y.Z, got '${TAG}'" >&2
+            exit 1
+          fi
+          VER="${TAG#v}"
+          PKG_VER="$(python -c 'import ai_devkit; print(ai_devkit.__version__)')"
+          if [ "${PKG_VER}" != "${VER}" ]; then
+            echo "[release] ERROR: tag version ${VER} != ai_devkit.__version__ ${PKG_VER}" >&2
+            exit 1
+          fi
+          rm -rf dist build
+          mkdir -p dist
+          python -m pip wheel --no-deps --no-build-isolation -w dist .
+          git archive --format=tar.gz --prefix="ai-team-devkit-${VER}/" -o "dist/ai_team_devkit-${VER}.tar.gz" HEAD
+          ls -lh dist/
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+      - name: Publish GitHub Release (idempotent)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/* --clobber
+          else
+            gh release create "${TAG}" dist/* --title "${TAG}" --generate-notes
+          fi
