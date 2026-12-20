@@ -14,11 +14,11 @@ These sanitized templates capture the reproducible GitHub + Rancher CI/CD and mu
 1. Replace all `<PLACEHOLDER>` tokens and create Kubernetes Secrets out-of-band (`arc-github-pat`, `multica-agent-secrets`). Never commit real tokens or private hostnames.
 2. Build & push the parameterized images to your private registry:
    ```bash
-   docker build --build-arg RUNNER_VERSION=2.339.1 --build-arg AI_DEVKIT_VERSION=2.1.0 \
-     -f deploy/rancher/arc/Dockerfile.arc-runner -t <REGISTRY>/ci/arc-runner:2.339.1-devkit2.1.0 .
-   docker push <REGISTRY>/ci/arc-runner:2.339.1-devkit2.1.0
+   docker build --build-arg RUNNER_VERSION=2.339.1 --build-arg AI_DEVKIT_VERSION=2.2.0 \
+     -f deploy/rancher/arc/Dockerfile.arc-runner -t <REGISTRY>/ci/arc-runner:2.339.1-devkit2.2.0 .
+   docker push <REGISTRY>/ci/arc-runner:2.339.1-devkit2.2.0
 
-   docker build --build-arg AI_DEVKIT_VERSION=2.1.0 \
+   docker build --build-arg AI_DEVKIT_VERSION=2.2.0 \
      -f deploy/rancher/multica/Dockerfile.agent-runtime -t <REGISTRY>/ci/multica-agent-runtime:v1 .
    docker push <REGISTRY>/ci/multica-agent-runtime:v1
    ```
@@ -35,6 +35,6 @@ These sanitized templates capture the reproducible GitHub + Rancher CI/CD and mu
 
 ## Upgrading `ai-team-devkit`
 
-When cutting a new release tag (e.g. `v2.1.0`):
+When cutting a new release tag (e.g. `v2.2.0`):
 1. GitHub Actions `.github/workflows/release.yml` validates gates/tests, builds the wheel & sdist, and publishes the GitHub Release.
 2. Download `ai_team_devkit-<VER>-py3-none-any.whl`, rebuild & push both images with the updated `AI_DEVKIT_VERSION`, and run `helm upgrade` / `kubectl rollout restart`.
