@@ -1,7 +1,9 @@
 """Dual-forge PR/MR review chunk merging, overlap detection, note/inline publishing & label sync."""
 from __future__ import annotations
 
+import ast
 import os
+from pathlib import Path
 import re
 import sys
 from typing import Any, Callable, Mapping
@@ -13,6 +15,78 @@ from ..forge.gitlab import gitlab_get_paginated, gitlab_request
 DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
 DEFAULT_SKIP_PREFIXES = ("docs/", ".gitlab/", ".github/issue_template/", ".agents/", "tools/gates/baselines/")
 DEFAULT_SKIP_SUFFIXES = (".md", ".lock", ".min.js", ".min.css", ".map", ".svg", ".png", ".jpg")
+_UNDEFINED_CLAIM_RE = re.compile(r"(?:未定义|不存在|undefined|nameerror|not\s+defined|does\s+not\s+exist)", re.I)
+_BACKTICK_IDENT_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
+_IGNORE_CLAIM_TOKENS = frozenset(
+    {"NameError", "TypeError", "ValueError", "KeyError", "AttributeError", "None", "True", "False", "self", "cls"}
+)
+_TIER_LABEL_RANK = {"tier:1": 1, "tier:2": 2, "tier:3": 3}
+
+
+def _collect_py_defined_symbols(tree: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            names.add(node.id)
+        elif isinstance(node, ast.alias):
+            names.add(node.asname or node.name.split(".", 1)[0])
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            names.add(node.name)
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            names.update(node.names)
+    return names
+
+
+def filter_false_undefined_symbol_p1s(
+    findings: list[dict[str, Any]],
+    repo_root: Path | None,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Demote hallucinated 'undefined symbol / NameError' P1s when the symbol exists in the file's AST."""
+    if repo_root is None or not findings:
+        return list(findings), []
+    root = repo_root.resolve()
+    sym_cache: dict[str, set[str] | None] = {}
+    real_p1s: list[dict[str, Any]] = []
+    demoted: list[str] = []
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        file_ref = str(item.get("file") or "").strip().split(":", 1)[0]
+        claim_txt = " ".join(str(item.get(k) or "") for k in ("issue", "title", "reason"))
+        if not file_ref.endswith(".py") or not _UNDEFINED_CLAIM_RE.search(claim_txt):
+            real_p1s.append(item)
+            continue
+        claimed = list(
+            dict.fromkeys(
+                tok for tok in _BACKTICK_IDENT_RE.findall(claim_txt) if tok not in _IGNORE_CLAIM_TOKENS
+            )
+        )
+        if not claimed:
+            real_p1s.append(item)
+            continue
+        if file_ref not in sym_cache:
+            fp = (root / file_ref).resolve()
+            try:
+                fp.relative_to(root)
+                ok_file = fp.is_file() and fp.stat().st_size <= 512 * 1024
+                sym_cache[file_ref] = (
+                    _collect_py_defined_symbols(ast.parse(fp.read_text(encoding="utf-8", errors="ignore")))
+                    if ok_file
+                    else None
+                )
+            except (ValueError, SyntaxError, OSError):
+                sym_cache[file_ref] = None
+        defined = sym_cache[file_ref]
+        if defined is not None and all(sym in defined for sym in claimed):
+            sym_list = ", ".join(f"`{s}`" for s in claimed[:4])
+            demoted.append(f"`{file_ref}` (demoted false undefined-symbol P1: {sym_list} exists in AST)")
+            continue
+        real_p1s.append(item)
+    return real_p1s, demoted
 
 
 def extract_visible_diff_files(diff_excerpt: str) -> set[str]:
@@ -356,9 +430,13 @@ def sync_github_pr_review_labels(
         pr = gh_client.get_pull_request(pr_num)
         cur = [str(lb.get("name") or "") for lb in (pr.get("labels") or []) if isinstance(lb, dict)]
         want_tier = f"tier:{tier.split('-', 1)[1]}" if "-" in tier else tier.lower()
-        nxt = [lb for lb in cur if lb.lower() not in ("tier:1", "tier:2", "tier:3")]
-        if want_tier in ("tier:1", "tier:2", "tier:3"):
-            nxt.append(want_tier)
+        existing_rank = max((_TIER_LABEL_RANK.get(lb.lower(), 0) for lb in cur), default=0)
+        want_rank = _TIER_LABEL_RANK.get(want_tier, 0)
+        eff_rank = max(existing_rank, want_rank)
+        eff_tier = f"tier:{eff_rank}" if eff_rank in (1, 2, 3) else ""
+        nxt = [lb for lb in cur if lb.lower() not in _TIER_LABEL_RANK]
+        if eff_tier:
+            nxt.append(eff_tier)
         low = {lb.lower() for lb in nxt}
         if p1_findings:
             if auto_fix and "ai:fixing" not in low and "ai:fix-review" not in low:

@@ -633,17 +633,17 @@ class GitLabDualForgeCiTests(unittest.TestCase):
         )
         self.assertEqual(mixed["status"], "partial_llm_error")
 
-        # 4. sync_github_pr_review_labels falls back to set_pr_labels when client lacks .req().
+        # 4. sync_github_pr_review_labels falls back to set_pr_labels when client lacks .req() (upgrade only, never downgrade).
         res_lbl = mr_review_publish.sync_github_pr_review_labels(
             gh_fake,  # type: ignore[arg-type]
             10,
-            "Tier-1",
+            "Tier-3",
             [{"file": "a.py", "line": 1, "issue": "bug"}],
             "completed",
         )
         self.assertTrue(res_lbl["updated"])
         self.assertIn(("", "tier:2"), gh_fake.labels_calls)
-        self.assertIn(("tier:1", ""), gh_fake.labels_calls)
+        self.assertIn(("tier:3", ""), gh_fake.labels_calls)
         self.assertIn(("ai:fix-review", ""), gh_fake.labels_calls)
 
 

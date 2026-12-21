@@ -140,6 +140,7 @@ jobs:
         run: python -m ai_devkit ci mr-review --forge github --pr "$GITHUB_PR_NUMBER" --post
       - uses: actions/upload-artifact@v4
         if: always()
+        continue-on-error: true
         with:
           name: mr-review-report
           path: artifacts/

@@ -1,10 +1,48 @@
 """Shared stdlib-only GitLab REST API helpers (JSON requests, pagination, job artifacts)."""
 from __future__ import annotations
 
+import http.client
 import json
-from typing import Any
+import ssl
+import time
+from typing import Any, Callable
+import urllib.error
 import urllib.parse
 import urllib.request
+
+_TRANSIENT_HTTP_CODES = (500, 502, 503, 504)
+_TRANSIENT_NET_ERRORS = (
+    urllib.error.URLError,
+    ssl.SSLError,
+    http.client.HTTPException,
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
+
+
+def _urlopen_with_retry(
+    req: urllib.request.Request,
+    *,
+    timeout: int,
+    idempotent: bool,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bytes:
+    max_retries = 2 if idempotent else 1
+    for attempt in range(max_retries + 1):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return resp.read()
+        except urllib.error.HTTPError as exc:
+            if idempotent and exc.code in _TRANSIENT_HTTP_CODES and attempt < max_retries:
+                sleep_fn(0.5 * (2 ** attempt))
+                continue
+            raise
+        except _TRANSIENT_NET_ERRORS:
+            if attempt >= max_retries:
+                raise
+            sleep_fn(0.5 * (2 ** attempt))
+    raise RuntimeError("GitLab request retry exhausted")
 
 
 def _auth_headers(token: str, job_token: str = "", *, json_body: bool = False) -> dict[str, str]:
@@ -27,14 +65,16 @@ def gitlab_request(
     body: dict[str, Any] | None = None,
     job_token: str = "",
     timeout: int = 25,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Any:
     url = f"{api_url.rstrip('/')}/{path.lstrip('/')}"
     data = json.dumps(body).encode("utf-8") if body is not None else None
     headers = _auth_headers(token, job_token, json_body=data is not None)
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-        return json.loads(raw) if raw.strip() else {}
+    raw = _urlopen_with_retry(
+        req, timeout=timeout, idempotent=(method.upper() != "POST"), sleep_fn=sleep_fn
+    ).decode("utf-8", errors="replace")
+    return json.loads(raw) if raw.strip() else {}
 
 
 def gitlab_get_text(
@@ -45,12 +85,14 @@ def gitlab_get_text(
     job_token: str = "",
     timeout: int = 15,
     tail_chars: int = 0,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> str:
     url = f"{api_url.rstrip('/')}/{path.lstrip('/')}"
     headers = _auth_headers(token, job_token)
     req = urllib.request.Request(url, method="GET", headers=headers)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        text = resp.read().decode("utf-8", errors="replace")
+    text = _urlopen_with_retry(req, timeout=timeout, idempotent=True, sleep_fn=sleep_fn).decode(
+        "utf-8", errors="replace"
+    )
     return text[-tail_chars:] if tail_chars > 0 else text
 
 

@@ -1,10 +1,12 @@
 """Stdlib-only GitHub REST + GraphQL client with `gh` CLI fallback & PR normalization."""
 from __future__ import annotations
 
+import http.client
 import io
 import json
 from pathlib import Path
 import re
+import ssl
 import subprocess
 import time
 from typing import Any, Callable
@@ -14,6 +16,15 @@ import urllib.request
 import zipfile
 
 DEFAULT_GITHUB_API = "https://api.github.com"
+_TRANSIENT_HTTP_CODES = (500, 502, 503, 504)
+_TRANSIENT_NET_ERRORS = (
+    urllib.error.URLError,
+    ssl.SSLError,
+    http.client.HTTPException,
+    TimeoutError,
+    ConnectionError,
+    OSError,
+)
 DEFAULT_IGNORE_CHECK_PREFIXES = (
     "pr-ai-review",
     "mr-ai-review",
@@ -323,9 +334,12 @@ class GitHubClient:
             raise RuntimeError(f"gh api {method} {rel} failed: {(proc.stderr or proc.stdout).strip()[:300]}")
         return proc.stdout
 
-    def _open_response(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> tuple[bytes, Any]:
-        refreshed, rl_retries = False, 0
-        for _ in range(4):
+    def _open_response(
+        self, make_req: Callable[[], urllib.request.Request], timeout: int, *, idempotent: bool = True
+    ) -> tuple[bytes, Any]:
+        refreshed, rl_retries, tr_retries = False, 0, 0
+        max_tr = 2 if idempotent else 1
+        for _ in range(7):
             try:
                 with self._opener.open(make_req(), timeout=timeout) as resp:
                     hdrs = getattr(resp, "headers", None)
@@ -336,16 +350,27 @@ class GitHubClient:
                 if exc.code == 401 and not refreshed and self._token_provider is not None:
                     self.token, refreshed = self._token_provider().strip(), True
                     continue
+                if idempotent and exc.code in _TRANSIENT_HTTP_CODES and tr_retries < max_tr:
+                    self._sleep(min(0.5 * (2 ** tr_retries), self._max_backoff_s))
+                    tr_retries += 1
+                    continue
                 wait = self._rate_limit_wait(exc, rl_retries) if rl_retries < 2 else None
                 if wait is not None:
                     self._sleep(wait)
                     rl_retries += 1
                     continue
                 raise
+            except _TRANSIENT_NET_ERRORS:
+                if tr_retries >= max_tr:
+                    raise
+                self._sleep(min(0.5 * (2 ** tr_retries), self._max_backoff_s))
+                tr_retries += 1
         raise RuntimeError("GitHub request retry exhausted")
 
-    def _open_with_refresh(self, make_req: Callable[[], urllib.request.Request], timeout: int) -> bytes:
-        return self._open_response(make_req, timeout)[0]
+    def _open_with_refresh(
+        self, make_req: Callable[[], urllib.request.Request], timeout: int, *, idempotent: bool = True
+    ) -> bytes:
+        return self._open_response(make_req, timeout, idempotent=idempotent)[0]
 
     def req_conditional(self, path: str, params: dict[str, Any] | None = None) -> tuple[Any, bool]:
         if not self.token:
@@ -379,11 +404,18 @@ class GitHubClient:
         return ([x for x in data if isinstance(x, dict)] if isinstance(data, list) else []), not_mod
 
     def req(
-        self, method: str, path: str, body: dict[str, Any] | None = None, params: dict[str, Any] | None = None
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        params: dict[str, Any] | None = None,
+        *,
+        idempotent: bool | None = None,
     ) -> Any:
         if self.token:
             url = self._build_url(path, params)
             data = json.dumps(body).encode("utf-8") if body is not None else None
+            eff_idem = (method.upper() != "POST") if idempotent is None else idempotent
             raw_bytes = self._open_with_refresh(
                 lambda: urllib.request.Request(
                     url,
@@ -392,6 +424,7 @@ class GitHubClient:
                     headers=self._headers(content_type="application/json" if body is not None else ""),
                 ),
                 timeout=25,
+                idempotent=eff_idem,
             )
             raw = raw_bytes.decode("utf-8", errors="replace")
             return json.loads(raw) if raw.strip() else {}
@@ -432,7 +465,12 @@ class GitHubClient:
         payload: dict[str, Any] = {"query": query}
         if variables:
             payload["variables"] = variables
-        res = self.req("POST", "graphql", body=payload)
+        res = self.req(
+            "POST",
+            "graphql",
+            body=payload,
+            idempotent=not query.lstrip().lower().startswith("mutation"),
+        )
         return res if isinstance(res, dict) else {}
 
     def list_pull_requests(

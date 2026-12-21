@@ -38,6 +38,30 @@ def scrub_secrets(text: str) -> str:
     return out
 
 
+_TEARDOWN_NOISE_RE = re.compile(
+    r"(?:Post job cleanup|Stop containers|Complete job|Cleaning up orphan processes|"
+    r"Post Run |docker stop|docker rm|database system is shut down|"
+    r"received fast shutdown request|aborting any active transactions|"
+    r"background worker|shutting down|PostgreSQL init process)",
+    re.I,
+)
+_FAILURE_ANCHOR_RE = re.compile(
+    r"(?:short test summary info|=== FAILURES ===|=== ERRORS ===|\[AGENT_REPAIR\]|"
+    r"\[conflict-preflight\] FAIL-FAST|^(?:FAILED |ERROR )|AssertionError|"
+    r"Traceback \(most recent call last\):|gitleaks|leaks found|"
+    r"freeze_golden_contracts|Type error:|Failed to compile|"
+    r"Failed to CreateArtifact|ECONNRESET|UNEXPECTED_EOF_WHILE_READING|"
+    r"ETIMEDOUT|Connection reset by peer)",
+    re.I,
+)
+_TRANSIENT_RUNNER_RE = re.compile(
+    r"(?:ECONNRESET|Failed to CreateArtifact|UNEXPECTED_EOF_WHILE_READING|ETIMEDOUT|Connection reset by peer)",
+    re.I,
+)
+_GH_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+")
+_GL_TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+[0-9A-Za-z]{2}[OE+]\s?")
+
+
 def _clean_lines(trace: str) -> list[str]:
     cleaned = scrub_secrets(trace)
     lines: list[str] = []
@@ -45,10 +69,49 @@ def _clean_lines(trace: str) -> list[str]:
         ln = raw.rstrip()
         if not ln.strip():
             continue
-        ln = re.sub(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+[0-9A-Za-z]{2}[OE+]\s?", "", ln)
-        if ln.strip():
+        ln = _GL_TIMESTAMP_RE.sub("", ln)
+        ln = _GH_TIMESTAMP_RE.sub("", ln)
+        ln = ln.strip()
+        if not ln or ln.startswith(("##[group]", "##[endgroup]")):
+            continue
+        if ln.startswith("##[error]"):
+            ln = ln[len("##[error]") :].strip()
+        if ln:
             lines.append(ln)
     return lines
+
+
+def extract_relevant_log_window(trace: str, *, max_chars: int = 24576) -> str:
+    """Drop post-failure teardown noise and focus on the last high-signal failure block(s)."""
+    cleaned = _clean_lines(trace)
+    if not cleaned:
+        return ""
+    kept = [ln for ln in cleaned if not _TEARDOWN_NOISE_RE.search(ln)] or cleaned
+    anchors = [i for i, ln in enumerate(kept) if _FAILURE_ANCHOR_RE.search(ln)]
+    if anchors:
+        summary_starts = [
+            i for i in anchors if re.search(r"(?:=== FAILURES ===|=== ERRORS ===|short test summary info|\[AGENT_REPAIR\]|\[conflict-preflight\] FAIL-FAST)", kept[i], re.I)
+        ]
+        if summary_starts:
+            start_idx = max(0, summary_starts[0] - 2)
+            tail_block = "\n".join(kept[start_idx:])
+            if len(tail_block) <= max_chars:
+                return tail_block
+        selected: set[int] = set()
+        used_chars = 0
+        for idx in reversed(anchors):
+            lo, hi = max(0, idx - 4), min(len(kept), idx + 12)
+            new_idxs = [j for j in range(lo, hi) if j not in selected]
+            add_chars = sum(len(kept[j]) + 1 for j in new_idxs)
+            if selected and used_chars + add_chars > max_chars:
+                continue
+            selected.update(new_idxs)
+            used_chars += add_chars
+            if used_chars >= max_chars:
+                break
+        if selected:
+            return "\n".join(kept[j] for j in sorted(selected))[-max_chars:]
+    return "\n".join(kept)[-max_chars:]
 
 
 def classify_and_extract_job_failure(
@@ -60,7 +123,7 @@ def classify_and_extract_job_failure(
     target_branch: str = "main",
 ) -> dict[str, Any]:
     """Classify a failed CI job trace into Chinese category, concise excerpt, and exact repair command."""
-    lines = _clean_lines(trace)
+    lines = _clean_lines(extract_relevant_log_window(trace))
     blob = "\n".join(lines)
     tgt = target_branch or "main"
 
@@ -122,7 +185,11 @@ def classify_and_extract_job_failure(
 
     pytest_fails = [ln.strip() for ln in lines if ln.strip().startswith(("FAILED ", "ERROR "))]
     if pytest_fails or ("pytest" in blob and ("AssertionError" in blob or "ModuleNotFoundError" in blob)):
-        err_tail = [ln for ln in lines if re.search(r"^(?:FAILED |ERROR |E\s+|>\s+)", ln.strip())][:16]
+        err_tail = [
+            ln
+            for ln in lines
+            if re.search(r"^(?:=== (?:FAILURES|ERRORS|short test summary info)|FAILED |ERROR |E\s+|>\s+)", ln.strip())
+        ][:20]
         node_ids = [ln.split()[1] for ln in pytest_fails if len(ln.split()) >= 2][:3]
         cmd = f"python -m pytest {' '.join(node_ids)} -q" if node_ids else "python -m pytest -q"
         return {
@@ -132,6 +199,17 @@ def classify_and_extract_job_failure(
             "summary": f"{len(pytest_fails) or 1} 项测试失败：{', '.join(node_ids[:2]) or job_name}",
             "excerpt": "\n".join(err_tail) or "\n".join(lines[-14:]),
             "suggestion": f"本机复现并修复：`{cmd}`。",
+        }
+
+    if _TRANSIENT_RUNNER_RE.search(blob):
+        net_lines = [ln for ln in lines if _TRANSIENT_RUNNER_RE.search(ln)][:12]
+        return {
+            "job": job_name,
+            "job_url": job_url,
+            "category": "瞬态 Runner/网络抖动（建议重跑）",
+            "summary": net_lines[-1][:140] if net_lines else "Runner 或网络出现瞬态中断",
+            "excerpt": "\n".join(net_lines) or "\n".join(lines[-12:]),
+            "suggestion": "疑似瞬态网络/Runner 抖动，可执行 `gh run rerun <run_id> --failed` 重跑失败任务。",
         }
 
     if "frontend" in job_name or any(k in blob for k in ("Type error:", "Failed to compile", "not ok ", "ELIFECYCLE")):
@@ -185,7 +263,7 @@ def diagnose_failed_jobs_gitlab(
                     f"projects/{project_id}/jobs/{jid}/trace",
                     job_token=job_token,
                     timeout=12,
-                    tail_chars=24576,
+                    tail_chars=262144,
                 )
             except Exception as exc:
                 trace = f"(trace fetch failed: {exc})"
@@ -213,7 +291,7 @@ def diagnose_failed_jobs_github(
         trace = ""
         if jid:
             try:
-                trace = client.fetch_job_log_tail(jid)
+                trace = client.fetch_job_log_tail(jid, max_bytes=262144)
             except Exception as exc:
                 trace = f"(log fetch failed: {exc})"
         results.append(

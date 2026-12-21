@@ -337,25 +337,27 @@ def check_fixing_watchdog(
         return None
     num, sha8, cur_now = int(pr["number"]), str(pr.get("sha") or "")[:8], now or dt.datetime.now(dt.timezone.utc)
     timeout_m = max(1, int(getattr(cfg, "fixing_timeout_minutes", 30) or 30))
+    comments = client.list_issue_comments(num)
+    wd_marker = f"<!-- {WATCHDOG_MARKER_PREFIX}:{num}:{sha8} -->"
+    dispatch_shas = [m.group(1)[:8].lower() for c in comments for m in DISPATCH_MARKER_RE.finditer(str(c.get("body") or ""))]
     ev_ts = [
         _parse_iso_utc(ev.get("created_at", ""))
         for ev in client.list_issue_events(num)
         if str(ev.get("event") or "").lower() == "labeled" and str(((ev.get("label") or {}).get("name")) or "").lower() == FIXING_LABEL
     ]
     labeled_at = next((t for t in reversed(ev_ts) if t is not None), None)
-    if labeled_at is None or (cur_now - labeled_at) < dt.timedelta(minutes=timeout_m):
-        return None
-    comments = client.list_issue_comments(num)
-    wd_marker = f"<!-- {WATCHDOG_MARKER_PREFIX}:{num}:{sha8} -->"
-    prior_wd = any(wd_marker in str(c.get("body") or "") for c in comments)
-    dispatch_shas = [m.group(1)[:8].lower() for c in comments for m in DISPATCH_MARKER_RE.finditer(str(c.get("body") or ""))]
+    elapsed_m = round((cur_now - labeled_at).total_seconds() / 60.0, 1) if labeled_at is not None else 0.0
     if dispatch_shas and sha8 and dispatch_shas[-1] != sha8.lower():
         action, add_lbl, msg = "cleared_after_push", "", f"{wd_marker}\n✅ Watchdog 检测到 HEAD 已推进至 `{sha8}`，已自动清除遗留 `{FIXING_LABEL}`。"
-    elif prior_wd:
-        action, add_lbl, msg = "escalated_fix_failed", FIX_FAILED_LABEL, f"{wd_marker}\n🚨 Watchdog 二次超时（>{timeout_m}m，SHA `{sha8}` 未推进），已切换为 `{FIX_FAILED_LABEL}` 等待人工介入。"
     else:
-        add_lbl = FIX_CONFLICT_LABEL if pr.get("has_conflicts") else FIX_REVIEW_LABEL
-        action, msg = "requeued_round2", f"{wd_marker}\n⏱️ Watchdog 检测到 `{FIXING_LABEL}` 超时（>{timeout_m}m，SHA `{sha8}` 未推进），已释放并重挂 `{add_lbl}` 触发跨 Bot 第 2 轮升级。"
+        if labeled_at is None or (cur_now - labeled_at) < dt.timedelta(minutes=timeout_m):
+            return None
+        prior_wd = any(wd_marker in str(c.get("body") or "") for c in comments)
+        if prior_wd:
+            action, add_lbl, msg = "escalated_fix_failed", FIX_FAILED_LABEL, f"{wd_marker}\n🚨 Watchdog 二次超时（>{timeout_m}m，SHA `{sha8}` 未推进），已切换为 `{FIX_FAILED_LABEL}` 等待人工介入。"
+        else:
+            add_lbl = FIX_CONFLICT_LABEL if pr.get("has_conflicts") else FIX_REVIEW_LABEL
+            action, msg = "requeued_round2", f"{wd_marker}\n⏱️ Watchdog 检测到 `{FIXING_LABEL}` 超时（>{timeout_m}m，SHA `{sha8}` 未推进），已释放并重挂 `{add_lbl}` 触发跨 Bot 第 2 轮升级。"
     if not dry_run:
         client.set_pr_labels(num, current_labels=pr["labels"], add=add_lbl, remove=FIXING_LABEL)
         nxt = [lb for lb in pr["labels"] if lb.lower() != FIXING_LABEL]
@@ -363,7 +365,7 @@ def check_fixing_watchdog(
             nxt.append(add_lbl)
         pr["labels"] = nxt
         client.upsert_pr_comment(num, wd_marker, msg)
-    return {"pr": num, "action": action, "sha": sha8, "elapsed_minutes": round((cur_now - labeled_at).total_seconds() / 60.0, 1)}
+    return {"pr": num, "action": action, "sha": sha8, "elapsed_minutes": elapsed_m}
 
 
 def run_github_health_radar(
@@ -379,7 +381,30 @@ def run_github_health_radar(
     if use_etag:
         open_raw, not_modified = client.list_pull_requests_conditional(state="open")
         if not_modified:
-            return {"scanned": False, "not_modified": True, "open_prs": len(open_raw), "conflicts_flagged": [], "conflicts_cleared": [], "stacked_warned": [], "watchdog_recovered": [], "fix_dispatches": []}
+            active_fix_labels = {FIXING_LABEL, FIX_REVIEW_LABEL, FIX_CONFLICT_LABEL}
+            active_prs = [
+                raw for raw in open_raw
+                if isinstance(raw, dict)
+                and any(
+                    str((lb.get("name") if isinstance(lb, dict) else lb) or "").strip().lower() in active_fix_labels
+                    for lb in (raw.get("labels") or [])
+                )
+            ]
+            if not active_prs:
+                return {"scanned": False, "not_modified": True, "open_prs": len(open_raw), "conflicts_flagged": [], "conflicts_cleared": [], "stacked_warned": [], "watchdog_recovered": [], "fix_dispatches": []}
+            wd_rec: list[dict[str, Any]] = []
+            dispatches_nm: list[dict[str, Any]] = []
+            for raw in active_prs:
+                num = int(raw["number"])
+                pr = normalize_pr(client.get_pull_request(num))
+                wd = check_fixing_watchdog(cfg, client, pr, dry_run=dry_run)
+                if wd is not None:
+                    wd_rec.append(wd)
+                labels_low = {lb.lower() for lb in pr["labels"]}
+                if dispatch_fixes and fix_dispatcher_fn is not None and (FIX_CONFLICT_LABEL in labels_low or FIX_REVIEW_LABEL in labels_low):
+                    mode = "conflict" if FIX_CONFLICT_LABEL in labels_low else "review"
+                    dispatches_nm.append({"pr": num, "mode": mode, "action": "dry_run"} if dry_run else {"pr": num, "mode": mode, "result": fix_dispatcher_fn(num, mode)})
+            return {"scanned": False, "not_modified": True, "open_prs": len(open_raw), "conflicts_flagged": [], "conflicts_cleared": [], "stacked_warned": [], "watchdog_recovered": wd_rec, "fix_dispatches": dispatches_nm}
     else:
         open_raw = client.list_pull_requests(state="open", max_pages=3)
     merged_raw = client.list_pull_requests(state="closed", max_pages=1, sort="updated", direction="desc")
