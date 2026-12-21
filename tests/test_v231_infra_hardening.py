@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import os
 from pathlib import Path
 import ssl
 import subprocess
@@ -289,12 +290,17 @@ class V231InfraHardeningTests(unittest.TestCase):
             _git(work, "add", "c.py")
             _git(work, "commit", "-m", "feat: valid\n\nAI-Author-Model: gemini\nWork-Item: DEMO-2")
 
-            self.assertEqual(mr_hygiene.resolve_preferred_base_ref(work, "main"), "refs/remotes/origin/main")
-            self.assertEqual(
-                mr_hygiene.resolve_preferred_base_ref(work, "main", explicit="main"),
-                "refs/remotes/origin/main",
-            )
-            ok, msg = mr_hygiene.check(DevKitConfig(repo_root=work, forge_provider="gitlab"))
+            with mock.patch.dict(
+                os.environ,
+                {"PATH": os.environ.get("PATH", ""), "HOME": os.environ.get("HOME", "")},
+                clear=True,
+            ):
+                self.assertEqual(mr_hygiene.resolve_preferred_base_ref(work, "main"), "refs/remotes/origin/main")
+                self.assertEqual(
+                    mr_hygiene.resolve_preferred_base_ref(work, "main", explicit="main"),
+                    "refs/remotes/origin/main",
+                )
+                ok, msg = mr_hygiene.check(DevKitConfig(repo_root=work, forge_provider="gitlab"))
             self.assertTrue(ok, msg)
 
 
