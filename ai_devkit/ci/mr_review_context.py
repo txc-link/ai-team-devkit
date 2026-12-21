@@ -1,6 +1,7 @@
 """Two-stage large-context PR/MR risk triage & dynamic enclosing source-context enrichment."""
 from __future__ import annotations
 
+import ast
 import json
 import os
 from pathlib import Path
@@ -220,6 +221,53 @@ def _format_window_lines(lines: list[str], lo: int, hi: int, budget: int) -> tup
     return "\n".join(out), capped
 
 
+def extract_python_symbol_index(lines: list[str], *, max_chars: int = 1600) -> str:
+    """Extract a compact module-level Python symbol index with line numbers for cross-hunk grounding."""
+    if not lines or max_chars < 120:
+        return ""
+    try:
+        tree = ast.parse("\n".join(lines))
+    except SyntaxError:
+        return ""
+    entries: list[str] = []
+    seen: set[str] = set()
+    for node in tree.body:
+        items: list[str] = []
+        if isinstance(node, ast.FunctionDef):
+            items.append(f"L{node.lineno}: def {node.name}")
+        elif isinstance(node, ast.AsyncFunctionDef):
+            items.append(f"L{node.lineno}: async def {node.name}")
+        elif isinstance(node, ast.ClassDef):
+            items.append(f"L{node.lineno}: class {node.name}")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                for sub in ast.walk(tgt):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Store):
+                        items.append(f"L{node.lineno}: {sub.id}")
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            items.append(f"L{node.lineno}: {node.target.id}")
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            for alias in node.names:
+                name = alias.asname or alias.name.split(".", 1)[0]
+                if name != "*":
+                    items.append(f"L{node.lineno}: import {name}")
+        for entry in items:
+            if entry not in seen:
+                seen.add(entry)
+                entries.append(entry)
+    if not entries:
+        return ""
+    out: list[str] = []
+    used = 0
+    for entry in entries:
+        if out and used + len(entry) + 1 > max_chars:
+            out.append("... [symbol index truncated]")
+            break
+        out.append(entry)
+        used += len(entry) + 1
+    return "\n".join(out)
+
+
 def extract_enclosing_source_context(
     repo_root: Path | None,
     rel_path: str,
@@ -271,13 +319,24 @@ def extract_enclosing_source_context(
     if not windows:
         return ""
 
-    per_win = max(350, (max_chars - 120 * len(windows)) // max(1, len(windows)))
+    sym_header = ""
+    win_budget = max_chars
+    if rel_path.endswith(".py") and max_chars >= 900:
+        sym_cap = min(1600, max(250, max_chars // 4))
+        sym_idx = extract_python_symbol_index(lines, max_chars=sym_cap)
+        if sym_idx:
+            cand_hdr = f"\n[MODULE SYMBOL INDEX FOR {rel_path}]\n{sym_idx}\n"
+            if max_chars - len(cand_hdr) >= 350:
+                sym_header = cand_hdr
+                win_budget = max_chars - len(cand_hdr)
+
+    per_win = max(350, (win_budget - 120 * len(windows)) // max(1, len(windows)))
     blocks: list[str] = []
     used = 0
     for idx_w, (lo, hi) in enumerate(windows):
         rem_wins = len(windows) - idx_w
-        fair_budget = max(350, min(per_win, (max_chars - used) // max(1, rem_wins)))
-        if max_chars - used < 220:
+        fair_budget = max(350, min(per_win, (win_budget - used) // max(1, rem_wins)))
+        if win_budget - used < 220:
             break
         body, capped = _format_window_lines(lines, lo, hi, fair_budget)
         if not body:
@@ -288,8 +347,8 @@ def extract_enclosing_source_context(
         blocks.append(block)
         used += len(block) + 1
     if not blocks:
-        return ""
-    return f"\n[FULL SOURCE CONTEXT FOR {rel_path}]\n" + "\n".join(blocks) + "\n"
+        return sym_header
+    return f"{sym_header}\n[FULL SOURCE CONTEXT FOR {rel_path}]\n" + "\n".join(blocks) + "\n"
 
 
 def _compute_file_context_budgets(

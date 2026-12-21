@@ -141,6 +141,43 @@ def check_ai_diff_budget(
     return failures
 
 
+def resolve_preferred_base_ref(
+    repo_root: Path,
+    default_branch: str = "main",
+    *,
+    env_prefix: str = "AI_DEVKIT",
+    explicit: str = "",
+) -> str:
+    """Prefer `origin/<default_branch>` over a stale local default branch in worktrees."""
+    p = env_prefix.upper().strip("_")
+    target = (os.environ.get("CI_DEFAULT_BRANCH") or os.environ.get("GITHUB_BASE_REF") or default_branch or "main").strip()
+    candidates = [os.environ.get("AI_DEVKIT_MAIN_REF", "").strip()]
+    if p and p != "AI_DEVKIT":
+        candidates.append(os.environ.get(f"{p}_GATE_MAIN_REF", "").strip())
+    candidates.extend((f"refs/remotes/origin/{target}", f"origin/{target}", "origin/main"))
+    remote_ref = ""
+    for cand in candidates:
+        if not cand:
+            continue
+        rc, _ = _git(repo_root, "cat-file", "-e", f"{cand}^{{commit}}")
+        if rc == 0:
+            remote_ref = cand
+            break
+    if not explicit:
+        return remote_ref
+    rc_exp, exp_sha = _git(repo_root, "rev-parse", "--verify", f"{explicit}^{{commit}}")
+    if rc_exp != 0 or not remote_ref:
+        return explicit
+    local_names = {target, "main", f"refs/heads/{target}", "refs/heads/main"}
+    if explicit in local_names:
+        rc_rem, rem_sha = _git(repo_root, "rev-parse", "--verify", f"{remote_ref}^{{commit}}")
+        if rc_rem == 0 and exp_sha.strip() != rem_sha.strip():
+            rc_anc, _ = _git(repo_root, "merge-base", "--is-ancestor", exp_sha.strip(), rem_sha.strip())
+            if rc_anc == 0:
+                return remote_ref
+    return explicit
+
+
 def _resolve_merged_main_ref(repo_root: Path, base_sha: str, default_branch: str = "main", env_prefix: str = "AI_DEVKIT") -> str:
     if not base_sha or base_sha == "HEAD":
         return ""
@@ -256,6 +293,8 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
         or ""
     ).strip()
     is_ai_branch = branch.startswith("ai/")
+    if not in_mr and is_ai_branch:
+        base_sha = resolve_preferred_base_ref(cfg.repo_root, cfg.default_branch, env_prefix=p, explicit=base_sha)
 
     raw_ep = cfg.gate_option("mr_hygiene", "extra_non_business_prefixes", [])
     raw_es = cfg.gate_option("mr_hygiene", "extra_non_business_suffixes", [])
