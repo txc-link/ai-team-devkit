@@ -86,6 +86,7 @@ jobs:
                   || startsWith(github.event.comment.body, '/fix-conflict')))
         env:
           EXTERNAL_RADAR_DISPATCH: ${{{{ vars.AI_DEVKIT_EXTERNAL_RADAR_DISPATCH || '0' }}}}
+          AI_DEVKIT_AUTO_TIER2_TWO_TEAM: ${{{{ vars.AI_DEVKIT_AUTO_TIER2_TWO_TEAM || '' }}}}
         run: |
           EXTRA_ARGS=""
           if [ "${{EXTERNAL_RADAR_DISPATCH}}" = "1" ]; then

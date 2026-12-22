@@ -363,6 +363,7 @@ class DevKitConfig:
     review_bot_escalation_order: tuple[str, ...] = ()
     fixing_timeout_minutes: int = 30
     mq_require_ai_zero_p1_tiers: tuple[str, ...] = ("Tier-1",)
+    auto_tier2_two_team: bool = False
     large_mr_logic_lines: int = 600
     large_mr_logic_files: int = 12
     chunk_char_limit: int = 18000
@@ -493,6 +494,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
     gt = raw.get("gates") if isinstance(raw.get("gates"), dict) else {}
     ci_sec = raw.get("ci") if isinstance(raw.get("ci"), dict) else {}
     rv = raw.get("review") if isinstance(raw.get("review"), dict) else {}
+    mq_sec = raw.get("merge_queue") if isinstance(raw.get("merge_queue"), dict) else {}
 
     def _tup(val: Any, default: tuple[str, ...]) -> tuple[str, ...]:
         if isinstance(val, (list, tuple)):
@@ -548,6 +550,17 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         raw_two_team = rv.get("require_two_team_review")
     else:
         raw_two_team = False
+
+    if mq_sec.get("auto_tier2_two_team") is not None:
+        raw_auto_t2 = mq_sec.get("auto_tier2_two_team")
+    elif rt.get("auto_tier2_two_team") is not None:
+        raw_auto_t2 = rt.get("auto_tier2_two_team")
+    elif rv.get("auto_tier2_two_team") is not None:
+        raw_auto_t2 = rv.get("auto_tier2_two_team")
+    elif ci_sec.get("auto_tier2_two_team") is not None:
+        raw_auto_t2 = ci_sec.get("auto_tier2_two_team")
+    else:
+        raw_auto_t2 = False
 
     return DevKitConfig(
         repo_root=root,
@@ -645,6 +658,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             else rv.get("mq_require_ai_zero_p1_tiers"),
             ("Tier-1",),
         ),
+        auto_tier2_two_team=_parse_bool_flag(raw_auto_t2),
         large_mr_logic_lines=int(rv.get("large_mr_logic_lines") or 600),
         large_mr_logic_files=int(rv.get("large_mr_logic_files") or 12),
         chunk_char_limit=int(rv.get("chunk_char_limit") or 18000),

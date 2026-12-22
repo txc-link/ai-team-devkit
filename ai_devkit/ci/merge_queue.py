@@ -16,6 +16,11 @@ import urllib.parse
 import urllib.request
 
 from ..config import DevKitConfig
+from ..gates.two_team_sod import (
+    extract_commit_author_models,
+    is_auto_tier2_two_team_enabled,
+    verify_two_team_sod_for_mr,
+)
 from ..tier_policy import classify_mr_tier as _classify_mr_tier_ssot
 from ..tier_policy import explain_mr_tier
 from .health_radar import RadarState, notify_skipped_upvote, run_health_radar_tick
@@ -230,6 +235,9 @@ def evaluate_mr_candidate(
     ai_p1_count: int | None = None,
     require_ai_zero_p1: bool = False,
     auto_tier1: bool = False,
+    auto_tier2_two_team: bool = False,
+    two_team_sod_verified: bool | None = None,
+    two_team_sod_reason: str = "",
     accept_upvotes: bool = True,
     tier3_approved_verified: bool | None = None,
     upvote_verified: bool | None = None,
@@ -245,13 +253,22 @@ def evaluate_mr_candidate(
     upvotes = int(mr.get("upvotes") or 0)
     tier = classify_mr_tier(cfg, mr, changed_files)
     enrolled = ("mq:ready" in labels) or (accept_upvotes and upvotes >= 1)
+    auto_tier2_active = False
 
     if tier == "Tier-1":
         if not enrolled and not auto_tier1:
             return "skip", "Tier-1 MR not enrolled (enable --auto-tier1 or add mq:ready)"
     elif tier == "Tier-2":
         if not enrolled:
-            return "skip", "Tier-2 MR requires mq:ready label or >=1 upvote"
+            if auto_tier2_two_team:
+                if two_team_sod_verified is not True:
+                    return (
+                        "skip",
+                        f"Tier-2 auto-enqueue blocked: {two_team_sod_reason or 'native two-team SoD APPROVE required'}",
+                    )
+                auto_tier2_active = True
+            else:
+                return "skip", "Tier-2 MR requires mq:ready label or >=1 upvote"
     else:
         if tier3_approved_verified is False:
             return "dequeue", "Tier-3 `tier3:approved` label was not applied by a human Maintainer/Owner"
@@ -272,7 +289,8 @@ def evaluate_mr_candidate(
     if st in ("failed", "canceled"):
         return "dequeue", f"head pipeline is {st} ({pipe.get('web_url', '')})"
 
-    if require_ai_zero_p1 and ai_p1_count is not None and ai_p1_count > 0:
+    eff_require_ai_zero_p1 = require_ai_zero_p1 or auto_tier2_active
+    if eff_require_ai_zero_p1 and ai_p1_count is not None and ai_p1_count > 0:
         return "dequeue", f"AI review reported {ai_p1_count} P1 blocker(s)"
 
     dms = str(mr.get("detailed_merge_status") or "").strip().lower()
@@ -290,15 +308,21 @@ def evaluate_mr_candidate(
     if st != "success":
         return "wait_ci", f"head pipeline status is {st or 'missing'}"
 
-    if require_ai_zero_p1:
+    if eff_require_ai_zero_p1:
         if ai_p1_count is None:
-            return "wait_ci", "waiting for completed heterogeneous AI review before Tier-1 auto-merge"
+            wait_msg = (
+                "waiting for completed heterogeneous AI review before auto-merge"
+                if auto_tier2_active
+                else "waiting for completed heterogeneous AI review before Tier-1 auto-merge"
+            )
+            return "wait_ci", wait_msg
         if ai_p1_count > 0:
             return "dequeue", f"AI review reported {ai_p1_count} P1 blocker(s)"
 
     if dms not in ("", "mergeable"):
         return "wait_ci", f"detailed_merge_status={dms}"
-    return "merge", f"{tier} verified, rebased, and head pipeline #{pipe.get('id')} green"
+    sod_tag = " (two-team SoD APPROVE)" if auto_tier2_active else ""
+    return "merge", f"{tier}{sod_tag} verified, rebased, and head pipeline #{pipe.get('id')} green"
 
 
 def _detect_require_ff_rebase(client: GitLabMergeQueueClient, project_id: str) -> bool:
@@ -410,11 +434,27 @@ def _fetch_mr_changes_cached(client: GitLabMergeQueueClient, project_id: str, mr
     return files
 
 
+def _fetch_mr_commit_authors_gitlab(
+    client: GitLabMergeQueueClient, project_id: str, mr_iid: int
+) -> tuple[set[str], bool]:
+    try:
+        commits = _fetch_paginated_client(client, f"projects/{project_id}/merge_requests/{mr_iid}/commits", max_pages=3)
+    except Exception:
+        return set(), False
+    msgs = [
+        str(c.get("message") or "")
+        for c in commits
+        if isinstance(c, dict) and len(c.get("parent_ids") or []) <= 1
+    ]
+    return extract_commit_author_models(msgs), True
+
+
 def process_gitlab_queue(
     cfg: DevKitConfig,
     *,
     label: str = "mq:ready",
     auto_tier1: bool = False,
+    auto_tier2_two_team: bool | None = None,
     accept_upvotes: bool = True,
     dry_run: bool = False,
     client: GitLabMergeQueueClient | None = None,
@@ -434,9 +474,10 @@ def process_gitlab_queue(
     require_ff = _detect_require_ff_rebase(client, proj)
     allow_maint_self = env_truthy("MQ_ALLOW_MAINTAINER_SELF_APPROVE", default=True)
     req_tiers = set(getattr(cfg, "mq_require_ai_zero_p1_tiers", ("Tier-1",)) or ("Tier-1",))
+    eff_auto_t2 = is_auto_tier2_two_team_enabled(cfg, explicit=auto_tier2_two_team, env=env)
 
     enrolled: list[tuple[int, int, dict[str, Any], list[str], str]] = []
-    if not (accept_upvotes or auto_tier1):
+    if not (accept_upvotes or auto_tier1 or eff_auto_t2):
         q = urllib.parse.quote(label)
         labeled_mrs = _fetch_paginated_client(
             client, f"projects/{proj}/merge_requests?state=opened&labels={q}&order_by=created_at&sort=asc", max_pages=3
@@ -460,7 +501,7 @@ def process_gitlab_queue(
             if not has_label and (raw.get("draft") or raw.get("work_in_progress")):
                 continue
             has_upvote = accept_upvotes and int(raw.get("upvotes") or 0) >= 1
-            if not (has_label or has_upvote or auto_tier1):
+            if not (has_label or has_upvote or auto_tier1 or eff_auto_t2):
                 continue
             iid = int(raw["iid"])
             files = _fetch_mr_changes_cached(client, proj, iid, str(raw.get("sha") or ""))
@@ -486,6 +527,8 @@ def process_gitlab_queue(
                 )
             elif auto_tier1 and tier == "Tier-1":
                 enrolled.append((2, iid, raw, files, "auto_tier1"))
+            elif eff_auto_t2 and tier == "Tier-2" and not (raw.get("draft") or raw.get("work_in_progress")):
+                enrolled.append((2, iid, raw, files, "auto_tier2_two_team"))
 
     if not enrolled:
         return {"queue_length": 0, "action": "idle", "detail": "No eligible MRs in merge queue"}
@@ -516,13 +559,25 @@ def process_gitlab_queue(
                 mr_author_id=author_id, allow_maintainer_self=allow_maint_self,
             )
         t3_ok = verify_tier3_label_actor(_events(), members=members)[0] if tier == "Tier-3" else None
-        need_zero_p1 = (trigger == "auto_tier1") or (tier in req_tiers and tier != "Tier-1")
-        ai_p1 = _fetch_mr_ai_p1(cfg, client, proj, mr, members) if need_zero_p1 else None
+        sod_ok: bool | None = None
+        sod_reason = ""
+        if trigger == "auto_tier2_two_team":
+            commit_authors, commits_ok = _fetch_mr_commit_authors_gitlab(client, proj, iid)
+            sod_ok, sod_reason = verify_two_team_sod_for_mr(mr, commit_authors=commit_authors, commits_verified=commits_ok)
+        need_zero_p1 = (trigger in ("auto_tier1", "auto_tier2_two_team")) or (tier in req_tiers and tier != "Tier-1")
+        ai_p1 = (
+            _fetch_mr_ai_p1(cfg, client, proj, mr, members)
+            if (need_zero_p1 and (trigger != "auto_tier2_two_team" or sod_ok))
+            else None
+        )
         decision, reason = evaluate_mr_candidate(
             cfg, mr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=need_zero_p1,
-            auto_tier1=auto_tier1, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
+            auto_tier1=auto_tier1, auto_tier2_two_team=eff_auto_t2, two_team_sod_verified=sod_ok,
+            two_team_sod_reason=sod_reason, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
             upvote_verified=up_ok, require_ff_rebase=require_ff,
         )
+        if decision == "skip":
+            continue
         if decision == "dequeue" and trigger != "label":
             if trigger == "upvote":
                 _, t_reasons = explain_mr_tier(mr, files, cfg)
@@ -573,12 +628,20 @@ def run_merge_queue_once(
     cfg: DevKitConfig,
     *,
     auto_tier1: bool = False,
+    auto_tier2_two_team: bool | None = None,
     accept_upvotes: bool = True,
     dry_run: bool = True,
     env: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """v1-compatible list-returning entrypoint."""
-    res = process_gitlab_queue(cfg, auto_tier1=auto_tier1, accept_upvotes=accept_upvotes, dry_run=dry_run, env=env)
+    res = process_gitlab_queue(
+        cfg,
+        auto_tier1=auto_tier1,
+        auto_tier2_two_team=auto_tier2_two_team,
+        accept_upvotes=accept_upvotes,
+        dry_run=dry_run,
+        env=env,
+    )
     return [res]
 
 
@@ -590,6 +653,7 @@ def watch_merge_queue(
     project_id: str = "",
     poll_seconds: int = 30,
     auto_tier1: bool = False,
+    auto_tier2_two_team: bool | None = None,
     accept_upvotes: bool = True,
     radar_only: bool = False,
     queue_only: bool = False,
@@ -611,6 +675,7 @@ def watch_merge_queue(
                     cfg,
                     label=label,
                     auto_tier1=auto_tier1,
+                    auto_tier2_two_team=auto_tier2_two_team,
                     accept_upvotes=accept_upvotes,
                     dry_run=dry_run,
                     client=client,

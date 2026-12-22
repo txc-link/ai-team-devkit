@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-from . import github_ops, multica_kb, radar, radar_cache
+from . import github_ops, multica_kb, radar, radar_cache, worktree_gc
 from .forge.github import GitHubClient
 from .forge.github_app import (
     APP_PERMISSION_SCOPES,
@@ -62,6 +62,29 @@ def register_dev_subcommands(
         sections = radar.classify_radar_sections(open_mrs, merged, wts, default_branch=cfg.default_branch)
         print(json.dumps(radar.gc_merged_worktrees(cfg, sections, apply=args.apply), indent=2, ensure_ascii=False))
         return 0
+
+    def _cmd_worktree_gc(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        res = worktree_gc.run_worktree_gc(
+            cfg,
+            apply=(args.apply and not args.dry_run),
+            forge=args.forge,
+            offline=args.offline,
+            fetch=args.fetch,
+            delete_branches=args.delete_branches,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False) if args.json else worktree_gc.render_worktree_gc_report(res))
+        return 0 if res.get("ok") else 1
+
+    def _add_worktree_gc_args(parser: argparse.ArgumentParser) -> None:
+        parser.add_argument("--dry-run", action="store_true", help="Preview removable worktrees without deleting (default)")
+        parser.add_argument("--apply", action="store_true", help="Remove clean merged/remote-gone worktrees and prune")
+        parser.add_argument("--forge", choices=("auto", "gitlab", "github", "none"), default="auto")
+        parser.add_argument("--offline", action="store_true", help="Skip forge OPEN PR lookup (git ancestry / [gone] only)")
+        parser.add_argument("--fetch", action="store_true", help="Run `git fetch --prune origin` before inspecting")
+        parser.add_argument("--delete-branches", action="store_true", help="Delete local branch after removing its worktree")
+        parser.add_argument("--json", action="store_true")
+        parser.set_defaults(func=_cmd_worktree_gc)
 
     def _cmd_radar_banner(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
@@ -173,6 +196,10 @@ def register_dev_subcommands(
     rgc.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     rgc.add_argument("--apply", action="store_true")
     rgc.set_defaults(func=_cmd_radar_gc)
+    rgcw = rsub.add_parser("gc-worktrees", help="Safely clean merged/remote-gone worktrees & prune (dry-run default)")
+    _add_worktree_gc_args(rgcw)
+    p_wgc = sub.add_parser("worktree-gc", help="Safely clean merged/remote-gone worktrees & prune (dry-run default)")
+    _add_worktree_gc_args(p_wgc)
     rb = rsub.add_parser("banner", help="Print <5ms cached alert banner (or refresh cache)")
     rb.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     rb.add_argument("--refresh", action="store_true")

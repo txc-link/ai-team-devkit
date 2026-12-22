@@ -601,6 +601,9 @@ class GitHubClient:
     def list_pr_reviews(self, number: int | str) -> list[dict[str, Any]]:
         return self.req_paginated(f"repos/{self.repo}/pulls/{number}/reviews", max_pages=5)
 
+    def list_pr_commits(self, number: int | str) -> list[dict[str, Any]]:
+        return self.req_paginated(f"repos/{self.repo}/pulls/{number}/commits", max_pages=5)
+
     def list_pr_reactions(self, number: int | str) -> list[dict[str, Any]]:
         return self.req_paginated(f"repos/{self.repo}/issues/{number}/reactions", max_pages=5)
 

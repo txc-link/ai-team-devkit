@@ -9,6 +9,11 @@ import urllib.error
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient, is_github_bot, normalize_pr
+from ..gates.two_team_sod import (
+    extract_commit_author_models,
+    is_auto_tier2_two_team_enabled,
+    verify_two_team_sod_for_mr,
+)
 from ..tier_policy import explain_mr_tier
 from .health_radar import (
     CONFLICT_LABEL,
@@ -182,6 +187,23 @@ def _enrich_pr(
     return pr, files, label_events, members, awards
 
 
+def _fetch_pr_commit_authors_github(client: GitHubClient, number: int) -> tuple[set[str], bool]:
+    if not hasattr(client, "list_pr_commits"):
+        return set(), True
+    try:
+        commits = client.list_pr_commits(number)
+    except Exception:
+        return set(), False
+    if not isinstance(commits, list):
+        return set(), True
+    msgs = [
+        str(((c.get("commit") or {}).get("message")) or c.get("message") or "")
+        for c in commits
+        if isinstance(c, dict) and len(c.get("parents") or []) <= 1
+    ]
+    return extract_commit_author_models(msgs), True
+
+
 def process_github_queue(
     cfg: DevKitConfig,
     client: GitHubClient,
@@ -189,6 +211,7 @@ def process_github_queue(
     label: str = "mq:ready",
     accept_upvotes: bool = True,
     auto_tier1: bool = True,
+    auto_tier2_two_team: bool | None = None,
     dry_run: bool = False,
     merge_method: str = "rebase",
 ) -> dict[str, Any]:
@@ -197,6 +220,7 @@ def process_github_queue(
         return {"queue_length": 0, "action": "idle", "detail": "No open GitHub PRs"}
     allow_maint_self = env_truthy("MQ_ALLOW_MAINTAINER_SELF_APPROVE", default=True)
     require_ff = merge_method in ("rebase", "ff")
+    eff_auto_t2 = is_auto_tier2_two_team_enabled(cfg, explicit=auto_tier2_two_team)
 
     candidates: list[tuple[int, int, dict[str, Any], list[str], str, list[dict[str, Any]], dict[int, dict[str, Any]], list[dict[str, Any]]]] = []
     for raw in open_prs:
@@ -204,7 +228,7 @@ def process_github_queue(
         has_label = label.lower() in lbs
         if not has_label and bool(raw.get("draft")):
             continue
-        if not (has_label or accept_upvotes or auto_tier1):
+        if not (has_label or accept_upvotes or auto_tier1 or eff_auto_t2):
             continue
         pr, files, label_events, members, awards = _enrich_pr(client, raw, cfg.default_branch)
         tier, _ = explain_mr_tier(pr, files, cfg)
@@ -215,6 +239,8 @@ def process_github_queue(
             candidates.append((1, pr["number"], pr, files, "upvote", label_events, members, awards))
         elif auto_tier1 and tier == "Tier-1" and not pr.get("draft"):
             candidates.append((2, pr["number"], pr, files, "auto_tier1", label_events, members, awards))
+        elif eff_auto_t2 and tier == "Tier-2" and not pr.get("draft"):
+            candidates.append((2, pr["number"], pr, files, "auto_tier2_two_team", label_events, members, awards))
 
     if not candidates:
         return {"queue_length": 0, "action": "idle", "detail": "No eligible PRs in GitHub merge queue"}
@@ -244,18 +270,30 @@ def process_github_queue(
                 mr_author_id=author_id, allow_maintainer_self=allow_maint_self,
             )
         t3_ok = verify_tier3_label_actor(label_events, members=members)[0] if tier == "Tier-3" else None
+        sod_ok: bool | None = None
+        sod_reason = ""
+        if trigger == "auto_tier2_two_team":
+            commit_authors, commits_ok = _fetch_pr_commit_authors_github(client, num)
+            sod_ok, sod_reason = verify_two_team_sod_for_mr(pr, commit_authors=commit_authors, commits_verified=commits_ok)
         req_tiers = set(getattr(cfg, "mq_require_ai_zero_p1_tiers", ("Tier-1",)) or ("Tier-1",))
-        need_zero_p1 = (trigger == "auto_tier1") or (tier in req_tiers)
-        ai_p1 = _fetch_pr_ai_p1_github(cfg, client, pr, members) if need_zero_p1 else None
+        need_zero_p1 = (trigger in ("auto_tier1", "auto_tier2_two_team")) or (tier in req_tiers)
+        ai_p1 = (
+            _fetch_pr_ai_p1_github(cfg, client, pr, members)
+            if (need_zero_p1 and (trigger != "auto_tier2_two_team" or sod_ok))
+            else None
+        )
         decision, reason = evaluate_mr_candidate(
             cfg, pr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=need_zero_p1,
-            auto_tier1=auto_tier1, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
+            auto_tier1=auto_tier1, auto_tier2_two_team=eff_auto_t2, two_team_sod_verified=sod_ok,
+            two_team_sod_reason=sod_reason, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
             upvote_verified=up_ok, require_ff_rebase=require_ff,
         )
         res: dict[str, Any] = {
             "queue_length": len(candidates), "head_pr_number": num, "title": pr.get("title"),
             "tier": tier, "trigger": trigger, "decision": decision, "reason": reason, "dry_run": dry_run,
         }
+        if decision == "skip":
+            continue
         if decision == "dequeue" and (pr.get("has_conflicts") or pr.get("detailed_merge_status") == "conflict"):
             _mark_conflict(num, pr, reason)
             continue

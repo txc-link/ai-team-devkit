@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Iterable, Mapping
+from typing import Any, Iterable, Mapping
 
 from ..config import DevKitConfig
 
@@ -17,6 +17,7 @@ _FIELD_PATTERN = (
 TRAILER_REVIEWER_RE = re.compile(_FIELD_PATTERN % "Independent-Reviewer", re.M | re.I)
 TRAILER_VERDICT_RE = re.compile(_FIELD_PATTERN % "Review-Verdict", re.M | re.I)
 TRAILER_AUTHOR_MODEL_FIELD_RE = re.compile(_FIELD_PATTERN % "AI-Author-Model", re.M | re.I)
+TRAILER_COMMIT_MODEL_RE = re.compile(r"^AI-Author-Model:\s*([a-zA-Z0-9._-]+)\s*$", re.M | re.I)
 
 _MODEL_FAMILIES: dict[str, str] = {
     **dict.fromkeys(("claude", "opus", "sonnet", "haiku", "anthropic"), "anthropic"),
@@ -166,3 +167,49 @@ def check_two_team_review_metadata(
             f"two-team SoD violation: Independent-Reviewer ({reviewer!r}) shares vendor family with author ({sorted(author_fams)})"
         )
     return errs
+
+
+def extract_commit_author_models(commit_messages: Iterable[str]) -> set[str]:
+    """Extract non-placeholder `AI-Author-Model` trailer values from commit messages."""
+    return {
+        clean_meta_value(m.group(1))
+        for msg in commit_messages
+        for m in TRAILER_COMMIT_MODEL_RE.finditer(msg or "")
+        if not is_placeholder(m.group(1))
+    }
+
+
+def is_auto_tier2_two_team_enabled(
+    cfg: DevKitConfig | None = None,
+    *,
+    explicit: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if L3 Tier-2 auto-enqueue with native two-team SoD is enabled (default False)."""
+    if explicit is not None:
+        return bool(explicit)
+    if cfg is not None and is_truthy_flag(cfg.auto_tier2_two_team):
+        return True
+    src = env if env is not None else os.environ
+    p = (cfg.env_prefix if cfg is not None else "AI_DEVKIT").upper().strip("_")
+    keys: list[str] = []
+    if p and p != "AI_DEVKIT":
+        keys.append(f"{p}_AUTO_TIER2_TWO_TEAM")
+    keys.append("AI_DEVKIT_AUTO_TIER2_TWO_TEAM")
+    return any(is_truthy_flag(src.get(key)) for key in keys)
+
+
+def verify_two_team_sod_for_mr(
+    mr: Mapping[str, Any],
+    *,
+    commit_authors: Iterable[str] = (),
+    commits_verified: bool = True,
+) -> tuple[bool, str]:
+    """Verify strict two-team SoD (`APPROVE` + cross-vendor + commit consistency) for a PR/MR."""
+    if not commits_verified:
+        return False, "unable to verify commit AI-Author-Model trailers for two-team SoD"
+    desc = str(mr.get("description") or mr.get("body") or "")
+    errs = check_two_team_review_metadata(desc, commit_authors=commit_authors, require_verdict=True)
+    if errs:
+        return False, "; ".join(errs[:4])
+    return True, "two-team SoD APPROVE verified"
