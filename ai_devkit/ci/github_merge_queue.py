@@ -11,12 +11,13 @@ import urllib.error
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient, is_github_bot, normalize_pr
-from ..gates.scope_guard import check_allowed_paths_scope, parse_allowed_paths_from_text
+from ..gates.scope_guard import evaluate_pr_scope_for_mq
 from ..gates.two_team_sod import (
     TRAILER_REVIEWED_PATCH_ID_RE,
     extract_commit_author_models,
     is_auto_tier2_two_team_enabled,
     is_strict_reviewer_identity_enabled,
+    resolve_review_hmac_secret,
     verify_two_team_sod_for_mr,
 )
 from ..tier_policy import explain_mr_tier
@@ -359,7 +360,7 @@ def process_github_queue(
             ev_reviews: list[dict[str, Any]] = []
             ev_comments: list[dict[str, Any]] = []
             ev_fetch_err = ""
-            if is_strict_reviewer_identity_enabled(cfg, env=env):
+            if is_strict_reviewer_identity_enabled(cfg, env=env) or bool(resolve_review_hmac_secret(cfg, env=env)):
                 try:
                     raw_revs = client.list_pr_reviews(num)
                     raw_cms = client.list_issue_comments(num)
@@ -371,10 +372,7 @@ def process_github_queue(
                 sod_ok, sod_reason = False, ev_fetch_err
             else:
                 desc_txt = str(pr.get("description") or pr.get("body") or "")
-                allowed_pats = parse_allowed_paths_from_text(desc_txt)
-                if allowed_pats:
-                    sc_ok, _, scope_reason = check_allowed_paths_scope(files, allowed_pats)
-                    scope_viol = not sc_ok
+                scope_viol, scope_reason = evaluate_pr_scope_for_mq(cfg, desc_txt, files, env=env)
                 pr_patch_id = (
                     _fetch_pr_artifact_patch_id_github(client, pr)
                     if TRAILER_REVIEWED_PATCH_ID_RE.search(desc_txt)

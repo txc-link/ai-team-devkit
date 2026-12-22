@@ -15,12 +15,13 @@ import urllib.parse
 import urllib.request
 
 from ..config import DevKitConfig
-from ..gates.scope_guard import check_allowed_paths_scope, parse_allowed_paths_from_text
+from ..gates.scope_guard import evaluate_pr_scope_for_mq
 from ..gates.two_team_sod import (
     TRAILER_REVIEWED_PATCH_ID_RE,
     extract_commit_author_models,
     is_auto_tier2_two_team_enabled,
     is_strict_reviewer_identity_enabled,
+    resolve_review_hmac_secret,
     verify_two_team_sod_for_mr,
 )
 from ..tier_policy import explain_mr_tier
@@ -363,7 +364,7 @@ def process_gitlab_queue(
             commit_authors, commits_ok = _fetch_mr_commit_authors_gitlab(client, proj, iid)
             gl_notes: list[dict[str, Any]] = []
             notes_err = ""
-            if is_strict_reviewer_identity_enabled(cfg, env=env):
+            if is_strict_reviewer_identity_enabled(cfg, env=env) or bool(resolve_review_hmac_secret(cfg, env=env)):
                 try:
                     gl_notes = _fetch_paginated_client(client, f"projects/{proj}/merge_requests/{iid}/notes", max_pages=5)
                 except Exception:
@@ -372,10 +373,7 @@ def process_gitlab_queue(
                 sod_ok, sod_reason = False, notes_err
             else:
                 desc_txt = str(mr.get("description") or mr.get("body") or "")
-                allowed_pats = parse_allowed_paths_from_text(desc_txt)
-                if allowed_pats:
-                    sc_ok, _, scope_reason = check_allowed_paths_scope(files, allowed_pats)
-                    scope_viol = not sc_ok
+                scope_viol, scope_reason = evaluate_pr_scope_for_mq(cfg, desc_txt, files, env=env)
                 mr_pid = fetch_gitlab_mr_artifact_patch_id(cfg, client, proj, mr) if TRAILER_REVIEWED_PATCH_ID_RE.search(desc_txt) else ""
                 sod_ok, sod_reason = verify_two_team_sod_for_mr(
                     mr, commit_authors=commit_authors, commits_verified=commits_ok,

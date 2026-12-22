@@ -112,6 +112,7 @@ jobs:
           AI_DEVKIT_MQ_PAUSE: ${{{{ vars.AI_DEVKIT_MQ_PAUSE || '' }}}}
           AI_DEVKIT_REQUIRE_REVIEWED_SHA: ${{{{ vars.AI_DEVKIT_REQUIRE_REVIEWED_SHA || '' }}}}
           AI_DEVKIT_STRICT_REVIEWER_IDENTITY: ${{{{ vars.AI_DEVKIT_STRICT_REVIEWER_IDENTITY || '' }}}}
+          AI_DEVKIT_REVIEW_HMAC_SECRET: ${{{{ secrets.AI_DEVKIT_REVIEW_HMAC_SECRET }}}}
         run: |
           EXTRA_ARGS=""
           if [ "${{EXTERNAL_RADAR_DISPATCH}}" = "1" ]; then

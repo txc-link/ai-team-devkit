@@ -14,7 +14,7 @@ from ..loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_byp
 from .test_integrity import (
     _is_measurable_source,
     check_test_diff_integrity,
-    count_non_test_deleted_lines,
+    count_non_test_net_code_deletions,
     evaluate_diff_coverage,
     extract_added_lines_by_file,
     parse_coverage_report,
@@ -289,12 +289,17 @@ def check(
     ) or req_integrity
     if run_integrity and changed:
         rc_d, diff_txt = _git(cfg.repo_root, "diff", "-U3", diff_spec)
-        if rc_d == 0 and diff_txt.strip():
+        combined_diff = diff_txt if rc_d == 0 else ""
+        if resolved_base != "HEAD":
+            rc_wt, wt_diff = _git(cfg.repo_root, "diff", "-U3")
+            if rc_wt == 0 and wt_diff.strip():
+                combined_diff = (combined_diff + "\n" + wt_diff).strip()
+        if combined_diff.strip():
             max_drop = int(cfg.gate_option("anti_cheat", "max_net_assertion_drop", 2) or 2)
             failures.extend(
                 check_test_diff_integrity(
-                    diff_txt,
-                    non_test_deleted_lines=count_non_test_deleted_lines(diff_txt),
+                    combined_diff,
+                    non_test_deleted_lines=count_non_test_net_code_deletions(combined_diff),
                     max_net_assertion_drop=max_drop,
                 )
             )

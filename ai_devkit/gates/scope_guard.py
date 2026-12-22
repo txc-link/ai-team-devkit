@@ -18,6 +18,11 @@ _ALLOWED_FIELD_RE = re.compile(
 _TOKEN_SPLIT_RE = re.compile(r"[,;\s]+")
 
 
+def _strip_path_token(raw: str) -> str:
+    tok = str(raw or "").strip().strip("`'\"")
+    return tok.strip().replace("\\", "/").lstrip("./")
+
+
 def parse_allowed_paths_from_text(text: str) -> list[str]:
     """Extract normalized non-placeholder `Allowed-Paths` patterns from PR/MR body text."""
     patterns: list[str] = []
@@ -25,7 +30,7 @@ def parse_allowed_paths_from_text(text: str) -> list[str]:
     for match in _ALLOWED_FIELD_RE.finditer(text or ""):
         raw = match.group(1)
         for tok in _TOKEN_SPLIT_RE.split(raw):
-            cleaned = clean_meta_value(tok).replace("\\", "/").lstrip("./")
+            cleaned = _strip_path_token(tok)
             if not cleaned or is_placeholder(cleaned):
                 continue
             if cleaned not in seen:
@@ -92,6 +97,17 @@ def _is_ignorable_non_business(rel: str) -> bool:
     )
 
 
+_OVERLY_BROAD_PATTERNS = frozenset({"", ".", "*", "**", "*/*", "**/*", "*/**", "**/**"})
+
+
+def is_overly_broad_pattern(pattern: str) -> bool:
+    """Return True if an `Allowed-Paths` pattern matches essentially the entire repository."""
+    norm = pattern.strip().replace("\\", "/").strip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    return norm in _OVERLY_BROAD_PATTERNS or bool(re.fullmatch(r"[\*/]+", norm))
+
+
 def check_allowed_paths_scope(
     changed_files: list[str],
     allowed_paths: list[str],
@@ -101,6 +117,9 @@ def check_allowed_paths_scope(
     """Check whether changed files stay within declared `Allowed-Paths` patterns."""
     if not allowed_paths:
         return True, [], "no Allowed-Paths declared"
+    for pat in allowed_paths:
+        if is_overly_broad_pattern(pat):
+            return False, list(changed_files), f"overly broad Allowed-Paths wildcard pattern rejected: {pat!r}"
     out_of_scope: list[str] = []
     for rel in changed_files:
         norm = rel.replace("\\", "/").lstrip("./")
@@ -114,6 +133,23 @@ def check_allowed_paths_scope(
         sample = ", ".join(out_of_scope[:5])
         return False, out_of_scope, f"out-of-scope file(s) outside Allowed-Paths ({', '.join(allowed_paths[:4])}): {sample}"
     return True, [], f"all {len(changed_files)} file(s) within Allowed-Paths"
+
+
+def evaluate_pr_scope_for_mq(
+    cfg: DevKitConfig,
+    desc_text: str,
+    changed_files: list[str],
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str]:
+    """Return `(scope_violation, reason)` for merge-queue Tier-2 auto-enqueue decisions."""
+    pats = parse_allowed_paths_from_text(desc_text)
+    if pats:
+        ok, _, msg = check_allowed_paths_scope(changed_files, pats)
+        return (not ok), ("" if ok else msg)
+    if is_allowed_paths_required(cfg, env=env):
+        return True, "Allowed-Paths declaration missing (required by config)"
+    return False, ""
 
 
 def is_allowed_paths_required(

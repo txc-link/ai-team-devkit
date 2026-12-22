@@ -51,7 +51,10 @@ jobs:
           PYTHONPATH: "."
           GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
           GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || '' }}
           GITHUB_PR_BODY: ${{ github.event.pull_request.body }}
+          AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW: ${{ vars.AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW || '' }}
+          AI_DEVKIT_REQUIRE_REVIEWED_SHA: ${{ vars.AI_DEVKIT_REQUIRE_REVIEWED_SHA || '' }}
         run: |
           python -m ai_devkit gates --format agent
           python -m ai_devkit onboard --skip-gates
@@ -132,7 +135,7 @@ jobs:
           if-no-files-found: ignore
 
   multica-notify:
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: (!cancelled()) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     needs: [gates-and-tests]
     runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
     continue-on-error: true
