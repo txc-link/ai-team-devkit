@@ -467,3 +467,47 @@ def format_mcp_client_guide(cfg: DevKitConfig) -> str:
         f"3. T3 Code (never edit settings.json): register `{srv}` via built-in `t3_mcp_server_update` pointing to `{url}`.",
     ]
     return "\n".join(lines)
+
+
+def check_profile_readiness(cfg: DevKitConfig, target_level: str) -> list[dict[str, str]]:
+    """Verify incremental repository readiness for `l2`, `l3-lite`, `l3-full`, or `l4-multica`."""
+    level = (target_level or "").strip().lower()
+    order = {"l2": 0, "l3-lite": 1, "l3-full": 2, "l4-multica": 3}
+    if level not in order:
+        return [_result("profile_readiness", "FAIL", f"unsupported target level: {target_level!r}")]
+    rank = order[level]
+    root = cfg.repo_root
+    is_gh = cfg.forge_provider in ("github", "dual") or (cfg.forge_provider == "auto" and (root / ".github").is_dir())
+    is_self = (root / "ai_devkit" / "__init__.py").is_file() and (root / "pyproject.toml").is_file()
+    out: list[dict[str, str]] = []
+
+    def _req(name: str, ok: bool, ok_msg: str, fail_msg: str, *, warn_only: bool = False) -> None:
+        status = "PASS" if ok else ("WARN" if warn_only else "FAIL")
+        out.append(_result(name, status, ok_msg if ok else fail_msg))
+
+    if rank >= 0:
+        _req("profile_l2_config", cfg.config_path is not None and cfg.config_path.is_file(), ".ai-devkit config present", "missing .ai-devkit.yml")
+    if rank >= 1:
+        _req("profile_l3_lite_two_team_flag", bool(cfg.require_two_team_review), "require_two_team_review=true", "gates.require_two_team_review must be true for l3-lite+")
+        _req("profile_l3_lite_reviewed_sha", bool(cfg.require_reviewed_sha), "require_reviewed_sha=true", "gates.require_reviewed_sha must be true for l3-lite+")
+        skill_ok = (root / ".agents" / "skills" / "two-team-delivery" / "SKILL.md").is_file()
+        _req("profile_l3_lite_skill", skill_ok, "two-team-delivery skill present", "missing .agents/skills/two-team-delivery/SKILL.md")
+        loader_ok = (root / "tools" / "ci" / "_devkit_loader.py").is_file()
+        _req("profile_l3_lite_loader", loader_ok, "pinned _devkit_loader.py present", "missing tools/ci/_devkit_loader.py (run `ai-devkit init --with-loader`)", warn_only=is_self)
+        if is_gh:
+            hyg_wf = root / ".github" / "workflows" / "pr-hygiene.yml"
+            _req("profile_l3_lite_pr_hygiene", hyg_wf.is_file(), "pr-hygiene.yml present", "missing .github/workflows/pr-hygiene.yml")
+    if rank >= 2:
+        _req("profile_l3_full_reviewer_id", bool(cfg.strict_reviewer_identity), "strict_reviewer_identity=true", "gates.strict_reviewer_identity must be true for l3-full+")
+        _req("profile_l3_full_auto_tier2", bool(cfg.auto_tier2_two_team), "auto_tier2_two_team=true", "risk_tiers.auto_tier2_two_team must be true for l3-full+")
+        _req("profile_l3_full_test_integrity", bool(cfg.require_test_integrity), "require_test_integrity=true", "gates.require_test_integrity must be true for l3-full+")
+        if is_gh:
+            rev_wf = root / ".github" / "workflows" / "two-team-review.yml"
+            _req("profile_l3_full_review_wf", rev_wf.is_file(), "two-team-review.yml present", "missing .github/workflows/two-team-review.yml")
+    if rank >= 3:
+        _req("profile_l4_allowed_paths", bool(cfg.require_allowed_paths), "require_allowed_paths=true", "gates.require_allowed_paths must be true for l4-multica")
+        _req("profile_l4_multica_url", bool(cfg.multica_url), f"multica.url={cfg.multica_url}", "multica.url must be configured for l4-multica")
+        if is_gh:
+            relay_wf = root / ".github" / "workflows" / "multica-triage-relay.yml"
+            _req("profile_l4_relay_wf", relay_wf.is_file(), "multica-triage-relay.yml present", "missing .github/workflows/multica-triage-relay.yml")
+    return out

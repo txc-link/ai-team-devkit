@@ -37,7 +37,9 @@ jobs:
               ;;
           esac
           if [ -f tools/ci/_devkit_loader.py ]; then
-            python tools/ci/_devkit_loader.py --ensure
+            DEVKIT_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "AI_DEVKIT_PATH=${{DEVKIT_PATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${{DEVKIT_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
           elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
             echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
           else

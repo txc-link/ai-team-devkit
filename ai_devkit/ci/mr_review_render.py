@@ -100,93 +100,96 @@ def render_review_cockpit(
     spot_checks: list[str] | None = None,
     overlaps: list[dict[str, Any]] | None = None,
     forge: str = "gitlab",
+    delta_summary: str = "",
+    scope_summary: str = "",
+    previous_p1_closed: int | None = None,
 ) -> str:
     tier_label = {
         "Tier-1": "Tier-1（低风险 / 机械变更）",
         "Tier-2": "Tier-2（常规业务 / 运行时变更）",
         "Tier-3": "Tier-3（单向门 / 架构师审查）",
     }.get(tier, tier)
-    tier_cell = f"**{tier_label}**" + (f" — 依据：{', '.join(tier_reasons[:3])}" if tier_reasons else "")
+    tier_cell = f"**{tier_label}**" + (f" — {', '.join(tier_reasons[:2])}" if tier_reasons else "")
     impact = ", ".join(f"`{k}` ({v})" for k, v in sorted(area_counts.items())) or "无"
     total_logic_lines = sum(x["added"] for x in logic)
+    total_logic_del = sum(x["deleted"] for x in logic)
     sha_tag = f" sha: `{commit_sha[:8]}`" if commit_sha else ""
     is_gh = forge == "github"
     req_word = "PR" if is_gh else "MR"
+    delta_cell = delta_summary or f"`+{total_logic_lines}/-{total_logic_del}` · 影响：{impact}"
+    if scope_summary:
+        delta_cell += f" · Scope: {scope_summary}"
+    closed_tag = f"（已闭环 **{previous_p1_closed}** 项历史 P1）" if previous_p1_closed else ""
 
     lines = [
         cfg.review_marker,
         f"<!-- ai-review-meta status: `{status}` tier: `{tier}` p1: `{len(p1_findings)}`{sha_tag} -->",
-        "## 30 秒人工评审驾驶舱（30-Second Human Review Cockpit）",
-        "",
+        "## 30 秒人工评审驾驶舱（Cockpit v2）",
         "| 维度 | 结论 |",
         "| :--- | :--- |",
-        f"| **Risk Tier** | {tier_cell} |",
-        f"| **Work-Item** | `{work_item}` |",
+        f"| **Risk Tier & Work-Item** | {tier_cell} · `{work_item}` |",
         f"| **Cross-Model Review** | `author={author_model}` → `reviewer={reviewer_model}`（status: `{status}`{f', {coverage}' if coverage else ''}） |",
-        f"| **Impact Map** | {impact} |",
-        f"| **P1 Blockers** | **{len(p1_findings)}** |",
+        f"| **P1 Blockers** | **{len(p1_findings)}**{closed_tag} |",
+        f"| **Delta & Scope** | {delta_cell} |",
         "",
-        "### 逻辑变更 vs 机械变更拆分",
-        f"- **逻辑/运行时文件（{len(logic)}，+{total_logic_lines} 行）**："
-        + (", ".join(f"`{x['path']}` (+{x['added']}/-{x['deleted']})" for x in logic[:12]) or "无"),
-        f"- **文档/测试/配置/基线文件（{len(mechanical)}）**："
-        + (", ".join(f"`{x['path']}`" for x in mechanical[:10]) or "无"),
-        "",
-        "### 异构跨模型 P1 阻断项（P1-Only Findings）",
     ]
     if not p1_findings and status != "completed":
-        lines.append(
-            f"- ⚠️ AI 评审未完整完成（status: `{status}`），已按 fail-closed 阻断自动合入，请重试或人工复核。"
-        )
+        lines.append(f"⚠️ AI 评审未完整完成（status: `{status}`），已按 fail-closed 阻断自动合入，请重试或人工复核。")
     elif not p1_findings:
-        lines.append("- Zero P1 blockers reported（未发现可证明的 P1 阻断级缺陷）。")
         cta = (
             "CI 全绿后可 Approve、👍、评论 `/enqueue` 或贴 `mq:ready` 入队。"
             if is_gh
             else "CI 全绿后可点 👍 或贴 `mq:ready` 进入串行 FF 合并队列。"
         )
-        lines.append(f"- **下一步放行**：{cta}")
+        lines.append(f"✅ Zero P1 blockers reported（未发现可证明的 P1 阻断级缺陷）。**下一步放行**：{cta}")
     else:
         for item in p1_findings[: cfg.max_inline_p1]:
             desc = str(item.get("issue") or item.get("reason") or "").strip()
             title = str(item.get("title") or "高危缺陷").strip()
             detail = desc if (not title or desc.startswith(title)) else (f"**{title}**：{desc}" if desc else f"**{title}**")
-            lines.append(
-                f"- **[P1]** `{item.get('file', '?')}:{item.get('line', '?')}` — {detail}（修复建议：{item.get('fix', '')}）"
-            )
+            lines.append(f"- **[P1]** `{item.get('file', '?')}:{item.get('line', '?')}` — {detail}（修复：{item.get('fix', '')}）")
         fix_flag = "--forge github --pr <NUM>" if is_gh else "--forge gitlab --mr <IID>"
-        lines.append(
-            f"- **一键核查与修复**：贴 `ai:fix-review` 标签或运行 `ai-devkit ci fix-dispatch {fix_flag}`（人类分支出伴随 Draft 子 {req_word}）。"
-        )
-    if cross_file_risks:
-        lines += ["", "### Stage-1 跨文件抽查提示"]
-        lines.extend(f"- {risk}" for risk in cross_file_risks[:5])
-    if spot_checks:
-        lines += ["", "### 建议人工抽查项（非 P1 阻断）"]
-        lines.extend(f"- {item}" for item in spot_checks[:10])
-
-    advisories: list[str] = []
-    if len(logic) > cfg.large_mr_logic_files or total_logic_lines > cfg.large_mr_logic_lines:
-        advisories.append(
-            f"- **大 {req_word} 建议**：本次逻辑变更触及 **{len(logic)} 个文件（+{total_logic_lines} 行）**，"
-            f"建议拆分为更小的堆叠变更（推荐 <= {cfg.large_mr_logic_files} 文件 / <= {cfg.large_mr_logic_lines} 行）。"
-        )
-    for ov in (overlaps or [])[:5]:
-        shared_str = ", ".join(f"`{p}`" for p in (ov.get("files") or [])[:5])
-        advisories.append(f"- **跨 {req_word} 热点文件冲突提醒**（与 {ov.get('mr', '?')} 重叠）：{shared_str}")
-    if advisories:
-        lines += ["", "### 协作体量提示", *advisories]
+        lines.append(f"- **一键核查与修复**：贴 `ai:fix-review` 或运行 `ai-devkit ci fix-dispatch {fix_flag}`。")
 
     if tier == "Tier-3":
         qs = tier3_questions or [
             "该 Tier-3 变更是否具备可验证的零数据损耗回滚预案？",
             "权限、认证或数据持久化边界是否保持 fail-closed，无默认降级风险？",
         ]
-        lines += ["", "### Tier-3 强制反向自检问题（人工签核必填）"]
-        for idx, q in enumerate(qs[:3], start=1):
-            lines.append(f"{idx}. {q}")
+        lines += ["", "**Tier-3 人工签核必答**：" + " / ".join(f"{idx}. {q}" for idx, q in enumerate(qs[:3], start=1))]
 
-    lines += ["", "_由 `ai-devkit ci mr-review` 自动幂等更新 — 合并仍须遵循分级人工审批边界。_"]
+    detail_lines = [
+        f"- **逻辑/运行时文件（{len(logic)}，+{total_logic_lines}/-{total_logic_del} 行）**："
+        + (", ".join(f"`{x['path']}` (+{x['added']}/-{x['deleted']})" for x in logic[:12]) or "无"),
+        f"- **文档/测试/配置/基线文件（{len(mechanical)}）**："
+        + (", ".join(f"`{x['path']}`" for x in mechanical[:10]) or "无"),
+    ]
+    if cross_file_risks:
+        detail_lines += ["", "### Stage-1 跨文件抽查提示", *(f"- {risk}" for risk in cross_file_risks[:5])]
+    if spot_checks:
+        detail_lines += ["", "### 建议人工抽查项（非 P1 阻断）", *(f"- {item}" for item in spot_checks[:10])]
+    advisories: list[str] = []
+    if len(logic) > cfg.large_mr_logic_files or total_logic_lines > cfg.large_mr_logic_lines:
+        advisories.append(
+            f"- **大 {req_word} 建议**：逻辑变更 **{len(logic)} 个文件（+{total_logic_lines} 行）**，"
+            f"建议拆分（推荐 <= {cfg.large_mr_logic_files} 文件 / <= {cfg.large_mr_logic_lines} 行）。"
+        )
+    for ov in (overlaps or [])[:5]:
+        shared_str = ", ".join(f"`{p}`" for p in (ov.get("files") or [])[:5])
+        advisories.append(f"- **跨 {req_word} 热点冲突**（与 {ov.get('mr', '?')}）：{shared_str}")
+    if advisories:
+        detail_lines += ["", "### 协作体量提示", *advisories]
+
+    lines += [
+        "",
+        f"<details><summary>展开详细变更清单与抽查提示（逻辑 {len(logic)} / 机械 {len(mechanical)}）</summary>",
+        "",
+        *detail_lines,
+        "",
+        "</details>",
+        "",
+        "_由 `ai-devkit ci mr-review` 自动幂等更新 — 合并仍须遵循分级人工审批边界。_",
+    ]
     return "\n".join(lines) + "\n"
 
 

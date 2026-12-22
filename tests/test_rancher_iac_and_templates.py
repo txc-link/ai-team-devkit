@@ -119,7 +119,7 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
             REPO_ROOT / "deploy" / "rancher" / "multica" / "github-pr-radar.example.yaml"
         ).read_text(encoding="utf-8")
         self.assertIn('command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon"]', radar_yaml)
-        self.assertIn("multica-agent-runtime:devkit2.4.1", radar_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.5.0", radar_yaml)
         self.assertNotIn("configMap", radar_yaml)
         self.assertNotIn("radar-loop.py", radar_yaml)
         self.assertNotIn("git clone", radar_yaml)
@@ -127,22 +127,22 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         agent_df = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "Dockerfile.agent-runtime"
         ).read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.4.1", agent_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.5.0", agent_df)
         self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", agent_df)
         self.assertIn("radar-daemon --help", agent_df)
 
         arc_df = (REPO_ROOT / "deploy" / "rancher" / "arc" / "Dockerfile.arc-runner").read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.4.1", arc_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.5.0", arc_df)
 
         runner_vals = (
             REPO_ROOT / "deploy" / "rancher" / "arc" / "values-runner.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("arc-runner:2.339.1-devkit2.4.1", runner_vals)
+        self.assertIn("arc-runner:2.339.1-devkit2.5.0", runner_vals)
 
         runtime_yaml = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "multica-agent-runtime.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("multica-agent-runtime:devkit2.4.1", runtime_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.5.0", runtime_yaml)
 
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
         for needle in (

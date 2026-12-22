@@ -26,6 +26,7 @@ from .multica import (
     verify_repo_project_identity,
 )
 from .onboard import (
+    check_profile_readiness,
     check_repo_ssot,
     check_toolchain,
     fetch_team_registry_skills,
@@ -45,6 +46,7 @@ def _load(args: argparse.Namespace):
 
 def _cmd_init(args: argparse.Namespace) -> int:
     tags = [t.strip() for t in args.runner_tags.split(",") if t.strip()] if args.runner_tags else None
+    raw_stacks = [s.strip() for item in (args.stack or []) for s in str(item).split(",") if s.strip()]
     res = init_repository(
         Path(args.path),
         project_name=args.name,
@@ -64,6 +66,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         with_ci=not args.no_ci,
         with_loader=args.with_loader,
         l3=args.l3,
+        profile=args.profile,
+        stacks=raw_stacks or None,
         force=args.force,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -80,6 +84,8 @@ def _cmd_gates(args: argparse.Namespace) -> int:
 def _cmd_onboard(args: argparse.Namespace) -> int:
     cfg = _load(args)
     results = check_toolchain() + check_repo_ssot(cfg)
+    if args.target_level:
+        results += check_profile_readiness(cfg, args.target_level)
     if args.check_infra:
         if cfg.gitlab_api_url:
             results.append(probe_endpoint("gitlab_api", cfg.gitlab_api_url))
@@ -248,7 +254,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--runner-tags", default="docker,linux")
     p_init.add_argument("--no-ci", action="store_true")
     p_init.add_argument("--with-loader", action="store_true", help="Also scaffold tools/ci/_devkit_loader.py with CI hard-lock")
-    p_init.add_argument("--l3", action="store_true", help="Enable L3 two-team delivery defaults: require_two_team_review, auto_tier2_two_team & pinned loader")
+    p_init.add_argument("--l3", action="store_true", help="Alias for --profile l3-full")
+    p_init.add_argument("--profile", choices=("", "l2", "l3-lite", "l3-full", "l4-multica"), default="", help="Onboarding profile tier")
+    p_init.add_argument("--stack", action="append", default=[], help="Primary language stack(s): python,typescript,go,rust,java (repeatable or comma-separated)")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
@@ -262,6 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_onb = sub.add_parser("onboard", help="Verify teammate toolchain, SSOT & optional infra readiness")
     p_onb.add_argument("--skip-gates", action="store_true")
     p_onb.add_argument("--check-infra", action="store_true")
+    p_onb.add_argument("--target-level", choices=("", "l2", "l3-lite", "l3-full", "l4-multica"), default="", help="Verify incremental readiness for target profile tier")
     p_onb.add_argument("--json", action="store_true")
     p_onb.set_defaults(func=_cmd_onboard)
 

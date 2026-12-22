@@ -20,6 +20,66 @@ from .gates.engine import run_gates
 from .loader_guard import render_devkit_loader_template
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
+VALID_PROFILES: tuple[str, ...] = ("l2", "l3-lite", "l3-full", "l4-multica")
+VALID_STACKS: tuple[str, ...] = ("python", "typescript", "go", "rust", "java")
+STACK_DEFAULT_CI_COMMANDS: dict[str, dict[str, str]] = {
+    "python": {"test": "python -m unittest discover -s tests -v", "lint": "python -m compileall -q ."},
+    "typescript": {"test": "npm test", "lint": "npm run lint", "typecheck": "npx tsc --noEmit"},
+    "go": {"test": "go test ./...", "lint": "go vet ./..."},
+    "rust": {"test": "cargo test", "lint": "cargo clippy --all-targets"},
+    "java": {"test": "./gradlew test", "build": "./gradlew build -x test"},
+}
+
+
+def _resolve_profile_flags(profile: str, *, l3: bool, with_loader: bool) -> tuple[str, dict[str, bool]]:
+    eff = (profile or "").strip().lower()
+    if not eff and l3:
+        eff = "l3-full"
+    if eff and eff not in VALID_PROFILES:
+        raise ValueError(f"unsupported profile {profile!r}; expected one of {', '.join(VALID_PROFILES)}")
+    if eff == "l4-multica":
+        return eff, {
+            "require_two_team_review": True,
+            "require_reviewed_sha": True,
+            "strict_reviewer_identity": True,
+            "auto_tier2_two_team": True,
+            "require_test_integrity": True,
+            "require_allowed_paths": True,
+            "with_loader": True,
+            "two_team_workflow": True,
+        }
+    if eff == "l3-full":
+        return eff, {
+            "require_two_team_review": True,
+            "require_reviewed_sha": True,
+            "strict_reviewer_identity": True,
+            "auto_tier2_two_team": True,
+            "require_test_integrity": True,
+            "require_allowed_paths": False,
+            "with_loader": True,
+            "two_team_workflow": True,
+        }
+    if eff == "l3-lite":
+        return eff, {
+            "require_two_team_review": True,
+            "require_reviewed_sha": True,
+            "strict_reviewer_identity": False,
+            "auto_tier2_two_team": False,
+            "require_test_integrity": False,
+            "require_allowed_paths": False,
+            "with_loader": True,
+            "two_team_workflow": False,
+        }
+    return eff or "l2", {
+        "require_two_team_review": False,
+        "require_reviewed_sha": False,
+        "strict_reviewer_identity": False,
+        "auto_tier2_two_team": False,
+        "require_test_integrity": False,
+        "require_allowed_paths": False,
+        "with_loader": bool(with_loader),
+        "two_team_workflow": False,
+    }
 
 
 def _write_if_needed(path: Path, content: str, *, force: bool = False) -> str:
@@ -58,15 +118,25 @@ def _render_config_yaml(
     ci_python_image: str,
     runner_tags: list[str],
     required_skills: list[str],
+    project_profile: str = "",
+    project_stacks: list[str] | None = None,
+    ci_test_command: str = "",
     require_two_team_review: bool = False,
     require_reviewed_sha: bool = False,
+    strict_reviewer_identity: bool = False,
     auto_tier2_two_team: bool = False,
+    require_test_integrity: bool = False,
+    require_allowed_paths: bool = False,
 ) -> str:
     tags_json = json.dumps(runner_tags, ensure_ascii=False)
     skills_json = json.dumps(required_skills, ensure_ascii=False)
+    stacks_json = json.dumps(project_stacks or ["python"], ensure_ascii=False)
     req_two_team_s = "true" if require_two_team_review else "false"
     req_rsha_s = "true" if require_reviewed_sha else "false"
+    strict_id_s = "true" if strict_reviewer_identity else "false"
     auto_t2_s = "true" if auto_tier2_two_team else "false"
+    req_ti_s = "true" if require_test_integrity else "false"
+    req_ap_s = "true" if require_allowed_paths else "false"
     env_prefix = "".join(ch if ch.isalnum() else "_" for ch in project_name.upper()).strip("_") or "AI_DEVKIT"
     api_url = f"https://{gitlab_host}/api/v4" if gitlab_host else ""
     forge_val = forge if forge in ("gitlab", "github", "dual") else "auto"
@@ -76,6 +146,8 @@ def _render_config_yaml(
             "project:",
             f'  name: "{project_name}"',
             f'  slug: "{project_slug}"',
+            f'  profile: "{project_profile}"',
+            f"  stacks: {stacks_json}",
             f'  default_branch: "{default_branch}"',
             f'  work_item_prefix: "{work_item_prefix}"',
             f'  env_prefix: "{env_prefix}"',
@@ -124,10 +196,16 @@ def _render_config_yaml(
             "  max_repair_rounds: 2",
             f"  auto_tier2_two_team: {auto_t2_s}",
             "",
+            "ci:",
+            f'  test_command: "{ci_test_command}"',
+            "",
             "gates:",
             '  enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]',
             f"  require_two_team_review: {req_two_team_s}",
             f"  require_reviewed_sha: {req_rsha_s}",
+            f"  strict_reviewer_identity: {strict_id_s}",
+            f"  require_test_integrity: {req_ti_s}",
+            f"  require_allowed_paths: {req_ap_s}",
             "  max_file_lines: 800",
             "  max_root_agents_lines: 120",
             '  baselines_dir: "tools/gates/baselines"',
@@ -161,6 +239,8 @@ def init_repository(
     with_ci: bool = True,
     with_loader: bool = False,
     l3: bool = False,
+    profile: str = "",
+    stacks: list[str] | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
     root = target_dir.resolve()
@@ -172,9 +252,15 @@ def init_repository(
         eff_forge = "gitlab"
     include_gitlab = eff_forge in ("gitlab", "dual")
     include_github = eff_forge in ("github", "dual")
-    eff_require_two_team = bool(l3)
-    eff_auto_tier2 = bool(l3)
-    eff_with_loader = bool(with_loader or l3)
+    eff_profile, pflags = _resolve_profile_flags(profile, l3=l3, with_loader=with_loader)
+    eff_stacks = [s.strip().lower() for s in (stacks or ["python"]) if s and s.strip()]
+    for st in eff_stacks:
+        if st not in VALID_STACKS:
+            raise ValueError(f"unsupported stack {st!r}; expected one of {', '.join(VALID_STACKS)}")
+    primary_stack = eff_stacks[0] if eff_stacks else "python"
+    ci_test_cmd = STACK_DEFAULT_CI_COMMANDS.get(primary_stack, {}).get("test", "")
+    eff_with_loader = pflags["with_loader"]
+    eff_l3 = bool(l3 or eff_profile in ("l3-full", "l4-multica"))
     actions: dict[str, str] = {}
 
     required_skills = [
@@ -204,9 +290,15 @@ def init_repository(
         ci_python_image=ci_python_image,
         runner_tags=tags,
         required_skills=required_skills,
-        require_two_team_review=eff_require_two_team,
-        require_reviewed_sha=eff_require_two_team,
-        auto_tier2_two_team=eff_auto_tier2,
+        project_profile=eff_profile,
+        project_stacks=eff_stacks,
+        ci_test_command=ci_test_cmd,
+        require_two_team_review=pflags["require_two_team_review"],
+        require_reviewed_sha=pflags["require_reviewed_sha"],
+        strict_reviewer_identity=pflags["strict_reviewer_identity"],
+        auto_tier2_two_team=pflags["auto_tier2_two_team"],
+        require_test_integrity=pflags["require_test_integrity"],
+        require_allowed_paths=pflags["require_allowed_paths"],
     )
     actions[".ai-devkit.yml"] = _write_if_needed(root / ".ai-devkit.yml", cfg_text, force=force)
 
@@ -261,13 +353,16 @@ def init_repository(
             force=force,
         )
         if with_ci:
-            for src_name, dst_rel in (
+            wf_specs = [
                 ("github_ci.yml.tmpl", ".github/workflows/ci.yml"),
                 ("github_pr_hygiene.yml.tmpl", ".github/workflows/pr-hygiene.yml"),
                 ("github_merge_queue.yml.tmpl", ".github/workflows/pr-merge-queue-and-radar.yml"),
                 ("github_flywheel.yml.tmpl", ".github/workflows/scheduled-flywheel.yml"),
                 ("github_multica_triage_relay.yml.tmpl", ".github/workflows/multica-triage-relay.yml"),
-            ):
+            ]
+            if pflags["two_team_workflow"]:
+                wf_specs.append(("github_two_team_review.yml.tmpl", ".github/workflows/two-team-review.yml"))
+            for src_name, dst_rel in wf_specs:
                 tmpl = (TEMPLATES_DIR / src_name).read_text(encoding="utf-8")
                 rendered = tmpl.format(
                     default_branch=default_branch,
@@ -325,6 +420,8 @@ def init_repository(
         "repo_root": str(root),
         "project_name": name,
         "forge": eff_forge,
-        "l3": bool(l3),
+        "profile": eff_profile,
+        "stacks": eff_stacks,
+        "l3": eff_l3,
         "actions": actions,
     }

@@ -19,6 +19,8 @@ from typing import Any, Mapping
 from ..config import DevKitConfig
 from ..forge.env import append_github_step_summary
 from ..forge.github import GitHubClient
+from ..gates.scope_guard import check_allowed_paths_scope, resolve_allowed_paths
+from ..gates.two_team_sod import TRAILER_REVIEWED_SHA_RE, clean_meta_value, is_placeholder
 from ..telemetry import deterministic_trace_id, emit_otel_span
 from ..tier_policy import classify_files_tier, explain_files_tier, explain_mr_tier
 from .mr_review_context import (
@@ -333,12 +335,24 @@ def run_mr_review(
             ]
         coverage = f"{len(packed)} chunk(s), {omitted_count} omitted"
 
+    total_add = sum(x["added"] for x in logic + mechanical)
+    total_del = sum(x["deleted"] for x in logic + mechanical)
+    rsha_m = TRAILER_REVIEWED_SHA_RE.search(pr_body)
+    prev_sha = clean_meta_value(rsha_m.group(1)) if rsha_m and not is_placeholder(rsha_m.group(1)) else ""
+    delta_summary = f"`+{total_add}/-{total_del}`" + (f" (since `{prev_sha[:8]}`)" if prev_sha else "")
+    allowed_pats, _ = resolve_allowed_paths(cfg.repo_root, pr_body)
+    if allowed_pats:
+        sc_ok, sc_oos, _ = check_allowed_paths_scope(all_files, allowed_pats)
+        scope_summary = "OK" if sc_ok else f"⚠️ {len(sc_oos)} out-of-scope"
+    else:
+        scope_summary = "unscoped"
+
     markdown = render_review_cockpit(
         cfg, tier=tier, work_item=work_item, author_model=author_model, reviewer_model=reviewer_model,
         logic=logic, mechanical=mechanical, area_counts=area_counts, p1_findings=p1_findings,
         tier3_questions=tier3_questions, status=status, commit_sha=commit_sha, coverage=coverage,
         cross_file_risks=cross_file_risks, tier_reasons=tier_reasons, spot_checks=spot_checks,
-        overlaps=overlaps, forge=eff_forge,
+        overlaps=overlaps, forge=eff_forge, delta_summary=delta_summary, scope_summary=scope_summary,
     )
     meta: dict[str, Any] = {
         "forge": eff_forge, "tier": tier, "tier_reasons": tier_reasons, "work_item": work_item,
