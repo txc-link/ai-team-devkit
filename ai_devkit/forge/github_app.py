@@ -17,6 +17,7 @@ import urllib.request
 
 API_VERSION = "2022-11-28"
 REVIEW_ATTESTATION_MARKER_RE = re.compile(r"<!--\s*ai-devkit-review-sig:v1:([0-9a-f]{64})\s*-->", re.I)
+REVIEW_PATCH_ATTESTATION_MARKER_RE = re.compile(r"<!--\s*ai-devkit-review-patch-sig:v1:([0-9a-f]{64})\s*-->", re.I)
 APP_PERMISSION_SCOPES: dict[str, dict[str, str] | None] = {
     "bot": {"contents": "write", "pull_requests": "write", "issues": "write", "metadata": "read"},
     "radar": {"contents": "read", "pull_requests": "write", "issues": "write", "metadata": "read"},
@@ -302,6 +303,11 @@ def format_review_attestation_marker(sig_hex: str) -> str:
     return f"<!-- ai-devkit-review-sig:v1:{sig_hex.strip().lower()} -->"
 
 
+def format_review_patch_attestation_marker(sig_hex: str) -> str:
+    """Format an HMAC-SHA256 patch-id attestation marker for rebase-safe verification."""
+    return f"<!-- ai-devkit-review-patch-sig:v1:{sig_hex.strip().lower()} -->"
+
+
 def verify_review_attestation(
     body: str,
     secret: str,
@@ -313,26 +319,32 @@ def verify_review_attestation(
     reviewer: str,
     patch_id: str = "",
 ) -> tuple[bool, str]:
-    """Verify embedded HMAC-SHA256 review attestation marker using constant-time comparison."""
+    """Verify embedded HMAC-SHA256 review attestation marker (HEAD SHA or rebase-safe patch-id)."""
     key = str(secret or "").strip()
     if not key:
         return False, "review HMAC secret is empty"
-    matches = REVIEW_ATTESTATION_MARKER_RE.findall(body or "")
-    if len(matches) != 1:
+    sha_matches_list = REVIEW_ATTESTATION_MARKER_RE.findall(body or "")
+    pid_matches_list = REVIEW_PATCH_ATTESTATION_MARKER_RE.findall(body or "")
+    if len(sha_matches_list) > 1 or len(pid_matches_list) > 1:
+        return False, "duplicate ai-devkit-review-sig:v1 attestation marker"
+    if not sha_matches_list and not pid_matches_list:
         return False, "missing or duplicate ai-devkit-review-sig:v1 attestation marker"
-    actual = matches[0].lower()
-    targets = [t for t in (str(head_sha or "").strip(), str(patch_id or "").strip()) if t]
-    if not targets:
+    eff_sha = str(head_sha or "").strip()
+    eff_pid = str(patch_id or "").strip()
+    if not (eff_sha or eff_pid):
         return False, "head_sha or patch_id required to verify review attestation"
-    for tgt in targets:
-        expected = sign_review_attestation(
-            key,
-            repo=repo,
-            pr_number=pr_number,
-            head_sha=tgt,
-            verdict=verdict,
-            reviewer=reviewer,
+    if len(sha_matches_list) == 1 and eff_sha:
+        expected_sha = sign_review_attestation(
+            key, repo=repo, pr_number=pr_number, head_sha=eff_sha, verdict=verdict, reviewer=reviewer,
         )
-        if hmac.compare_digest(actual, expected):
+        if hmac.compare_digest(sha_matches_list[0].lower(), expected_sha):
             return True, "verified HMAC-SHA256 review attestation"
+    if eff_pid:
+        expected_pid = sign_review_attestation(
+            key, repo=repo, pr_number=pr_number, head_sha="", patch_id=eff_pid, verdict=verdict, reviewer=reviewer,
+        )
+        if len(pid_matches_list) == 1 and hmac.compare_digest(pid_matches_list[0].lower(), expected_pid):
+            return True, "verified HMAC-SHA256 patch-id review attestation"
+        if len(sha_matches_list) == 1 and hmac.compare_digest(sha_matches_list[0].lower(), expected_pid):
+            return True, "verified HMAC-SHA256 patch-id review attestation"
     return False, "HMAC-SHA256 review attestation mismatch"

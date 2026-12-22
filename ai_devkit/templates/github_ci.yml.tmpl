@@ -206,7 +206,7 @@ jobs:
           if-no-files-found: ignore
 
   multica-notify:
-    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    if: (!cancelled()) && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     needs: [mechanical-gates-and-secrets, unit-tests]
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
     continue-on-error: true

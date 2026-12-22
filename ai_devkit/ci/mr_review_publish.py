@@ -13,6 +13,7 @@ from ..config import DevKitConfig
 from ..forge.github import GitHubClient
 from ..forge.github_app import (
     format_review_attestation_marker,
+    format_review_patch_attestation_marker,
     mint_installation_token,
     resolve_reviewer_app_credentials,
     sign_review_attestation,
@@ -541,6 +542,12 @@ def submit_independent_bot_review(
             verdict="APPROVE", reviewer=eff_reviewer, patch_id=eff_pid,
         )
         lines.append(format_review_attestation_marker(sig))
+        if eff_pid:
+            pid_sig = sign_review_attestation(
+                hmac_secret, repo=eff_repo, pr_number=pr_number, head_sha="",
+                verdict="APPROVE", reviewer=eff_reviewer, patch_id=eff_pid,
+            )
+            lines.append(format_review_patch_attestation_marker(pid_sig))
         signed = True
     body = "\n".join(lines) + "\n"
     if dry_run:

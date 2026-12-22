@@ -82,11 +82,22 @@ def _is_assertion_line(text: str) -> bool:
     return any(pat.search(text) for pat in _ASSERTION_PATTERNS)
 
 
-def _has_reason_and_ticket(lines: list[str], idx: int) -> bool:
+def _has_reason_and_ticket(hunk: list[str], idx: int) -> bool:
     lo = max(0, idx - 2)
-    hi = min(len(lines), idx + 3)
-    window = " ".join(lines[lo:hi])
-    return bool(_TICKET_REF_RE.search(window) and _REASON_HINT_RE.search(window))
+    hi = min(len(hunk), idx + 3)
+    added_window = " ".join(h[1:] for h in hunk[lo:hi] if h.startswith("+"))
+    if not _TICKET_REF_RE.search(added_window):
+        return False
+    # Strip skip markers, ticket refs, and punctuation so bare `@unittest.skip("#1")` fails.
+    scrubbed = added_window
+    for _, pat in _SKIP_MARKER_PATTERNS:
+        scrubbed = pat.sub(" ", scrubbed)
+    scrubbed = _TICKET_REF_RE.sub(" ", scrubbed)
+    if re.search(r"\breason\s*=\s*['\"]?\s*[A-Za-z0-9\u4e00-\u9fff]{4,}", scrubbed, re.I):
+        return True
+    meaningful = re.sub(r"\breason\b", " ", scrubbed, flags=re.I)
+    alpha_cjk = re.findall(r"[A-Za-z\u4e00-\u9fff]", meaningful)
+    return len(alpha_cjk) >= 6
 
 
 def _split_diff_files(diff_text: str) -> list[tuple[str, list[str]]]:
@@ -117,6 +128,27 @@ def count_non_test_deleted_lines(diff_text: str) -> int:
             if ln.startswith("-") and not ln.startswith("---"):
                 total += 1
     return total
+
+
+def count_non_test_net_code_deletions(diff_text: str) -> int:
+    """Count net deleted production code lines (excluding comments/blanks/docs/tests)."""
+    added = 0
+    deleted = 0
+    for rel, lines in _split_diff_files(diff_text):
+        if not _is_measurable_source(rel):
+            continue
+        for ln in lines:
+            if ln.startswith(("+++", "---")):
+                continue
+            if ln.startswith(("+", "-")):
+                body = ln[1:].strip()
+                if not body or body.startswith(("#", "//", "/*", "*")):
+                    continue
+                if ln.startswith("+"):
+                    added += 1
+                else:
+                    deleted += 1
+    return max(0, deleted - added)
 
 
 def check_test_diff_integrity(
@@ -155,7 +187,7 @@ def check_test_diff_integrity(
                     for label, pat in _SKIP_MARKER_PATTERNS:
                         if label in seen_skip_labels:
                             continue
-                        if pat.search(content) and not _has_reason_and_ticket(raw_contents, idx):
+                        if pat.search(content) and not _has_reason_and_ticket(hunk, idx):
                             seen_skip_labels.add(label)
                             violations.append(
                                 f"test integrity: {rel} adds {label} without explicit reason and ticket ref (#N or PROJ-123)"

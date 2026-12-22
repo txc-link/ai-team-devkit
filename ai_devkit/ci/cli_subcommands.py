@@ -391,6 +391,8 @@ def register_ci_subcommands(
             append_github_step_summary(md)
             if args.post_issue and not args.offline:
                 digest["posted_issue"] = northstar.post_northstar_github_issue(cfg, digest)
+                if (digest.get("auto_merge_escape") or {}).get("downgrade_recommended"):
+                    digest["risk_advisory_issue"] = northstar.post_risk_advisory_github_issue(cfg, digest)
         print(json.dumps(digest, indent=2, ensure_ascii=False) if args.json else md)
         return 0
 
