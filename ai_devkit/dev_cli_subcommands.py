@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-from . import github_ops, multica_kb, radar, radar_cache, worktree_gc
+from . import evolution, github_ops, multica_kb, radar, radar_cache, worktree_gc
 from .forge.github import GitHubClient
 from .forge.github_app import (
     APP_PERMISSION_SCOPES,
@@ -175,6 +175,37 @@ def register_dev_subcommands(
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0
 
+    def _cmd_evolution_record(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        try:
+            res = evolution.record_evolution_entry(
+                cfg,
+                defect_class=args.defect_class,
+                summary=args.summary,
+                level=args.level,
+                gate_paths=args.gate_path,
+                rule_text=args.rule,
+                source=args.source,
+                pr_ref=args.pr,
+                work_item=args.work_item,
+                author_model=args.author_model,
+                reviewer=args.reviewer,
+                entry_id=args.entry_id,
+                dedup_by=args.dedup_by,
+                sync_agents=not args.no_sync_agents,
+                allow_missing_paths=args.allow_missing_paths,
+                dry_run=args.dry_run,
+            )
+        except ValueError as exc:
+            res = {"ok": False, "error": str(exc)}
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") else 1
+
+    def _cmd_evolution_list(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        print(json.dumps(evolution.list_evolution_entries(cfg), indent=2, ensure_ascii=False))
+        return 0
+
     p_rad = sub.add_parser("radar", help="Local Flight Radar across PRs/MRs and linked worktrees")
     rsub = p_rad.add_subparsers(dest="radar_cmd", required=True)
     rs = rsub.add_parser("status", help="Show 4-section PR/MR & worktree status")
@@ -248,3 +279,25 @@ def register_dev_subcommands(
     kp.add_argument("--folder-id", default="")
     kp.add_argument("--dry-run", action="store_true")
     kp.set_defaults(func=_cmd_kb_publish)
+
+    p_evo = sub.add_parser("evolution", help="Evolution ledger (`ledger.jsonl`) & AGENTS.md contract automation")
+    esub = p_evo.add_subparsers(dest="evolution_cmd", required=True)
+    er = esub.add_parser("record", help="Deduplicate and append a review-intercepted defect into ledger.jsonl")
+    er.add_argument("--defect-class", required=True)
+    er.add_argument("--summary", required=True)
+    er.add_argument("--level", choices=evolution.VALID_ENFORCEMENT_LEVELS, default="E2")
+    er.add_argument("--gate-path", action="append", default=[])
+    er.add_argument("--rule", default="")
+    er.add_argument("--source", default="review-intercept")
+    er.add_argument("--pr", default="")
+    er.add_argument("--work-item", default="")
+    er.add_argument("--author-model", default="")
+    er.add_argument("--reviewer", default="")
+    er.add_argument("--id", dest="entry_id", default="")
+    er.add_argument("--dedup-by", choices=("defect", "class"), default="defect")
+    er.add_argument("--no-sync-agents", action="store_true")
+    er.add_argument("--allow-missing-paths", action="store_true")
+    er.add_argument("--dry-run", action="store_true")
+    er.set_defaults(func=_cmd_evolution_record)
+    el = esub.add_parser("list", help="List entries stored in tools/evolution/ledger.jsonl")
+    el.set_defaults(func=_cmd_evolution_list)

@@ -32,3 +32,4 @@ Keep synchronized with `tools/evolution/ledger.jsonl`.
 | :--- | :--- | :--- | :--- |
 | `architecture-cycle-and-bloat` | No files > 800 lines, no Python SCC cycles, no undefined symbols, no baseline inflation. | `.ai-devkit.yml`, `ai_devkit/gates/` | `E3` |
 | `internal-reference-leak` | Zero hardcoded private IPs, org slugs, or secrets in tracked files. | `tests/test_onboard_and_skills.py` | `E2` |
+| `two-team-sod-enforcement` | PR/MR two-team metadata enforces cross-vendor reviewer exclusivity, verdict validity, and commit trailer consistency. | `ai_devkit/gates/two_team_sod.py`, `ai_devkit/gates/mr_hygiene.py` | `E3` |

@@ -179,3 +179,145 @@ def backfill_review_scores(
         sent += 1 if res.get("sent") else 0
         failed += 0 if res.get("sent") else 1
     return {"enabled": True, "attempted": attempted, "sent": sent, "failed": failed}
+
+
+def emit_two_team_review_telemetry(
+    *,
+    repo: str,
+    number: int | str,
+    sha: str = "",
+    author_model: str = "",
+    reviewer: str = "",
+    verdict: str = "",
+    sod_passed: bool = True,
+    rework_rounds: int = 0,
+    first_pass_approved: bool | None = None,
+    p1_intercepted: int = 0,
+    tier: str = "",
+    cfg: Any = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Emit OTel span and deterministic Langfuse scores for one two-team review (fail-open)."""
+    rework_i = max(0, int(rework_rounds or 0))
+    p1_i = max(0, int(p1_intercepted or 0))
+    norm_verdict = str(verdict or "").strip().upper()
+    first_pass = (
+        (norm_verdict == "APPROVE" and bool(sod_passed) and rework_i == 0)
+        if first_pass_approved is None
+        else bool(first_pass_approved)
+    )
+    trace_id = deterministic_trace_id(repo, number, sha)
+    tags = ["two-team", tier] if tier else ["two-team"]
+    span = emit_otel_span(
+        name="ai_devkit.two_team_review",
+        trace_id=trace_id,
+        attributes={
+            "repo": repo,
+            "change_number": str(number),
+            "author_model": author_model,
+            "independent_reviewer": reviewer,
+            "review_verdict": norm_verdict,
+            "sod_passed": bool(sod_passed),
+            "first_pass_approved": first_pass,
+            "rework_rounds": rework_i,
+            "p1_intercepted": p1_i,
+            "tier": tier,
+        },
+        tags=tags,
+        cfg=cfg,
+        env=env,
+        timeout=timeout,
+    )
+    scores: dict[str, dict[str, Any]] = {}
+    if not span.get("skipped"):
+        for sname, sval in (
+            ("two_team_first_pass", 1.0 if first_pass else 0.0),
+            ("two_team_rework_rounds", float(rework_i)),
+            ("two_team_p1_intercepted", float(p1_i)),
+        ):
+            sid = hashlib.sha256(f"{trace_id}:{sname}".encode("utf-8")).hexdigest()[:24]
+            scores[sname] = post_langfuse_score(
+                trace_id=trace_id,
+                name=sname,
+                value=sval,
+                comment=f"verdict={norm_verdict or 'n/a'} sod={bool(sod_passed)}",
+                score_id=sid,
+                cfg=cfg,
+                env=env,
+                timeout=timeout,
+            )
+    return {
+        "enabled": not span.get("skipped", False),
+        "trace_id": trace_id,
+        "span": span,
+        "scores": scores,
+    }
+
+
+def backfill_two_team_metrics(
+    cfg: Any,
+    metrics: Mapping[str, Any],
+    *,
+    repo: str = "",
+    window_days: int = 7,
+    week_key: str = "",
+    env: Mapping[str, str] | None = None,
+    timeout: float = 5.0,
+) -> dict[str, Any]:
+    """Emit weekly two-team KPI summary span and scores to Langfuse (strictly fail-open)."""
+    host, _, _ = resolve_langfuse_config(cfg, env)
+    if not host:
+        return {"enabled": False, "attempted": 0, "sent": 0, "failed": 0}
+    eff_repo = repo or str(getattr(cfg, "project_name", "") or DEFAULT_SERVICE_NAME)
+    eff_week = str(week_key or time.strftime("%Y-%m-%d", time.gmtime()))[:10]
+    trace_id = deterministic_trace_id(eff_repo, f"two-team-weekly-{eff_week}-{int(window_days)}")
+    span = emit_otel_span(
+        name="ai_devkit.two_team_weekly_metrics",
+        trace_id=trace_id,
+        attributes={
+            "repo": eff_repo,
+            "window_days": int(window_days),
+            "reviewed_prs": int(metrics.get("reviewed_prs") or 0),
+            "first_pass_approval_rate_pct": metrics.get("first_pass_approval_rate_pct"),
+            "avg_rework_rounds": metrics.get("avg_rework_rounds"),
+            "p1_interception_rate_pct": metrics.get("p1_interception_rate_pct"),
+            "p1_intercepted": int(metrics.get("p1_intercepted") or 0),
+            "p1_escaped": int(metrics.get("p1_escaped") or 0),
+        },
+        tags=["two-team", "northstar"],
+        cfg=cfg,
+        env=env,
+        timeout=timeout,
+    )
+    attempted = sent = failed = 0
+    for src_key, score_name in (
+        ("first_pass_approval_rate_pct", "two_team_first_pass_approval_rate_pct"),
+        ("avg_rework_rounds", "two_team_avg_rework_rounds"),
+        ("p1_interception_rate_pct", "two_team_p1_interception_rate_pct"),
+    ):
+        raw_val = metrics.get(src_key)
+        if raw_val is None:
+            continue
+        attempted += 1
+        sid = hashlib.sha256(f"{trace_id}:{score_name}".encode("utf-8")).hexdigest()[:24]
+        res = post_langfuse_score(
+            trace_id=trace_id,
+            name=score_name,
+            value=float(raw_val),
+            comment=f"window={int(window_days)}d reviewed={int(metrics.get('reviewed_prs') or 0)}",
+            score_id=sid,
+            cfg=cfg,
+            env=env,
+            timeout=timeout,
+        )
+        sent += 1 if res.get("sent") else 0
+        failed += 0 if res.get("sent") else 1
+    return {
+        "enabled": True,
+        "trace_id": trace_id,
+        "span_sent": bool(span.get("sent")),
+        "attempted": attempted,
+        "sent": sent,
+        "failed": failed,
+    }
