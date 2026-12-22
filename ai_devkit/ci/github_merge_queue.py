@@ -11,6 +11,7 @@ import urllib.error
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient, is_github_bot, normalize_pr
+from ..gates.scope_guard import check_allowed_paths_scope, parse_allowed_paths_from_text
 from ..gates.two_team_sod import (
     TRAILER_REVIEWED_PATCH_ID_RE,
     extract_commit_author_models,
@@ -351,6 +352,8 @@ def process_github_queue(
         t3_ok = verify_tier3_label_actor(label_events, members=members)[0] if tier == "Tier-3" else None
         sod_ok: bool | None = None
         sod_reason = ""
+        scope_viol = False
+        scope_reason = ""
         if trigger == "auto_tier2_two_team":
             commit_authors, commits_ok = _fetch_pr_commit_authors_github(client, num)
             ev_reviews: list[dict[str, Any]] = []
@@ -368,6 +371,10 @@ def process_github_queue(
                 sod_ok, sod_reason = False, ev_fetch_err
             else:
                 desc_txt = str(pr.get("description") or pr.get("body") or "")
+                allowed_pats = parse_allowed_paths_from_text(desc_txt)
+                if allowed_pats:
+                    sc_ok, _, scope_reason = check_allowed_paths_scope(files, allowed_pats)
+                    scope_viol = not sc_ok
                 pr_patch_id = (
                     _fetch_pr_artifact_patch_id_github(client, pr)
                     if TRAILER_REVIEWED_PATCH_ID_RE.search(desc_txt)
@@ -396,7 +403,8 @@ def process_github_queue(
         decision, reason = evaluate_mr_candidate(
             cfg, pr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=need_zero_p1,
             auto_tier1=auto_tier1, auto_tier2_two_team=eff_auto_t2, two_team_sod_verified=sod_ok,
-            two_team_sod_reason=sod_reason, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
+            two_team_sod_reason=sod_reason, scope_violation=scope_viol, scope_violation_reason=scope_reason,
+            accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
             upvote_verified=up_ok, require_ff_rebase=require_ff,
         )
         res: dict[str, Any] = {

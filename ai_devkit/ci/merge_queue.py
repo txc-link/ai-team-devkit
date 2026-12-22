@@ -15,7 +15,9 @@ import urllib.parse
 import urllib.request
 
 from ..config import DevKitConfig
+from ..gates.scope_guard import check_allowed_paths_scope, parse_allowed_paths_from_text
 from ..gates.two_team_sod import (
+    TRAILER_REVIEWED_PATCH_ID_RE,
     extract_commit_author_models,
     is_auto_tier2_two_team_enabled,
     is_strict_reviewer_identity_enabled,
@@ -36,6 +38,7 @@ from .mq_policy import (
 )
 from .mq_safety import (
     check_gitlab_default_branch_ci,
+    fetch_gitlab_mr_artifact_patch_id,
     is_freeze_on_main_red_enabled,
     is_hotfix_bypass_pr,
     is_merge_queue_paused,
@@ -355,6 +358,7 @@ def process_gitlab_queue(
         t3_ok = verify_tier3_label_actor(_events(), members=members)[0] if tier == "Tier-3" else None
         sod_ok: bool | None = None
         sod_reason = ""
+        scope_viol, scope_reason = False, ""
         if trigger == "auto_tier2_two_team":
             commit_authors, commits_ok = _fetch_mr_commit_authors_gitlab(client, proj, iid)
             gl_notes: list[dict[str, Any]] = []
@@ -367,9 +371,15 @@ def process_gitlab_queue(
             if notes_err:
                 sod_ok, sod_reason = False, notes_err
             else:
+                desc_txt = str(mr.get("description") or mr.get("body") or "")
+                allowed_pats = parse_allowed_paths_from_text(desc_txt)
+                if allowed_pats:
+                    sc_ok, _, scope_reason = check_allowed_paths_scope(files, allowed_pats)
+                    scope_viol = not sc_ok
+                mr_pid = fetch_gitlab_mr_artifact_patch_id(cfg, client, proj, mr) if TRAILER_REVIEWED_PATCH_ID_RE.search(desc_txt) else ""
                 sod_ok, sod_reason = verify_two_team_sod_for_mr(
                     mr, commit_authors=commit_authors, commits_verified=commits_ok,
-                    cfg=cfg, head_sha=str(mr.get("sha") or ""), comments=gl_notes, env=env,
+                    cfg=cfg, head_sha=str(mr.get("sha") or ""), patch_id=mr_pid, comments=gl_notes, env=env,
                 )
         need_zero_p1 = (trigger in ("auto_tier1", "auto_tier2_two_team")) or (tier in req_tiers and tier != "Tier-1")
         ai_p1 = (
@@ -380,7 +390,8 @@ def process_gitlab_queue(
         decision, reason = evaluate_mr_candidate(
             cfg, mr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=need_zero_p1,
             auto_tier1=auto_tier1, auto_tier2_two_team=eff_auto_t2, two_team_sod_verified=sod_ok,
-            two_team_sod_reason=sod_reason, accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
+            two_team_sod_reason=sod_reason, scope_violation=scope_viol, scope_violation_reason=scope_reason,
+            accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
             upvote_verified=up_ok, require_ff_rebase=require_ff,
         )
         if decision == "skip":

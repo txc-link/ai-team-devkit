@@ -163,6 +163,8 @@ def evaluate_mr_candidate(
     auto_tier2_two_team: bool = False,
     two_team_sod_verified: bool | None = None,
     two_team_sod_reason: str = "",
+    scope_violation: bool = False,
+    scope_violation_reason: str = "",
     accept_upvotes: bool = True,
     tier3_approved_verified: bool | None = None,
     upvote_verified: bool | None = None,
@@ -190,6 +192,11 @@ def evaluate_mr_candidate(
                     return (
                         "skip",
                         f"Tier-2 auto-enqueue blocked: {two_team_sod_reason or 'native two-team SoD APPROVE required'}",
+                    )
+                if scope_violation:
+                    return (
+                        "skip",
+                        f"Tier-2 auto-enqueue blocked (scope drift): {scope_violation_reason or 'out-of-scope edits'}",
                     )
                 auto_tier2_active = True
             else:

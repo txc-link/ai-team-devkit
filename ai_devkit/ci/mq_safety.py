@@ -1,6 +1,7 @@
 """Merge queue runtime safety helpers: kill switch, main-red freeze & revert PR helper (stdlib-only)."""
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -203,3 +204,43 @@ def create_revert_pr_github(
         "pr_number": pr_num,
         "web_url": pr.get("web_url", ""),
     }
+
+
+def fetch_gitlab_mr_artifact_patch_id(
+    cfg: DevKitConfig,
+    client: Any,
+    project_id: str,
+    mr: Mapping[str, Any],
+) -> str:
+    """Lookup `patch_id` from completed GitLab MR review artifact matching MR head SHA."""
+    mr_sha = str(mr.get("sha") or "")
+    pipe = mr.get("head_pipeline") if isinstance(mr.get("head_pipeline"), Mapping) else {}
+    pipe_id = pipe.get("id")
+    if not (project_id and pipe_id and hasattr(client, "req") and hasattr(client, "req_raw")):
+        return ""
+    try:
+        jobs = client.req("GET", f"projects/{project_id}/pipelines/{pipe_id}/jobs?per_page=100")
+        rev_jobs = [
+            j for j in (jobs if isinstance(jobs, list) else [])
+            if isinstance(j, Mapping)
+            and str(j.get("name") or "") in ("mr-ai-review", "heterogeneous-ai-review")
+            and str(j.get("status") or "") == "success"
+        ]
+        if not rev_jobs:
+            return ""
+        latest = max(rev_jobs, key=lambda j: int(j.get("id") or 0))
+        for art_path in (cfg.review_artifact_path, "artifacts/mr-review.json", "artifacts/ai-review.json"):
+            try:
+                raw_art = client.req_raw(f"projects/{project_id}/jobs/{latest['id']}/artifacts/{art_path}")
+            except Exception:
+                continue
+            if not raw_art.strip():
+                continue
+            data = json.loads(raw_art)
+            if isinstance(data, dict) and (not mr_sha or str(data.get("commit_sha") or "").startswith(mr_sha[:8])):
+                pid = str(data.get("patch_id") or "").strip()
+                if pid:
+                    return pid
+    except Exception:
+        pass
+    return ""

@@ -20,6 +20,13 @@ from ..gates.two_team_sod import (
 )
 from ..telemetry import backfill_review_scores, backfill_two_team_metrics
 from .entropy_gc import count_baseline_items, summarize_debt_inventory
+from .northstar_escape import (
+    compute_auto_merge_escape_metrics,
+    is_auto_merged_candidate,
+    is_revert_or_hotfix_pr,
+    post_risk_advisory_github_issue,
+    render_escape_markdown_section,
+)
 from .review_feedback import collect_ai_review_feedback, collect_ai_review_feedback_github
 
 _FIX_DISPATCH_COMMENT_RE = re.compile(r"<!--\s*(?:ai-devkit-fix-(?:review|dispatch)|[a-z0-9_-]+-fix-review):", re.I)
@@ -349,6 +356,7 @@ def build_weekly_digest(
     env: Mapping[str, str] | None = None,
     sync_telemetry: bool = True,
     two_team_records: list[dict[str, Any]] | None = None,
+    merged_items: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=env)
     now = dt.datetime.now(dt.timezone.utc)
@@ -368,6 +376,7 @@ def build_weekly_digest(
         "tp": 0, "fp": 0, "pending": 0, "total_inline_p1": 0, "fp_hotspots": [], "items": [],
     }
     collected_two_team: list[dict[str, Any]] = []
+    collected_merged: list[dict[str, Any]] = []
     telemetry_repo = repo_slug or cfg.github_repo or cfg.project_name
 
     if not offline and eff_forge == "github":
@@ -386,6 +395,7 @@ def build_weekly_digest(
                 ]
                 mrs_in_window = len(recent_prs)
                 merged_mrs = len(recent_merged)
+                collected_merged = recent_merged
                 median_wait_h = _compute_wait_hours(recent_prs, now)
                 runs = gh.list_workflow_runs(per_page=100)
                 recent_runs = [
@@ -424,6 +434,7 @@ def build_weekly_digest(
                 ]
                 mrs_in_window = len(recent_mrs)
                 merged_mrs = len(recent_merged)
+                collected_merged = recent_merged
                 median_wait_h = _compute_wait_hours(recent_mrs, now)
                 pipes = gitlab_get_paginated(
                     eff_api, tok, f"projects/{eff_proj}/pipelines?updated_after={since}", per_page=100, max_pages=3
@@ -459,6 +470,14 @@ def build_weekly_digest(
     )
     pass_rate = round(pipeline_success / pipeline_total, 4) if pipeline_total else None
     merge_rate_pct = round((merged_mrs / mrs_in_window) * 100.0, 1) if mrs_in_window else None
+    eff_merged_items = merged_items if merged_items is not None else collected_merged
+    auto_merge_escape = compute_auto_merge_escape_metrics(
+        eff_merged_items,
+        max_escape_rate_pct=float(getattr(cfg, "northstar_max_escape_rate_pct", 5.0) or 5.0),
+        fpr_pct=kpi3.get("fpr_pct"),
+        first_pass_ci_rate_pct=first_pass_rate,
+        escape_window_days=days,
+    )
     telemetry_scores = (
         backfill_review_scores(cfg, kpi3, repo=telemetry_repo, env=env)
         if (sync_telemetry and not offline)
@@ -502,6 +521,11 @@ def build_weekly_digest(
             "two_team_first_pass_approval_rate_pct": two_team_metrics["first_pass_approval_rate_pct"],
             "two_team_avg_rework_rounds": two_team_metrics["avg_rework_rounds"],
             "two_team_p1_interception_rate_pct": two_team_metrics["p1_interception_rate_pct"],
+            "auto_merged_prs": auto_merge_escape["auto_merged_prs"],
+            "auto_merge_escaped_prs": auto_merge_escape["auto_merge_escaped_prs"],
+            "auto_merge_escape_rate_pct": auto_merge_escape["auto_merge_escape_rate_pct"],
+            "queue_lead_time_median_hours": auto_merge_escape["queue_lead_time_median_hours"],
+            "auto_merge_downgrade_recommended": auto_merge_escape["downgrade_recommended"],
             "median_review_wait_hours": median_wait_h,
             "escaped_incidents_recent": incidents["recent_entries"],
             "evolution_ledger_total": incidents["total_entries"],
@@ -511,6 +535,7 @@ def build_weekly_digest(
         "baselines": baselines,
         "review_feedback": kpi3,
         "two_team_metrics": two_team_metrics,
+        "auto_merge_escape": auto_merge_escape,
         "telemetry_scores": telemetry_scores,
         "telemetry_two_team": telemetry_two_team,
         "debt_inventory": debt,
@@ -547,6 +572,19 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
     tt_fp_cell = f"**{tt_fp_val:.1f}%**" if isinstance(tt_fp_val, (int, float)) else "N/A"
     tt_rw_cell = f"**{tt_rw_val:.2f}**" if isinstance(tt_rw_val, (int, float)) else "N/A"
     tt_p1_cell = f"**{tt_p1_val:.1f}%**" if isinstance(tt_p1_val, (int, float)) else "N/A"
+    esc_obj = digest.get("auto_merge_escape") or {}
+    esc_rate_val = k.get("auto_merge_escape_rate_pct")
+    if esc_rate_val is None:
+        esc_rate_val = esc_obj.get("auto_merge_escape_rate_pct")
+    esc_cell = (
+        f"**{esc_rate_val:.1f}%** ({int(k.get('auto_merge_escaped_prs') or esc_obj.get('auto_merge_escaped_prs') or 0)}/{int(k.get('auto_merged_prs') or esc_obj.get('auto_merged_prs') or 0)})"
+        if isinstance(esc_rate_val, (int, float))
+        else "N/A"
+    )
+    lead_val = k.get("queue_lead_time_median_hours")
+    if lead_val is None:
+        lead_val = esc_obj.get("queue_lead_time_median_hours")
+    lead_cell = f"**{lead_val:.2f} h**" if isinstance(lead_val, (int, float)) else "N/A"
     lines = [
         f"# AI 工程效能北极星周报 — `{digest.get('project', 'repo')}`（近 {digest.get('window_days', 7)} 天）",
         "",
@@ -570,12 +608,15 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
             f"| 双团队一次过审率 | {tt_fp_cell} (n={int(tt.get('reviewed_prs') or k.get('two_team_reviewed_prs') or 0)}) |",
             f"| 双团队平均返工轮次 | {tt_rw_cell} |",
             f"| 双团队 P1 拦截率 | {tt_p1_cell} |",
+            f"| 7 日自动合入逃逸率 | {esc_cell} |",
+            f"| 自动合入中位 Lead Time | {lead_cell} |",
             f"| 近 {digest.get('window_days', 7)} 天新增逃逸故障 | **{k.get('escaped_incidents_recent', 0)}** |",
             f"| 演进账本沉淀规则总数 | **{k.get('evolution_ledger_total', 0)}** |",
             f"| 剩余基线债务类别 | **{k.get('remaining_debt_classes', 0)}** |",
         ]
     )
     hotspots = (digest.get("review_feedback") or {}).get("fp_hotspots") or []
+    lines.extend(render_escape_markdown_section(esc_obj))
     if hotspots:
         lines += ["", "## AI 评审误报热点文件"]
         for hs in hotspots:

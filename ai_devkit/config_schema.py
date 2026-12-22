@@ -60,6 +60,7 @@ class DevKitConfig:
     team_skill_registry_url: str = ""
 
     langfuse_url: str = ""
+    northstar_max_escape_rate_pct: float = 5.0
 
     max_ai_net_lines: int = 350
     max_ai_business_files: int = 8
@@ -79,6 +80,7 @@ class DevKitConfig:
     require_test_integrity: bool = False
     min_diff_coverage_pct: float = 0.0
     coverage_report_path: str = ""
+    require_allowed_paths: bool = False
     gate_workers: int = 0
     custom_gates: list[dict[str, Any]] = field(default_factory=list)
     immutable_judge_paths: tuple[str, ...] = DEFAULT_IMMUTABLE_JUDGE_PATHS
