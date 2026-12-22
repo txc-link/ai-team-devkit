@@ -662,6 +662,16 @@ def register_ci_subcommands(
     cpp.add_argument("--pytest-args", default="")
     cpp.set_defaults(func=_cmd_parallel_pytest)
 
+    def _cmd_multica_reconcile(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        api_url, repo, tok = cfg.resolve_github_auth()
+        gh = GitHubClient(args.repo_slug or repo, tok, api_url=args.api_url or api_url)
+        res = multica_notify.reconcile_multica_board(
+            cfg, gh, repo_slug=args.repo_slug or repo, dry_run=args.dry_run
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if res.get("ok") or res.get("skipped") else 1
+
     def _cmd_submit_bot_review(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
         res = mr_review.submit_independent_bot_review(
@@ -708,3 +718,10 @@ def register_ci_subcommands(
     csbr.add_argument("--patch-id", default="")
     csbr.add_argument("--dry-run", action="store_true")
     csbr.set_defaults(func=_cmd_submit_bot_review)
+
+    cmrc = csub.add_parser("multica-reconcile", help="Reconcile stale Multica board cards against live GitHub PR state")
+    cmrc.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    cmrc.add_argument("--api-url", default="")
+    cmrc.add_argument("--dry-run", action="store_true")
+    cmrc.add_argument("--json", action="store_true")
+    cmrc.set_defaults(func=_cmd_multica_reconcile)
