@@ -80,6 +80,17 @@ def _strip_yaml_comment(line: str) -> str:
     return line.rstrip()
 
 
+_BOOL_TRUTHY = frozenset({"1", "true", "yes", "on"})
+
+
+def _parse_bool_flag(val: Any) -> bool:
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val == 1
+    return str(val or "").strip().lower() in _BOOL_TRUTHY
+
+
 def _parse_scalar(raw: str) -> Any:
     val = raw.strip()
     if val == "" or val in ("null", "~", "None"):
@@ -311,6 +322,7 @@ class DevKitConfig:
     tier2_prefixes: tuple[str, ...] = DEFAULT_TIER2_PREFIXES
 
     enabled_gates: tuple[str, ...] = DEFAULT_GATES
+    require_two_team_review: bool = False
     gate_workers: int = 0
     custom_gates: list[dict[str, Any]] = field(default_factory=list)
     immutable_judge_paths: tuple[str, ...] = DEFAULT_IMMUTABLE_JUDGE_PATHS
@@ -527,6 +539,16 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             bucket = gate_options.setdefault(target_gate, {})
             bucket.setdefault(target_key, gt[flat_key])
 
+    mh_opts = gate_options.get("mr_hygiene") if isinstance(gate_options.get("mr_hygiene"), dict) else {}
+    if mh_opts.get("require_two_team_review") is not None:
+        raw_two_team = mh_opts.get("require_two_team_review")
+    elif gt.get("require_two_team_review") is not None:
+        raw_two_team = gt.get("require_two_team_review")
+    elif rv.get("require_two_team_review") is not None:
+        raw_two_team = rv.get("require_two_team_review")
+    else:
+        raw_two_team = False
+
     return DevKitConfig(
         repo_root=root,
         config_path=chosen,
@@ -571,6 +593,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         tier3_text_keywords=_tup(rt.get("tier3_text_keywords"), DEFAULT_TIER3_TEXT_KEYWORDS),
         tier2_prefixes=_tup(rt.get("tier2_prefixes"), DEFAULT_TIER2_PREFIXES),
         enabled_gates=_tup(gt.get("enabled"), DEFAULT_GATES),
+        require_two_team_review=_parse_bool_flag(raw_two_team),
         gate_workers=int(gt.get("workers") or 0),
         custom_gates=_list_of_dicts(gt.get("custom_gates")),
         immutable_judge_paths=_tup(gt.get("immutable_judge_paths"), DEFAULT_IMMUTABLE_JUDGE_PATHS),

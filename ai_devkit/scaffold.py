@@ -119,6 +119,7 @@ def _render_config_yaml(
             "",
             "gates:",
             '  enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]',
+            "  require_two_team_review: false",
             "  max_file_lines: 800",
             "  max_root_agents_lines: 120",
             '  baselines_dir: "tools/gates/baselines"',
@@ -246,6 +247,7 @@ def init_repository(
         if with_ci:
             for src_name, dst_rel in (
                 ("github_ci.yml.tmpl", ".github/workflows/ci.yml"),
+                ("github_pr_hygiene.yml.tmpl", ".github/workflows/pr-hygiene.yml"),
                 ("github_merge_queue.yml.tmpl", ".github/workflows/pr-merge-queue-and-radar.yml"),
                 ("github_flywheel.yml.tmpl", ".github/workflows/scheduled-flywheel.yml"),
                 ("github_multica_triage_relay.yml.tmpl", ".github/workflows/multica-triage-relay.yml"),

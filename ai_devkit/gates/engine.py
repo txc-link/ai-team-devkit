@@ -56,7 +56,7 @@ GATE_REGISTRY: dict[str, tuple[GateFn, str]] = {
     ),
     "mr_hygiene": (
         _mr_hygiene_check,
-        "Ensure PR/MR templates exist, include `AI-Author-Model:` and `Work-Item:` trailers, and stay within ai/* diff caps.",
+        "Ensure PR/MR templates exist, include `AI-Author-Model:` and `Work-Item:` trailers, satisfy cross-vendor `Independent-Reviewer:` / `Review-Verdict:` two-team SoD when populated or required, and stay within ai/* diff caps.",
     ),
 }
 
