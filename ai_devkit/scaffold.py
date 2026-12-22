@@ -116,6 +116,7 @@ def _render_config_yaml(
             "  max_ai_business_files: 8",
             "  max_gc_diff_lines: 200",
             "  max_repair_rounds: 2",
+            "  auto_tier2_two_team: false",
             "",
             "gates:",
             '  enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]',

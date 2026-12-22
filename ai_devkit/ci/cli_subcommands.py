@@ -106,6 +106,7 @@ def register_ci_subcommands(
         disable_dispatch = args.no_dispatch_fixes or (
             os.environ.get("AI_DEVKIT_EXTERNAL_RADAR_DISPATCH", "").strip() == "1"
         )
+        auto_t2 = True if args.auto_tier2_two_team else None
         if forge == "github":
             api_url, repo, tok = cfg.resolve_github_auth()
             gh = GitHubClient(args.repo_slug or repo, tok, api_url=args.api_url or api_url)
@@ -116,7 +117,8 @@ def register_ci_subcommands(
                 if not args.radar_only:
                     out["queue"] = github_merge_queue.process_github_queue(
                         cfg, gh, label=args.label, accept_upvotes=not args.no_upvotes,
-                        auto_tier1=args.auto_tier1, dry_run=args.dry_run, merge_method=args.merge_method,
+                        auto_tier1=args.auto_tier1, auto_tier2_two_team=auto_t2,
+                        dry_run=args.dry_run, merge_method=args.merge_method,
                     )
                 if not args.queue_only:
                     out["radar"] = github_merge_queue.run_github_health_radar(
@@ -147,6 +149,7 @@ def register_ci_subcommands(
                 project_id=args.project_id,
                 poll_seconds=args.poll_seconds,
                 auto_tier1=args.auto_tier1,
+                auto_tier2_two_team=auto_t2,
                 accept_upvotes=not args.no_upvotes,
                 radar_only=args.radar_only,
                 queue_only=args.queue_only,
@@ -158,7 +161,8 @@ def register_ci_subcommands(
             out = {}
             if not args.radar_only:
                 out["queue"] = merge_queue.process_gitlab_queue(
-                    cfg, label=args.label, auto_tier1=args.auto_tier1, accept_upvotes=not args.no_upvotes,
+                    cfg, label=args.label, auto_tier1=args.auto_tier1, auto_tier2_two_team=auto_t2,
+                    accept_upvotes=not args.no_upvotes,
                     api_url=args.api_url, project_id=args.project_id, dry_run=args.dry_run,
                 )
             if not args.queue_only:
@@ -171,7 +175,8 @@ def register_ci_subcommands(
             print(json.dumps(out, indent=2, ensure_ascii=False))
             return 0
         res = merge_queue.process_gitlab_queue(
-            cfg, label=args.label, auto_tier1=args.auto_tier1, accept_upvotes=not args.no_upvotes,
+            cfg, label=args.label, auto_tier1=args.auto_tier1, auto_tier2_two_team=auto_t2,
+            accept_upvotes=not args.no_upvotes,
             api_url=args.api_url, project_id=args.project_id, dry_run=args.dry_run,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -508,6 +513,7 @@ def register_ci_subcommands(
     cmq.add_argument("--accept-upvotes", action="store_true")
     cmq.add_argument("--no-upvotes", action="store_true")
     cmq.add_argument("--auto-tier1", action="store_true")
+    cmq.add_argument("--auto-tier2-two-team", action="store_true")
     cmq.add_argument("--radar-only", action="store_true")
     cmq.add_argument("--queue-only", action="store_true")
     cmq.add_argument("--no-dispatch-fixes", action="store_true")
