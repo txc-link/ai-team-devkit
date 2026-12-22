@@ -4,6 +4,7 @@ project:
   default_branch: "main"
   work_item_prefix: "DEVKIT"
   env_prefix: "AI_DEVKIT"
+  profile: "l3-full"
 
 forge:
   provider: "github"
@@ -23,10 +24,15 @@ risk_tiers:
   max_ai_business_files: 8
   max_gc_diff_lines: 200
   max_repair_rounds: 2
+  auto_tier2_two_team: true
   tier2_prefixes: ["ai_devkit/"]
 
 gates:
   enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]
+  require_two_team_review: true
+  require_reviewed_sha: true
+  strict_reviewer_identity: true
+  require_test_integrity: true
   max_file_lines: 800
   max_root_agents_lines: 120
   baselines_dir: "tools/gates/baselines"
@@ -47,3 +53,6 @@ review:
   fix_agent: "uni-ai-codex-worker"
   author_family_overrides: {"codex": "deepseek", "pi": "deepseek", "claude": "deepseek"}
   bot_routing: {"bot:codex": "uni-ai-codex-worker", "bot:pi": "uni-ai-pi-bot", "bot:claude": "uni-ai-claude-bot"}
+
+merge_queue:
+  trusted_review_actors: ["txc-devkit-reviewer-bot[bot]"]
