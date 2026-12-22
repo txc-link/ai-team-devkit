@@ -23,7 +23,9 @@ import urllib.request
 from .config import DevKitConfig
 
 BRANCH_MARKER_PREFIX = "gitlab-branch-mirror"
+GH_BRANCH_MARKER_PREFIX = "github-branch-mirror"
 MR_MARKER_PREFIX = "gitlab-mr-mirror"
+GH_PR_MARKER_PREFIX = "github-pr-mirror"
 LOCAL_WORKTREE_MARKER = "<!-- source:local-worktree -->"
 DEFAULT_SKIP_BRANCHES = frozenset({"main", "master", "dev", "develop", "HEAD"})
 HOOK_BLOCK_START = "# >>> ai-devkit-multica-wip-hook >>>"
@@ -33,6 +35,11 @@ HOOK_BLOCK_END = "# <<< ai-devkit-multica-wip-hook <<<"
 def branch_marker(branch: str, project_id: str) -> str:
     pid = project_id or "repo"
     return f"<!-- {BRANCH_MARKER_PREFIX}:{pid}:{branch} -->"
+
+
+def github_branch_marker(branch: str, repo_slug: str) -> str:
+    repo = repo_slug or "repo"
+    return f"<!-- {GH_BRANCH_MARKER_PREFIX}:{repo}:{branch} -->"
 
 
 def normalize_repo_slug(remote_url: str) -> str:
@@ -259,11 +266,18 @@ def build_local_wip_card_payload(
     else:
         title = f"[WIP] {branch}"
     title = title[:160]
+    markers: list[str] = []
+    if cfg.gitlab_project_id or (cfg.forge_provider != "github" and not cfg.github_repo):
+        markers.append(branch_marker(branch, cfg.gitlab_project_id))
+    if cfg.github_repo or cfg.forge_provider in ("github", "dual"):
+        markers.append(github_branch_marker(branch, cfg.github_repo or cfg.project_slug))
+    if not markers:
+        markers.append(branch_marker(branch, cfg.gitlab_project_id))
     desc = "\n".join(
         [
-            branch_marker(branch, cfg.gitlab_project_id),
+            *markers,
             LOCAL_WORKTREE_MARKER,
-            f"**本地活跃开发工作树（`{harness}`）**：`{branch}` *（未指派云端沙盒；创建 MR 后自动原地升格为 `[MR !XX]`）*",
+            f"**本地活跃开发工作树（`{harness}`）**：`{branch}` *（未指派云端沙盒；创建 PR/MR 后自动原地升格）*",
             f"- **工作树**：`{worktree_name}` | **当前提交**：`{head_sha[:8]}`",
             f"- **开发进度**：领先 `origin/{cfg.default_branch}` `+{ahead}` 个提交，本地未提交改动 `{dirty}` 个文件",
             f"- **最近提交**：{clean_subj if ahead > 0 else '（尚无本地提交，正在编辑中）'}",
@@ -272,22 +286,40 @@ def build_local_wip_card_payload(
     return {"title": title, "description": desc, "status": "in_progress", "priority": "medium"}
 
 
-def fetch_all_issues(base_url: str, token: str, workspace_id: str) -> list[dict[str, Any]]:
+def fetch_all_issues(
+    base_url: str,
+    token: str,
+    workspace_id: str,
+    *,
+    page_size: int = 200,
+    max_items: int = 5000,
+) -> list[dict[str, Any]]:
     seen: set[str] = set()
     out: list[dict[str, Any]] = []
-    for offset in range(0, 1000, 200):
-        res = multica_request(base_url, token, workspace_id, "GET", f"/api/issues?limit=200&offset={offset}")
+    offset = 0
+    lim = max(1, int(page_size))
+    cap = max(lim, int(max_items))
+    while offset < cap:
+        res = multica_request(base_url, token, workspace_id, "GET", f"/api/issues?limit={lim}&offset={offset}")
         batch = res.get("issues", res) if isinstance(res, dict) else res
         if not isinstance(batch, list) or not batch:
             break
         added = 0
         for it in batch:
-            if isinstance(it, dict) and str(it.get("id") or "") not in seen:
-                seen.add(str(it.get("id") or ""))
+            if not isinstance(it, dict):
+                continue
+            iid = str(it.get("id") or "")
+            if iid not in seen:
+                seen.add(iid)
                 out.append(it)
                 added += 1
-        if len(batch) < 200 or added == 0:
+        offset += len(batch)
+        if added == 0 or len(out) >= cap:
             break
+        if isinstance(res, dict):
+            total = res.get("total")
+            if isinstance(total, int) and not isinstance(total, bool) and len(out) >= total:
+                break
     return out
 
 
@@ -296,19 +328,26 @@ def find_existing_branch_card(
     branch: str,
     *,
     project_id: str,
+    github_repo: str = "",
 ) -> tuple[dict[str, Any] | None, bool]:
     pid = project_id or "repo"
-    bm = branch_marker(branch, pid)
-    mr_re = re.compile(rf"<!--\s*{re.escape(MR_MARKER_PREFIX)}:{re.escape(pid)}:\d+\s*-->")
+    bms = [branch_marker(branch, pid)]
+    if github_repo:
+        bms.append(github_branch_marker(branch, github_repo))
+    mr_res = [re.compile(rf"<!--\s*{re.escape(MR_MARKER_PREFIX)}:{re.escape(pid)}:\d+\s*-->")]
+    if github_repo:
+        mr_res.append(re.compile(rf"<!--\s*{re.escape(GH_PR_MARKER_PREFIX)}:{re.escape(github_repo)}:\d+\s*-->"))
+    else:
+        mr_res.append(re.compile(rf"<!--\s*{re.escape(GH_PR_MARKER_PREFIX)}:[^:]+:\d+\s*-->"))
     br_lines = (f"- **Branch**: `{branch}` ->", f"- **分支**：`{branch}` ->")
     for it in issues:
         desc = str(it.get("description") or "")
-        if bm in desc:
-            return it, bool(mr_re.search(desc))
+        if any(bm in desc for bm in bms):
+            return it, any(rx.search(desc) for rx in mr_res)
     for it in issues:
         desc = str(it.get("description") or "")
         if any(bl in desc for bl in br_lines) and str(it.get("status") or "") not in ("done", "cancelled"):
-            return it, bool(mr_re.search(desc))
+            return it, any(rx.search(desc) for rx in mr_res)
     return None, False
 
 
@@ -384,7 +423,9 @@ def upsert_branch_wip(
         return {"skipped": True, "reason": "MULTICA_URL / MULTICA_WORKSPACE_ID / MULTICA_TOKEN not fully configured"}
 
     issues = fetch_all_issues(url, token, ws_id)
-    existing, is_mr = find_existing_branch_card(issues, branch, project_id=cfg.gitlab_project_id)
+    existing, is_mr = find_existing_branch_card(
+        issues, branch, project_id=cfg.gitlab_project_id, github_repo=(cfg.github_repo or cfg.project_slug)
+    )
     if existing and is_mr:
         return {
             "ok": True,

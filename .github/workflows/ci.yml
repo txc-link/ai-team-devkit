@@ -159,6 +159,7 @@ jobs:
           fi
           STATUS="success"
           case "${GATES_RESULT}" in
-            failure|cancelled|timed_out) STATUS="failed" ;;
+            failure|timed_out) STATUS="failed" ;;
+            cancelled) STATUS="cancelled" ;;
           esac
           python -m ai_devkit ci multica-notify --forge github --pipeline-status "${STATUS}"

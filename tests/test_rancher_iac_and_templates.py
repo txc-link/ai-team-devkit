@@ -43,7 +43,8 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         for text in (ci_yml, ci_tmpl):
             self.assertIn(expected_sha, text)
             self.assertIn("sha256sum -c -", text)
-            self.assertIn("failure|cancelled|timed_out", text)
+            self.assertIn("failure|timed_out", text)
+            self.assertIn('cancelled) STATUS="cancelled" ;;', text)
             self.assertNotIn("--forge support pending PR #7", text)
         self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", ci_tmpl)
         self.assertEqual(ci_tmpl.count("head.repo.full_name == github.repository"), 2)

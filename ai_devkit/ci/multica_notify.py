@@ -24,6 +24,7 @@ import urllib.request
 from ..config import DevKitConfig
 from ..forge.gitlab import gitlab_request
 from ..multica import BRANCH_MARKER_PREFIX, MR_MARKER_PREFIX, fetch_all_issues, multica_request
+from .multica_reconcile import reconcile_multica_board_impl
 
 CI_SYNC_START = "<!-- gitlab-ci-sync:start -->"
 CI_SYNC_END = "<!-- gitlab-ci-sync:end -->"
@@ -215,13 +216,15 @@ def compute_board_status(
     is_merged: bool = False,
 ) -> str:
     norm = str(pipeline_status or "").strip().lower()
-    if is_merged or (is_default_branch_merge and norm in ("success", "passed")):
+    if is_merged or is_default_branch_merge:
         return "done"
     if str(pr_state or "").strip().lower() == "closed":
         return "cancelled"
+    if norm in ("canceled", "cancelled", "skipped"):
+        return ""
     if is_draft:
         return "in_progress"
-    if norm in ("failed", "failure", "canceled", "cancelled", "timed_out"):
+    if norm in ("failed", "failure", "timed_out"):
         return "blocked"
     return "in_review"
 
@@ -452,6 +455,13 @@ def sync_ci_event_to_multica(
         pr_state=pr_state,
         is_merged=is_merged,
     )
+    if not status:
+        return {
+            "ok": True,
+            "skipped": True,
+            "forge": eff_forge,
+            "reason": f"transient pipeline status {eff_status!r} ignored (never marks board blocked)",
+        }
     if work_item_override.strip():
         work_item = extract_work_item([work_item_override.strip()], prefix=cfg.work_item_prefix, ignore=set())
     else:
@@ -542,9 +552,20 @@ def sync_ci_event_to_multica(
         target_issue = next((it for it in issues if str(it.get("title") or "").startswith(title_pfx)), None)
     if target_issue is None and br_marker:
         target_issue = next((it for it in issues if br_marker in str(it.get("description") or "")), None)
+    if target_issue is None and is_gh and eff_src_br and eff_src_br != cfg.default_branch:
+        legacy_br_re = re.compile(rf"<!--\s*{re.escape(BRANCH_MARKER_PREFIX)}:[^:]+:{re.escape(eff_src_br)}\s*-->")
+        target_issue = next((it for it in issues if legacy_br_re.search(str(it.get("description") or ""))), None)
 
     cascaded: list[str] = []
     if target_issue is not None:
+        if str(target_issue.get("status") or "").lower() == "done" and status != "done":
+            return {
+                "ok": True,
+                "forge": eff_forge,
+                "action": "skipped_terminal_done",
+                "identifier": target_issue.get("identifier"),
+                "status": "done",
+            }
         if mode == "comment":
             multica_request(url, token, ws_id, "POST", f"/api/issues/{target_issue['id']}/comments", {"content": sync_summary})
             if status != str(target_issue.get("status") or ""):
@@ -607,61 +628,17 @@ def reconcile_multica_board(
     repo_slug: str = "",
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
+    now: dt.datetime | None = None,
 ) -> dict[str, Any]:
-    """Reconcile non-terminal GitHub PR mirror & fix sub-cards against live GitHub PR state."""
-    url, ws_id, token = cfg.resolve_multica_auth(env)
-    if not (url and ws_id and token):
-        return {"ok": False, "skipped": True, "checked": 0, "updated": []}
-    repo = (repo_slug or getattr(client, "repo", "") or cfg.github_repo or cfg.project_slug).strip()
-    issues = fetch_all_issues(url, token, ws_id)
-    pr_cache: dict[int, dict[str, Any]] = {}
-    checked = 0
-    updated: list[dict[str, str]] = []
-    now_iso = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    for it in issues:
-        cur = str(it.get("status") or "").lower()
-        if cur in ("done", "cancelled"):
-            continue
-        desc = str(it.get("description") or "")
-        m_pr = GH_PR_MARKER_RE.search(desc)
-        m_fix = FIX_CARD_MARKER_RE.search(desc)
-        hit = m_pr or m_fix
-        if not hit or hit.group(1).lower() != repo.lower():
-            continue
-        pr_num = int(hit.group(2))
-        checked += 1
-        if pr_num not in pr_cache:
-            try:
-                pr_cache[pr_num] = client.get_pull_request(pr_num)
-            except Exception as exc:
-                print(
-                    f"[radar-reconcile] WARN: {repo}#{pr_num} fetch failed ({type(exc).__name__})",
-                    file=sys.stderr,
-                    flush=True,
-                )
-                continue
-        pr = pr_cache[pr_num]
-        merged_at = pr.get("merged_at")
-        state = str(pr.get("state") or "").lower()
-        is_draft = bool(pr.get("draft"))
-        target = ""
-        if merged_at:
-            target = "done"
-        elif state == "closed":
-            target = "cancelled"
-        elif m_pr and state == "open":
-            if is_draft and cur == "in_review":
-                target = "in_progress"
-            elif (not is_draft) and cur == "in_progress":
-                target = "in_review"
-        if target and target != cur:
-            if not dry_run:
-                st_label = state + ("/merged" if merged_at else "")
-                summary = f"- **看板对账同步**（`{now_iso}`）：GitHub PR `#{pr_num}` 实时状态 `{st_label}` -> `{target}`"
-                new_desc = upsert_ci_sync_block(desc, summary, start_marker=GH_SYNC_START, end_marker=GH_SYNC_END)
-                multica_request(
-                    url, token, ws_id, "PUT", f"/api/issues/{it['id']}",
-                    {"title": it.get("title"), "description": new_desc, "status": target},
-                )
-            updated.append({"identifier": str(it.get("identifier") or ""), "pr": str(pr_num), "from": cur, "to": target})
-    return {"ok": True, "repo": repo, "dry_run": dry_run, "checked": checked, "updated": updated}
+    """Reconcile non-terminal GitHub PR mirrors, manual PR links, fix sub-cards & orphan `[WIP]` cards."""
+    return reconcile_multica_board_impl(
+        cfg,
+        client,
+        repo_slug=repo_slug,
+        dry_run=dry_run,
+        env=env,
+        fetch_issues_fn=fetch_all_issues,
+        request_fn=multica_request,
+        now=now,
+        warn_fn=lambda msg: print(msg, file=sys.stderr, flush=True),
+    )
