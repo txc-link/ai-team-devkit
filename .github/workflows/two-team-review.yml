@@ -1,0 +1,71 @@
+name: Two-Team Independent Review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: two-team-review-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: read
+
+jobs:
+  independent-review:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true
+    runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{ secrets.AI_DEVKIT_REPO_TOKEN }}
+          AI_DEVKIT_REPO_URL: ${{ vars.AI_DEVKIT_REPO_URL || '' }}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}
+        run: |
+          set -euo pipefail
+          case "$(printf '%s' "${AI_DEVKIT_ALLOW_DEV_VERSION:-}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "AI_DEVKIT_PATH=${DK_PATH}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${DK_PATH}${PYTHONPATH:+:${PYTHONPATH}}" >> "$GITHUB_ENV"
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${PWD}${PYTHONPATH:+:${PYTHONPATH}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
+          fi
+      - name: Run heterogeneous P1-only PR review
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          GITHUB_PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GITHUB_PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
+          AI_REVIEW_API_BASE: ${{ secrets.AI_REVIEW_API_BASE }}
+          AI_REVIEW_MODEL: ${{ secrets.AI_REVIEW_MODEL }}
+          AI_REVIEW_ALT_API_KEY: ${{ secrets.AI_REVIEW_ALT_API_KEY }}
+          AI_REVIEW_ALT_API_BASE: ${{ secrets.AI_REVIEW_ALT_API_BASE }}
+          AI_REVIEW_ALT_MODEL: ${{ secrets.AI_REVIEW_ALT_MODEL }}
+        run: python -m ai_devkit ci mr-review --forge github --pr "$GITHUB_PR_NUMBER" --post --output artifacts/mr-review.json
+      - name: Submit independent Reviewer Bot attestation
+        env:
+          GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
+          AI_DEVKIT_REVIEWER_APP_ID: ${{ secrets.AI_DEVKIT_REVIEWER_APP_ID }}
+          AI_DEVKIT_REVIEWER_APP_INSTALLATION_ID: ${{ secrets.AI_DEVKIT_REVIEWER_APP_INSTALLATION_ID }}
+          AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY: ${{ secrets.AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY }}
+          AI_DEVKIT_REVIEWER_BOT_TOKEN: ${{ secrets.AI_DEVKIT_REVIEWER_BOT_TOKEN }}
+          AI_DEVKIT_REVIEW_HMAC_SECRET: ${{ secrets.AI_DEVKIT_REVIEW_HMAC_SECRET }}
+        run: python -m ai_devkit ci submit-bot-review --pr "$GITHUB_PR_NUMBER" --artifact artifacts/mr-review.json
