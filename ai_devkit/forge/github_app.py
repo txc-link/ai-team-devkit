@@ -188,7 +188,7 @@ def handle_git_credential_helper(
     return f"protocol=https\nhost={host}\nusername=x-access-token\npassword={mint_fn()}\n"
 
 
-def build_app_manifest_guide(app_name: str = "uni-ai-devops-app") -> dict[str, Any]:
+def build_app_manifest_guide(app_name: str = "ai-devkit-devops-app") -> dict[str, Any]:
     """Return recommended least-privilege GitHub App creation manifest guide."""
     return {
         "name": app_name,

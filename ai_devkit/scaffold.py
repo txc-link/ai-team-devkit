@@ -58,9 +58,13 @@ def _render_config_yaml(
     ci_python_image: str,
     runner_tags: list[str],
     required_skills: list[str],
+    require_two_team_review: bool = False,
+    auto_tier2_two_team: bool = False,
 ) -> str:
     tags_json = json.dumps(runner_tags, ensure_ascii=False)
     skills_json = json.dumps(required_skills, ensure_ascii=False)
+    req_two_team_s = "true" if require_two_team_review else "false"
+    auto_t2_s = "true" if auto_tier2_two_team else "false"
     env_prefix = "".join(ch if ch.isalnum() else "_" for ch in project_name.upper()).strip("_") or "AI_DEVKIT"
     api_url = f"https://{gitlab_host}/api/v4" if gitlab_host else ""
     forge_val = forge if forge in ("gitlab", "github", "dual") else "auto"
@@ -116,11 +120,11 @@ def _render_config_yaml(
             "  max_ai_business_files: 8",
             "  max_gc_diff_lines: 200",
             "  max_repair_rounds: 2",
-            "  auto_tier2_two_team: false",
+            f"  auto_tier2_two_team: {auto_t2_s}",
             "",
             "gates:",
             '  enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]',
-            "  require_two_team_review: false",
+            f"  require_two_team_review: {req_two_team_s}",
             "  max_file_lines: 800",
             "  max_root_agents_lines: 120",
             '  baselines_dir: "tools/gates/baselines"',
@@ -153,6 +157,7 @@ def init_repository(
     runner_tags: list[str] | None = None,
     with_ci: bool = True,
     with_loader: bool = False,
+    l3: bool = False,
     force: bool = False,
 ) -> dict[str, Any]:
     root = target_dir.resolve()
@@ -164,10 +169,14 @@ def init_repository(
         eff_forge = "gitlab"
     include_gitlab = eff_forge in ("gitlab", "dual")
     include_github = eff_forge in ("github", "dual")
+    eff_require_two_team = bool(l3)
+    eff_auto_tier2 = bool(l3)
+    eff_with_loader = bool(with_loader or l3)
     actions: dict[str, str] = {}
 
     required_skills = [
         ".agents/skills/ai-autopilot/SKILL.md",
+        ".agents/skills/two-team-delivery/SKILL.md",
         ".agents/skills/verify-repo/SKILL.md",
         ".agents/skills/incident-evolution/SKILL.md",
     ]
@@ -192,6 +201,8 @@ def init_repository(
         ci_python_image=ci_python_image,
         runner_tags=tags,
         required_skills=required_skills,
+        require_two_team_review=eff_require_two_team,
+        auto_tier2_two_team=eff_auto_tier2,
     )
     actions[".ai-devkit.yml"] = _write_if_needed(root / ".ai-devkit.yml", cfg_text, force=force)
 
@@ -261,7 +272,7 @@ def init_repository(
                 actions[dst_rel] = _write_if_needed(root / dst_rel, rendered, force=force)
 
     skills_src = TEMPLATES_DIR / "skills"
-    allowed_skills = {"ai-autopilot", "verify-repo", "incident-evolution"}
+    allowed_skills = {"ai-autopilot", "two-team-delivery", "verify-repo", "incident-evolution"}
     if include_gitlab:
         allowed_skills.add("gitlab-mr-delivery")
     if include_github:
@@ -294,7 +305,7 @@ def init_repository(
 
     actions[".gitignore"] = _ensure_gitignore(root)
 
-    if with_loader:
+    if eff_with_loader:
         loader_src = render_devkit_loader_template()
         actions["tools/ci/_devkit_loader.py"] = _write_if_needed(
             root / "tools" / "ci" / "_devkit_loader.py",
@@ -305,4 +316,11 @@ def init_repository(
     cfg = load_config(root)
     gate_init = run_gates(cfg, write_baselines=True)
     actions["baselines"] = f"initialized ({gate_init['total']} gates)"
-    return {"ok": True, "repo_root": str(root), "project_name": name, "forge": eff_forge, "actions": actions}
+    return {
+        "ok": True,
+        "repo_root": str(root),
+        "project_name": name,
+        "forge": eff_forge,
+        "l3": bool(l3),
+        "actions": actions,
+    }

@@ -38,5 +38,6 @@ description: Always-on end-to-end engineering autopilot across T3 Code, Antigrav
   Work-Item: <ID or ADHOC>
   ```
 - Push branch and open a GitHub PR (`gh pr create`; use `--draft` for WIP until `gh pr ready`) or GitLab MR (`glab mr create`) with Risk Tier, Machine Proof of Work, and (for Tier-3) Rollback Plan + 2–3 Reverse Self-Check Questions.
+- For L3 cross-vendor independent review, follow [.agents/skills/two-team-delivery/SKILL.md](../two-team-delivery/SKILL.md) to dispatch a different-family Team-A reviewer, populate `Independent-Reviewer` / `Review-Verdict` on the PR/MR body, record high-signal intercepted defects via `ai-devkit evolution record`, and clean merged local worktrees with `ai-devkit worktree-gc`.
 - In T3 Code, immediately invoke `link_pull_request` after creating/pushing a PR/MR (and `watch_pull_request` when monitoring CI/reviews). Always query live forge API (`gh pr view` / `glab mr view`) before reporting merge status.
 - Never auto-merge unless explicitly instructed by the user.

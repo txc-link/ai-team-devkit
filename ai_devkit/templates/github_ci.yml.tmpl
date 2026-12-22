@@ -27,10 +27,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install ai-team-devkit (if local or configured)
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
         run: |
-          if [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
-            python -m pip install -e .
+          set -euo pipefail
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "AI_DEVKIT_PATH=${{DK_PATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${{DK_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
           fi
       - name: Stage-1 merge conflict fail-fast
         env:
@@ -47,10 +64,27 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Install devkit
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
         run: |
-          if [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
-            python -m pip install -e .
+          set -euo pipefail
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "AI_DEVKIT_PATH=${{DK_PATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${{DK_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
           fi
       - name: Run mechanical gates
         env:
@@ -133,6 +167,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
+        run: |
+          set -euo pipefail
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "AI_DEVKIT_PATH=${{DK_PATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${{DK_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
+          fi
       - name: Run heterogeneous P1-only PR review
         env:
           GITHUB_PR_NUMBER: ${{{{ github.event.pull_request.number }}}}
@@ -161,6 +217,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
+        run: |
+          set -euo pipefail
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "AI_DEVKIT_PATH=${{DK_PATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${{DK_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
+          fi
       - name: Mirror PR/push status to Multica
         env:
           GATES_RESULT: ${{{{ needs.mechanical-gates-and-secrets.result }}}}
@@ -193,6 +271,28 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
+        run: |
+          set -euo pipefail
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "AI_DEVKIT_PATH=${{DK_PATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${{DK_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
+          fi
       - name: Sync configured Git docs to Multica Knowledge Base
         run: |
           if [ -z "${{AI_DEVKIT_MULTICA_TOKEN:-}}" ]; then
