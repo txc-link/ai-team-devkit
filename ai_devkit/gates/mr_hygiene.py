@@ -8,6 +8,19 @@ import subprocess
 
 from ..config import DevKitConfig
 from ..forge.env import is_github_pr_env, resolve_github_pr_payload
+from .two_team_sod import (
+    TRAILER_AUTHOR_MODEL_FIELD_RE,
+    TRAILER_REVIEWER_RE,
+    TRAILER_VERDICT_RE,
+    TWO_TEAM_TEMPLATE_MARKERS,
+    VALID_REVIEW_VERDICTS,
+    check_two_team_review_metadata,
+    clean_meta_value,
+    is_placeholder,
+    is_truthy_flag,
+    is_two_team_review_required,
+    model_families,
+)
 
 GITLAB_REQUIRED_TEMPLATES = {
     ".gitlab/issue_templates/agent_ready.md": ("Tier-1", "I/O"),
@@ -202,7 +215,50 @@ def _resolve_merged_main_ref(repo_root: Path, base_sha: str, default_branch: str
     return ""
 
 
-def _required_templates(cfg: DevKitConfig, *, in_gitlab_mr: bool, in_github_pr: bool) -> dict[str, tuple[str, ...]]:
+def resolve_commit_author_models(
+    repo_root: Path,
+    *,
+    default_branch: str = "main",
+    env_prefix: str = "AI_DEVKIT",
+    base_sha: str = "",
+    merged_main: str = "",
+) -> set[str]:
+    """Extract non-placeholder `AI-Author-Model` commit trailer values on the current branch."""
+    eff_base = base_sha.strip() or resolve_preferred_base_ref(repo_root, default_branch, env_prefix=env_prefix)
+    args = ["log", "--no-merges", "--format=%B%x1e", "HEAD"]
+    has_base = False
+    if eff_base:
+        rc_b, _ = _git(repo_root, "cat-file", "-e", f"{eff_base}^{{commit}}")
+        if rc_b == 0:
+            has_base = True
+            eff_mm = merged_main or _resolve_merged_main_ref(repo_root, eff_base, default_branch, env_prefix)
+            args.append(f"^{eff_base}")
+            if eff_mm:
+                args.append(f"^{eff_mm}")
+    if not has_base:
+        args.insert(1, "-n1")
+    rc, out = _git(repo_root, *args)
+    if (rc != 0 or not out.strip()) and "-n1" not in args:
+        rc, out = _git(repo_root, "log", "-n1", "--no-merges", "--format=%B%x1e", "HEAD")
+    if rc != 0 or not out.strip():
+        rc, out = _git(repo_root, "log", "-n1", "--format=%B%x1e", "HEAD")
+    if rc != 0:
+        return set()
+    return {
+        clean_meta_value(m.group(1))
+        for msg in out.split("\x1e")
+        for m in TRAILER_MODEL_RE.finditer(msg)
+        if not is_placeholder(m.group(1))
+    }
+
+
+def _required_templates(
+    cfg: DevKitConfig,
+    *,
+    in_gitlab_mr: bool,
+    in_github_pr: bool,
+    require_two_team: bool = False,
+) -> dict[str, tuple[str, ...]]:
     root = cfg.repo_root
     has_gl = (root / ".gitlab").is_dir()
     has_gh = (root / ".github").is_dir()
@@ -244,6 +300,14 @@ def _required_templates(cfg: DevKitConfig, *, in_gitlab_mr: bool, in_github_pr: 
                 continue
             if isinstance(markers, (list, tuple)):
                 specs[rel_s] = tuple(str(m) for m in markers if str(m))
+    if require_two_team:
+        for tpl_rel in (".github/PULL_REQUEST_TEMPLATE.md", ".gitlab/merge_request_templates/Default.md"):
+            if tpl_rel in specs:
+                existing = list(specs[tpl_rel])
+                for marker in TWO_TEAM_TEMPLATE_MARKERS:
+                    if marker not in existing:
+                        existing.append(marker)
+                specs[tpl_rel] = tuple(existing)
     return specs
 
 
@@ -253,8 +317,14 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
     in_gitlab_mr = bool(os.environ.get("CI_MERGE_REQUEST_IID", "").strip())
     in_github_pr = (not in_gitlab_mr) and is_github_pr_env()
     in_mr = in_gitlab_mr or in_github_pr
+    strict_two_team = in_mr and is_two_team_review_required(cfg)
 
-    tpl_specs = _required_templates(cfg, in_gitlab_mr=in_gitlab_mr, in_github_pr=in_github_pr)
+    tpl_specs = _required_templates(
+        cfg,
+        in_gitlab_mr=in_gitlab_mr,
+        in_github_pr=in_github_pr,
+        require_two_team=strict_two_team,
+    )
     for rel, needles in tpl_specs.items():
         fp = cfg.repo_root / rel
         if not fp.is_file():
@@ -301,6 +371,13 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
     extra_prefixes = tuple(str(x).strip() for x in raw_ep if str(x).strip()) if isinstance(raw_ep, (list, tuple)) else ()
     extra_suffixes = tuple(str(x).strip() for x in raw_es if str(x).strip()) if isinstance(raw_es, (list, tuple)) else ()
 
+    mr_desc = os.environ.get("CI_MERGE_REQUEST_DESCRIPTION", "")
+    if not mr_desc and not in_gitlab_mr:
+        mr_desc = os.environ.get("GITHUB_PR_BODY", "")
+        if not mr_desc and in_github_pr:
+            mr_desc = str(gh_pr.get("body") or "")
+    merged_main = ""
+
     if in_mr and not base_sha:
         missing = "GITHUB_PR_BASE_SHA" if in_github_pr and not in_gitlab_mr else "CI_MERGE_REQUEST_DIFF_BASE_SHA"
         failures.append(f"{missing} missing inside MR/PR pipeline (fail-closed)")
@@ -331,10 +408,8 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
 
             if rc_log == 0 and log_out.strip():
                 msgs = [m.strip() for m in log_out.split("\x1e") if m.strip()]
-                mr_desc = os.environ.get("CI_MERGE_REQUEST_DESCRIPTION", "")
-                if not mr_desc and in_github_pr:
-                    mr_desc = os.environ.get("GITHUB_PR_BODY", "") or str(gh_pr.get("body") or "")
-                if not (TRAILER_MODEL_RE.search(mr_desc) and TRAILER_WORK_RE.search(mr_desc)):
+                trailer_desc = mr_desc if (in_mr or os.environ.get("CI_MERGE_REQUEST_DESCRIPTION", "")) else ""
+                if not (TRAILER_MODEL_RE.search(trailer_desc) and TRAILER_WORK_RE.search(trailer_desc)):
                     failures.extend(check_commit_trailers(msgs))
 
             if is_ai_branch:
@@ -359,6 +434,23 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
                         )
                     )
 
+    if mr_desc or strict_two_team:
+        commit_authors = resolve_commit_author_models(
+            cfg.repo_root,
+            default_branch=cfg.default_branch,
+            env_prefix=p,
+            base_sha=base_sha,
+            merged_main=merged_main,
+        )
+        failures.extend(
+            check_two_team_review_metadata(
+                mr_desc,
+                commit_authors=commit_authors,
+                require_verdict=strict_two_team,
+                cfg=cfg,
+            )
+        )
+
     if failures:
         return False, "; ".join(failures[:8])
-    return True, "PASS: templates, trailers & ai/* diff budget verified"
+    return True, "PASS: templates, trailers, two-team metadata & ai/* diff budget verified"

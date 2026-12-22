@@ -102,6 +102,63 @@ def parse_skill_frontmatter(skill_md: Path) -> tuple[str, str, str]:
     return name, description, raw
 
 
+def check_github_pr_hygiene_workflow(cfg: DevKitConfig) -> dict[str, str] | None:
+    """Verify GitHub repos wire a lightweight `pull_request[edited]` + `merge_group` mr_hygiene workflow."""
+    root = cfg.repo_root
+    is_github_active = cfg.forge_provider in ("github", "dual") or (
+        cfg.forge_provider == "auto" and (root / ".github").is_dir()
+    )
+    if not is_github_active:
+        return None
+
+    def _inspect(path: Path) -> list[str]:
+        txt = path.read_text(encoding="utf-8", errors="ignore")
+        missing: list[str] = []
+        if not ("pull_request" in txt and re.search(r"\bedited\b", txt)):
+            missing.append("pull_request[edited]")
+        if not re.search(r"(?m)^\s*merge_group\s*:", txt):
+            missing.append("merge_group")
+        if "mr_hygiene" not in txt:
+            missing.append("mr_hygiene")
+        if not re.search(r"fetch-depth\s*:\s*['\"]?0['\"]?", txt):
+            missing.append("fetch-depth: 0")
+        return missing
+
+    strict_status = "FAIL" if cfg.require_two_team_review else "WARN"
+    primary = root / ".github" / "workflows" / "pr-hygiene.yml"
+    if primary.is_file():
+        missing = _inspect(primary)
+        if not missing:
+            return _result(
+                "github_pr_hygiene_workflow",
+                "PASS",
+                ".github/workflows/pr-hygiene.yml covers pull_request[edited], merge_group, mr_hygiene & fetch-depth: 0",
+            )
+        return _result(
+            "github_pr_hygiene_workflow",
+            strict_status,
+            f".github/workflows/pr-hygiene.yml missing: {', '.join(missing)}",
+        )
+
+    wf_dir = root / ".github" / "workflows"
+    if wf_dir.is_dir():
+        for wf in sorted(wf_dir.iterdir()):
+            if wf.is_file() and wf.suffix.lower() in (".yml", ".yaml"):
+                if not _inspect(wf):
+                    rel = wf.relative_to(root).as_posix()
+                    return _result(
+                        "github_pr_hygiene_workflow",
+                        "PASS",
+                        f"{rel} covers pull_request[edited], merge_group, mr_hygiene & fetch-depth: 0",
+                    )
+
+    return _result(
+        "github_pr_hygiene_workflow",
+        strict_status,
+        "missing lightweight .github/workflows/pr-hygiene.yml (run `ai-devkit init --forge github`)",
+    )
+
+
 def check_repo_ssot(cfg: DevKitConfig) -> list[dict[str, str]]:
     root = cfg.repo_root
     results: list[dict[str, str]] = []
@@ -173,6 +230,9 @@ def check_repo_ssot(cfg: DevKitConfig) -> list[dict[str, str]]:
             else f"missing .gitignore entries: {missing_gi}",
         )
     )
+    hygiene_wf = check_github_pr_hygiene_workflow(cfg)
+    if hygiene_wf is not None:
+        results.append(hygiene_wf)
     return results
 
 

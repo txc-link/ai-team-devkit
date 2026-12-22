@@ -1,0 +1,58 @@
+name: PR Hygiene
+
+on:
+  pull_request:
+    types: [edited]
+  merge_group:
+
+concurrency:
+  group: pr-hygiene-${{{{ github.event.pull_request.number || github.ref }}}}
+  cancel-in-progress: ${{{{ github.event_name == 'pull_request' }}}}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  mr-hygiene:
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
+        run: |
+          set -euo pipefail
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on)
+              echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+              exit 1
+              ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            python tools/ci/_devkit_loader.py --ensure
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
+          fi
+      - name: Run mr_hygiene gate
+        env:
+          GITHUB_PR_NUMBER: ${{{{ github.event.pull_request.number || '' }}}}
+          GITHUB_PR_BASE_SHA: ${{{{ github.event.pull_request.base.sha || '' }}}}
+          GITHUB_PR_BODY: ${{{{ github.event.pull_request.body || '' }}}}
+          AI_DEVKIT_BASE_REF: ${{{{ github.event.merge_group.base_sha || '' }}}}
+          AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW: ${{{{ vars.AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW || '' }}}}
+        run: |
+          set -euo pipefail
+          if [ -n "${{AI_DEVKIT_PATH:-}}" ]; then
+            export PYTHONPATH="${{AI_DEVKIT_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}"
+          fi
+          python -m ai_devkit gates --only mr_hygiene --format agent

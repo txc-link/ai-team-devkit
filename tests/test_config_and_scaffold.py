@@ -132,6 +132,10 @@ review:
             )
             self.assertTrue(res["ok"])
             self.assertTrue((root / ".github" / "workflows" / "multica-triage-relay.yml").is_file())
+            self.assertTrue((root / ".github" / "workflows" / "pr-hygiene.yml").is_file())
+            pr_tpl = (root / ".github" / "PULL_REQUEST_TEMPLATE.md").read_text(encoding="utf-8")
+            self.assertIn("Independent-Reviewer", pr_tpl)
+            self.assertIn("Review-Verdict", pr_tpl)
             agents_lines = (root / "AGENTS.md").read_text(encoding="utf-8").splitlines()
             self.assertLessEqual(len(agents_lines), 120)
 
