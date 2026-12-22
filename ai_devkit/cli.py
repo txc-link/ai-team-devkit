@@ -63,6 +63,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         runner_tags=tags,
         with_ci=not args.no_ci,
         with_loader=args.with_loader,
+        l3=args.l3,
         force=args.force,
     )
     print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -247,6 +248,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--runner-tags", default="docker,linux")
     p_init.add_argument("--no-ci", action="store_true")
     p_init.add_argument("--with-loader", action="store_true", help="Also scaffold tools/ci/_devkit_loader.py with CI hard-lock")
+    p_init.add_argument("--l3", action="store_true", help="Enable L3 two-team delivery defaults: require_two_team_review, auto_tier2_two_team & pinned loader")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 

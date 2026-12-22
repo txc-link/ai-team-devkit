@@ -35,6 +35,7 @@ gates:
   required_agents: ["AGENTS.md"]
   required_skills:
     - "ai_devkit/templates/skills/ai-autopilot/SKILL.md"
+    - "ai_devkit/templates/skills/two-team-delivery/SKILL.md"
     - "ai_devkit/templates/skills/github-pr-delivery/SKILL.md"
     - "ai_devkit/templates/skills/gitlab-mr-delivery/SKILL.md"
     - "ai_devkit/templates/skills/verify-repo/SKILL.md"

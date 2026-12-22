@@ -265,7 +265,7 @@ def register_dev_subcommands(
     gc_.add_argument("--repo-slug", default="")
     gc_.set_defaults(func=_cmd_gh_git_credential)
     gam = gsub.add_parser("app-manifest", help="Print least-privilege GitHub App manifest creation guide")
-    gam.add_argument("--name", default="uni-ai-devops-app")
+    gam.add_argument("--name", default="ai-devkit-devops-app")
     gam.set_defaults(func=_cmd_gh_app_manifest)
 
     p_kb = sub.add_parser("kb-sync", help="One-way Git -> Multica Knowledge Base mirror & report publisher")

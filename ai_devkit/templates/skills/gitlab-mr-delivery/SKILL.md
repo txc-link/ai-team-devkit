@@ -10,5 +10,5 @@ description: Prepare, verify, and submit disciplined GitLab Merge Requests with 
    - `AI-Author-Model: <claude|codex|gemini|human>`
    - `Work-Item: <issue-or-card-id>`
 3. **Machine Proof of Work (PoW)**: Paste real command outputs for `ai-devkit gates --format agent`, `ai-devkit onboard --skip-gates`, and test suites. Never extrapolate unit tests to live database or browser runtime.
-4. **Tier-3 One-Way Doors**: Include explicit Rollback Plan and 2–3 Reverse Self-Check Questions for human review.
-5. **CI Repair Ceiling**: Cap automated CI repair iterations at **2 rounds**; escalate to human reviewer if still failing.
+4. **Two-Team SoD & Merge Policy**: Populate `Independent-Reviewer` and `Review-Verdict` (`APPROVE | MINOR_REVISION | MAJOR_REVISION | REJECT`) from a cross-vendor reviewer. With `auto_tier2_two_team: true`, verified Tier-2 MRs may auto-enqueue; **Tier-3 One-Way Doors** always require human `tier3:approved`, explicit Rollback Plan, and 2–3 Reverse Self-Check Questions.
+5. **Post-Review Hygiene & CI Repair Ceiling**: Cap automated CI repair iterations at **2 rounds**; record recurring defects via `ai-devkit evolution record` and clean merged worktrees via `ai-devkit worktree-gc`.
