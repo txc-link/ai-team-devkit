@@ -19,13 +19,15 @@ jobs:
     if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.draft != true
     runs-on: ${{ vars.AI_DEVKIT_CI_RUNNER || 'ubuntu-latest' }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout trusted default branch (never execute PR code with secrets)
+        uses: actions/checkout@v4
         with:
+          ref: main
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+      - name: Ensure pinned ai-team-devkit from trusted default branch (fail-closed)
         env:
           AI_DEVKIT_REPO_TOKEN: ${{ secrets.AI_DEVKIT_REPO_TOKEN }}
           AI_DEVKIT_REPO_URL: ${{ vars.AI_DEVKIT_REPO_URL || '' }}
@@ -38,15 +40,46 @@ jobs:
               exit 1
               ;;
           esac
+          _assert_outside_ws() {
+            local target="$1"
+            local ws="${GITHUB_WORKSPACE:-$PWD}"
+            case "${target}" in
+              "${ws}"|"${ws}"/*)
+                echo "[two-team-review] ERROR: refusing to load ai-team-devkit from workspace path '${target}' (fail-closed)" >&2
+                exit 1
+                ;;
+            esac
+          }
           if [ -f tools/ci/_devkit_loader.py ]; then
             DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            _assert_outside_ws "${DK_PATH}"
+            if ! PYTHONSAFEPATH=1 PYTHONPATH="${DK_PATH}" python -P -c "import ai_devkit.ci.mr_review_publish as m; assert hasattr(m, 'submit_independent_bot_review')" 2>/dev/null; then
+              DK_PATH="$(python tools/ci/_devkit_loader.py --ref v2.5.1 --ensure --print-path)"
+              _assert_outside_ws "${DK_PATH}"
+            fi
             echo "AI_DEVKIT_PATH=${DK_PATH}" >> "$GITHUB_ENV"
             echo "PYTHONPATH=${DK_PATH}${PYTHONPATH:+:${PYTHONPATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONSAFEPATH=1" >> "$GITHUB_ENV"
           elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
-            echo "PYTHONPATH=${PWD}${PYTHONPATH:+:${PYTHONPATH}}" >> "$GITHUB_ENV"
+            TRUSTED_DK="${RUNNER_TEMP:-/tmp}/trusted-ai-devkit"
+            rm -rf "${TRUSTED_DK}"
+            mkdir -p "${TRUSTED_DK}"
+            cp -R ai_devkit "${TRUSTED_DK}/ai_devkit"
+            echo "AI_DEVKIT_PATH=${TRUSTED_DK}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${TRUSTED_DK}${PYTHONPATH:+:${PYTHONPATH}}" >> "$GITHUB_ENV"
+            echo "PYTHONSAFEPATH=1" >> "$GITHUB_ENV"
           else
-            python -c "import ai_devkit"
+            echo "PYTHONSAFEPATH=1" >> "$GITHUB_ENV"
+            PYTHONSAFEPATH=1 python -P -c "import ai_devkit"
           fi
+      - name: Fetch PR base & head commits (read-only diff inspection)
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "${PR_BASE_SHA}" "${PR_HEAD_SHA}"
+          git checkout --detach "${PR_HEAD_SHA}"
       - name: Run heterogeneous P1-only PR review
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -59,7 +92,7 @@ jobs:
           AI_REVIEW_ALT_API_KEY: ${{ secrets.AI_REVIEW_ALT_API_KEY }}
           AI_REVIEW_ALT_API_BASE: ${{ secrets.AI_REVIEW_ALT_API_BASE }}
           AI_REVIEW_ALT_MODEL: ${{ secrets.AI_REVIEW_ALT_MODEL }}
-        run: python -m ai_devkit ci mr-review --forge github --pr "$GITHUB_PR_NUMBER" --post --output artifacts/mr-review.json
+        run: python -P -m ai_devkit ci mr-review --forge github --pr "$GITHUB_PR_NUMBER" --post --output artifacts/mr-review.json
       - name: Submit independent Reviewer Bot attestation
         env:
           GITHUB_PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -68,4 +101,4 @@ jobs:
           AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY: ${{ secrets.AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY }}
           AI_DEVKIT_REVIEWER_BOT_TOKEN: ${{ secrets.AI_DEVKIT_REVIEWER_BOT_TOKEN }}
           AI_DEVKIT_REVIEW_HMAC_SECRET: ${{ secrets.AI_DEVKIT_REVIEW_HMAC_SECRET }}
-        run: python -m ai_devkit ci submit-bot-review --pr "$GITHUB_PR_NUMBER" --artifact artifacts/mr-review.json
+        run: python -P -m ai_devkit ci submit-bot-review --pr "$GITHUB_PR_NUMBER" --artifact artifacts/mr-review.json
