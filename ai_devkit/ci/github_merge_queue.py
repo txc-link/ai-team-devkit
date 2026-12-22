@@ -13,8 +13,8 @@ from ..config import DevKitConfig
 from ..forge.github import GitHubClient, is_github_bot, normalize_pr
 from ..gates.scope_guard import evaluate_pr_scope_for_mq
 from ..gates.two_team_sod import (
-    TRAILER_REVIEWED_PATCH_ID_RE,
     extract_commit_author_models,
+    has_patch_id_marker,
     is_auto_tier2_two_team_enabled,
     is_strict_reviewer_identity_enabled,
     resolve_review_hmac_secret,
@@ -375,7 +375,7 @@ def process_github_queue(
                 scope_viol, scope_reason = evaluate_pr_scope_for_mq(cfg, desc_txt, files, env=env)
                 pr_patch_id = (
                     _fetch_pr_artifact_patch_id_github(client, pr)
-                    if TRAILER_REVIEWED_PATCH_ID_RE.search(desc_txt)
+                    if has_patch_id_marker(desc_txt, ev_reviews, ev_comments)
                     else ""
                 )
                 sod_ok, sod_reason = verify_two_team_sod_for_mr(

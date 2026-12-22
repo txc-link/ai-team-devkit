@@ -17,8 +17,8 @@ import urllib.request
 from ..config import DevKitConfig
 from ..gates.scope_guard import evaluate_pr_scope_for_mq
 from ..gates.two_team_sod import (
-    TRAILER_REVIEWED_PATCH_ID_RE,
     extract_commit_author_models,
+    has_patch_id_marker,
     is_auto_tier2_two_team_enabled,
     is_strict_reviewer_identity_enabled,
     resolve_review_hmac_secret,
@@ -374,7 +374,7 @@ def process_gitlab_queue(
             else:
                 desc_txt = str(mr.get("description") or mr.get("body") or "")
                 scope_viol, scope_reason = evaluate_pr_scope_for_mq(cfg, desc_txt, files, env=env)
-                mr_pid = fetch_gitlab_mr_artifact_patch_id(cfg, client, proj, mr) if TRAILER_REVIEWED_PATCH_ID_RE.search(desc_txt) else ""
+                mr_pid = fetch_gitlab_mr_artifact_patch_id(cfg, client, proj, mr) if has_patch_id_marker(desc_txt, (), gl_notes) else ""
                 sod_ok, sod_reason = verify_two_team_sod_for_mr(
                     mr, commit_authors=commit_authors, commits_verified=commits_ok,
                     cfg=cfg, head_sha=str(mr.get("sha") or ""), patch_id=mr_pid, comments=gl_notes, env=env,

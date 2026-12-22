@@ -94,6 +94,7 @@ jobs:
           GITHUB_PR_BODY: ${{{{ github.event.pull_request.body }}}}
           AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW: ${{{{ vars.AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW || '' }}}}
           AI_DEVKIT_REQUIRE_REVIEWED_SHA: ${{{{ vars.AI_DEVKIT_REQUIRE_REVIEWED_SHA || '' }}}}
+          AI_DEVKIT_STRICT_REVIEWER_IDENTITY: ${{{{ vars.AI_DEVKIT_STRICT_REVIEWER_IDENTITY || '' }}}}
         run: |
           case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
             1|true|yes)

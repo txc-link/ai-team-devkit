@@ -364,6 +364,33 @@ def resolve_review_hmac_secret(
     return ""
 
 
+def has_pr_body_two_team_entries(text: str) -> bool:
+    """Return True if text has duplicate or non-placeholder two-team review trailer lines."""
+    body = text or ""
+    for pat in (TRAILER_REVIEWER_RE, TRAILER_VERDICT_RE, TRAILER_REVIEWED_SHA_RE, TRAILER_REVIEWED_PATCH_ID_RE):
+        matches = list(pat.finditer(body))
+        if len(matches) > 1:
+            return True
+        if matches and not is_placeholder(matches[0].group(1)):
+            return True
+    return False
+
+
+def has_patch_id_marker(
+    desc: str,
+    reviews: Iterable[Mapping[str, Any]] = (),
+    comments: Iterable[Mapping[str, Any]] = (),
+) -> bool:
+    """Return True if any `Reviewed-Patch-ID` marker appears in PR/MR description, reviews, or comments."""
+    if TRAILER_REVIEWED_PATCH_ID_RE.search(desc or ""):
+        return True
+    for group in (reviews, comments):
+        for item in group or ():
+            if isinstance(item, Mapping) and TRAILER_REVIEWED_PATCH_ID_RE.search(str(item.get("body") or "")):
+                return True
+    return False
+
+
 def verify_reviewer_identity_evidence(
     *,
     pr_author_login: str = "",
@@ -377,11 +404,16 @@ def verify_reviewer_identity_evidence(
     repo: str = "",
     pr_number: int | str = "",
     expected_reviewer: str = "",
+    commit_authors: Iterable[str] = (),
+    require_body_reviewer: bool = False,
 ) -> tuple[bool, str]:
     """Verify an independent non-author PR review approval or structured verdict comment on HEAD."""
     author_low = str(pr_author_login or "").strip().lower()
     allowlist = {str(a).strip().lower() for a in trusted_actors if str(a).strip()}
     eff_secret = str(hmac_secret or "").strip()
+    author_fams = {fam for a in commit_authors if not is_placeholder(a) for fam in model_families(a)}
+    exp_clean = clean_meta_value(expected_reviewer) if not is_placeholder(expected_reviewer) else ""
+    exp_fams = model_families(exp_clean) if exp_clean else set()
 
     def _actor_allowed(uid: int | None, login: str) -> bool:
         if uid is None and not login:
@@ -394,26 +426,60 @@ def verify_reviewer_identity_evidence(
             return False
         return True
 
-    def _hmac_ok(body: str) -> tuple[bool, str]:
+    def _reviewer_check(body: str) -> tuple[bool, str, str]:
+        matches = list(TRAILER_REVIEWER_RE.finditer(body or ""))
+        if len(matches) > 1:
+            return False, "duplicate Independent-Reviewer in review body", ""
+        raw_rev = clean_meta_value(matches[0].group(1)) if len(matches) == 1 else ""
+        body_rev = "" if is_placeholder(raw_rev) else raw_rev
+        if require_body_reviewer and not body_rev:
+            return False, "review attestation missing Independent-Reviewer", ""
+        if body_rev:
+            body_fams = model_families(body_rev)
+            if author_fams and (author_fams & body_fams):
+                return (
+                    False,
+                    f"two-team SoD violation: review Independent-Reviewer ({body_rev!r}) shares vendor family with author ({sorted(author_fams)})",
+                    body_rev,
+                )
+            if exp_fams and not (exp_fams & body_fams):
+                return (
+                    False,
+                    f"review Independent-Reviewer ({body_rev!r}) family conflicts with PR body ({exp_clean!r})",
+                    body_rev,
+                )
+        return True, "", body_rev
+
+    def _hmac_ok(body: str, body_rev: str) -> tuple[bool, str]:
         if not eff_secret:
             return True, ""
-        rev_m = TRAILER_REVIEWER_RE.search(body or "")
-        body_rev = clean_meta_value(rev_m.group(1)) if rev_m else ""
-        reviewer_val = expected_reviewer or body_rev
-        if not (reviewer_val and repo and str(pr_number or "").strip()):
+        candidates: list[str] = []
+        if body_rev:
+            candidates.append(body_rev)
+        if exp_clean and exp_clean.lower() != body_rev.lower():
+            if not body_rev or bool(model_families(body_rev) & exp_fams):
+                candidates.append(exp_clean)
+        if not (candidates and repo and str(pr_number or "").strip()):
             return False, "HMAC verification missing reviewer, repo, or pr_number metadata"
-        return verify_review_attestation(
-            body,
-            eff_secret,
-            repo=repo,
-            pr_number=pr_number,
-            head_sha=head_sha,
-            verdict="APPROVE",
-            reviewer=reviewer_val,
-            patch_id=patch_id,
-        )
+        last_err = ""
+        for cand in candidates:
+            ok_v, msg_v = verify_review_attestation(
+                body,
+                eff_secret,
+                repo=repo,
+                pr_number=pr_number,
+                head_sha=head_sha,
+                verdict="APPROVE",
+                reviewer=cand,
+                patch_id=patch_id,
+            )
+            if ok_v:
+                return True, msg_v
+            last_err = msg_v
+        return False, last_err
 
     last_hmac_err = ""
+    last_err = ""
     latest_reviews: dict[str, tuple[str, int | None, str, str, str]] = {}
     for rv in reviews or ():
         if not isinstance(rv, Mapping):
@@ -439,7 +505,11 @@ def verify_reviewer_identity_evidence(
             (commit_id and sha_matches(head_sha, commit_id)) or _body_matches_head(rv_body, head_sha, patch_id)
         ):
             continue
-        ok_sig, sig_err = _hmac_ok(rv_body)
+        ok_rev, rev_err, body_rev = _reviewer_check(rv_body)
+        if not ok_rev:
+            last_err = rev_err
+            continue
+        ok_sig, sig_err = _hmac_ok(rv_body, body_rev)
         if not ok_sig:
             last_hmac_err = sig_err
             continue
@@ -466,7 +536,11 @@ def verify_reviewer_identity_evidence(
             continue
         if head_sha and not _body_matches_head(cm_body, head_sha, patch_id):
             continue
-        ok_sig, sig_err = _hmac_ok(cm_body)
+        ok_rev, rev_err, body_rev = _reviewer_check(cm_body)
+        if not ok_rev:
+            last_err = rev_err
+            continue
+        ok_sig, sig_err = _hmac_ok(cm_body, body_rev)
         if not ok_sig:
             last_hmac_err = sig_err
             continue
@@ -474,6 +548,8 @@ def verify_reviewer_identity_evidence(
 
     if last_hmac_err:
         return False, f"strict_reviewer_identity: {last_hmac_err}"
+    if last_err:
+        return False, f"strict_reviewer_identity: {last_err}"
     return False, "strict_reviewer_identity: no independent non-author review/approval matching current HEAD SHA"
 
 
@@ -500,20 +576,39 @@ def verify_two_team_sod_for_mr(
         return False, "unable to verify commit AI-Author-Model trailers for two-team SoD"
     desc = str(mr.get("description") or mr.get("body") or "")
     eff_sha = head_sha or str(mr.get("sha") or "")
-    errs = check_two_team_review_metadata(
-        desc,
-        commit_authors=commit_authors,
-        require_verdict=True,
-        head_sha=eff_sha,
-        patch_id=patch_id,
-        require_reviewed_sha=require_reviewed_sha,
-        cfg=cfg,
-        env=env,
-    )
-    if errs:
-        return False, "; ".join(errs[:4])
+    strict_id = is_strict_reviewer_identity_enabled(cfg, explicit=strict_reviewer_identity, env=env)
     eff_secret = str(hmac_secret or "").strip() or resolve_review_hmac_secret(cfg, env=env)
-    if is_strict_reviewer_identity_enabled(cfg, explicit=strict_reviewer_identity, env=env) or eff_secret:
+    autonomous_bot_mode = strict_id and not has_pr_body_two_team_entries(desc)
+    if autonomous_bot_mode:
+        errs = check_two_team_review_metadata(
+            desc,
+            commit_authors=commit_authors,
+            require_verdict=False,
+            head_sha=eff_sha,
+            patch_id=patch_id,
+            require_reviewed_sha=False,
+            cfg=cfg,
+            env=env,
+        )
+        if errs:
+            return False, "; ".join(errs[:4])
+        author_fams = {fam for a in commit_authors if not is_placeholder(a) for fam in model_families(a)}
+        if not author_fams:
+            return False, "AI-Author-Model missing in commit trailers for autonomous two-team SoD"
+    else:
+        errs = check_two_team_review_metadata(
+            desc,
+            commit_authors=commit_authors,
+            require_verdict=True,
+            head_sha=eff_sha,
+            patch_id=patch_id,
+            require_reviewed_sha=require_reviewed_sha,
+            cfg=cfg,
+            env=env,
+        )
+        if errs:
+            return False, "; ".join(errs[:4])
+    if strict_id or eff_secret:
         author = mr.get("author") if isinstance(mr.get("author"), Mapping) else {}
         raw_aid = author.get("id")
         aid = raw_aid if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
@@ -535,6 +630,8 @@ def verify_two_team_sod_for_mr(
             repo=eff_repo,
             pr_number=eff_pr,
             expected_reviewer=exp_rev,
+            commit_authors=commit_authors,
+            require_body_reviewer=autonomous_bot_mode,
         )
         if not id_ok:
             return False, id_reason
