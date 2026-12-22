@@ -76,6 +76,9 @@ class DevKitConfig:
     require_reviewed_sha: bool = False
     strict_reviewer_identity: bool = False
     trusted_review_actors: tuple[str, ...] = ()
+    require_test_integrity: bool = False
+    min_diff_coverage_pct: float = 0.0
+    coverage_report_path: str = ""
     gate_workers: int = 0
     custom_gates: list[dict[str, Any]] = field(default_factory=list)
     immutable_judge_paths: tuple[str, ...] = DEFAULT_IMMUTABLE_JUDGE_PATHS
