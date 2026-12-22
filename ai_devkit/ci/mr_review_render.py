@@ -204,7 +204,12 @@ def _write_review_artifact(
     art_path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         **meta,
-        "review": {"status": meta["status"], "p1_findings": p1_findings, "coverage": coverage},
+        "review": {
+            "status": meta["status"],
+            "p1_findings": p1_findings,
+            "coverage": coverage,
+            "omitted_files_count": int(meta.get("omitted_files_count") or 0),
+        },
     }
     art_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     return str(art_path)

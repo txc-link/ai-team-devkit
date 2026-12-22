@@ -7,7 +7,7 @@ import subprocess
 
 from ..config import DevKitConfig
 
-CODE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java"})
+CODE_SUFFIXES = frozenset({".py", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".go", ".rs", ".java", ".kt"})
 SKIP_DIRS = frozenset({".git", "node_modules", ".venv", "venv", "dist", "build", ".next", "__pycache__", ".agent-state"})
 TEST_FILE_SUFFIXES = (
     ".test.ts",

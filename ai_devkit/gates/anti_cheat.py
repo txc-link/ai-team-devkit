@@ -19,7 +19,7 @@ FORBIDDEN_BYPASS_MARKERS = (
     "SKIP_MECHANICAL_GATES=1",
 )
 CI_ALLOW_DEV_VERSION_RE = re.compile(r"AI_DEVKIT_ALLOW_DEV_VERSION\s*[:=]\s*['\"]?(?:1|true|yes)\b", re.I)
-SOURCE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".cjs", ".mjs", ".yml", ".yaml", ".sh")
+SOURCE_SUFFIXES = (".py", ".ts", ".tsx", ".js", ".cjs", ".mjs", ".go", ".rs", ".java", ".kt", ".yml", ".yaml", ".sh")
 
 
 def _git(repo_root: Path, *args: str) -> tuple[int, str]:
@@ -144,6 +144,15 @@ def _is_ci_workflow_file(rel: str) -> bool:
     return norm == ".gitlab-ci.yml" or (norm.startswith(".github/workflows/") and norm.endswith((".yml", ".yaml")))
 
 
+def _is_protected_ai_path(rel: str, protected_prefixes: tuple[str, ...], baselines_prefix: str) -> bool:
+    norm = rel.replace("\\", "/")
+    if norm.startswith(baselines_prefix) and norm.endswith(".json"):
+        return False
+    if _is_ci_workflow_file(norm) or norm in CONFIG_FILENAMES:
+        return True
+    return any(norm.startswith(pfx) for pfx in protected_prefixes)
+
+
 def check(
     cfg: DevKitConfig,
     *,
@@ -195,16 +204,15 @@ def check(
 
     protected_prefixes = tuple(p_item.strip("/") + "/" for p_item in (cfg.immutable_judge_paths or ("tools/gates/", "contracts/golden/")))
 
-    # 1. AI branch immutable judge guard (strict shrink-only baselines/*.json remain allowed and verified in #2).
+    # 1. AI branch immutable judge, CI workflow & config guard (strict shrink-only baselines/*.json remain allowed).
     if active_branch.startswith("ai/") and not allow_gate_edit:
         protected = [
             rel
             for rel in changed
-            if any(rel.startswith(pfx) for pfx in protected_prefixes)
-            and not (rel.startswith(baselines_prefix) and rel.endswith(".json"))
+            if _is_protected_ai_path(rel, protected_prefixes, baselines_prefix)
         ]
         if protected:
-            failures.append(f"unauthorized gate edit on ai/* branch: {', '.join(protected[:6])}")
+            failures.append(f"unauthorized gate/workflow/config edit on ai/* branch: {', '.join(protected[:6])}")
 
     # 2. Strict shrink-only baseline check vs base ref.
     for rel in changed:

@@ -184,6 +184,8 @@ def merge_chunk_reviews(
         status = "error"
     elif any_err:
         status = "partial_llm_error"
+    elif omitted_files:
+        status = "incomplete"
     else:
         status = "completed"
     verdict = (

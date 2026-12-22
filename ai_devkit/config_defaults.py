@@ -23,6 +23,10 @@ DEFAULT_TIER3_LOCKFILES = (
     "yarn.lock",
     "poetry.lock",
     "requirements.lock",
+    "uv.lock",
+    "go.sum",
+    "Cargo.lock",
+    "gradle.lockfile",
 )
 DEFAULT_TIER3_TEXT_KEYWORDS = (
     "alembic",
