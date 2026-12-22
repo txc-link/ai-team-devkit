@@ -159,6 +159,9 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
     raw_test_integrity = _first_present(gt.get("require_test_integrity"), ac_opts.get("require_test_integrity"))
     raw_min_diff_cov = _first_present(gt.get("min_diff_coverage_pct"), ac_opts.get("min_diff_coverage_pct"))
     raw_cov_path = gt.get("coverage_report_path") if gt.get("coverage_report_path") is not None else ac_opts.get("coverage_report_path")
+    raw_req_allowed = _first_present(mh_opts.get("require_allowed_paths"), gt.get("require_allowed_paths"))
+    ns_sec = raw.get("northstar") if isinstance(raw.get("northstar"), dict) else {}
+    raw_max_escape = _first_present(obs.get("max_escape_rate_pct"), ns_sec.get("max_escape_rate_pct"))
 
     return DevKitConfig(
         repo_root=root,
@@ -194,6 +197,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         skills_mirrors=_tup(sk.get("mirrors"), (".claude/skills", ".cursor/skills")),
         team_skill_registry_url=str(sk.get("team_registry_url") or "").strip(),
         langfuse_url=str(obs.get("langfuse_url") or "").strip().rstrip("/"),
+        northstar_max_escape_rate_pct=float(raw_max_escape) if raw_max_escape is not False else 5.0,
         max_ai_net_lines=int(rt.get("max_ai_net_lines") or 350),
         max_ai_business_files=int(rt.get("max_ai_business_files") or 8),
         max_gc_diff_lines=int(rt.get("max_gc_diff_lines") or 200),
@@ -211,6 +215,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         require_test_integrity=_parse_bool_flag(raw_test_integrity),
         min_diff_coverage_pct=float(raw_min_diff_cov or 0.0),
         coverage_report_path=str(raw_cov_path or "").strip(),
+        require_allowed_paths=_parse_bool_flag(raw_req_allowed),
         gate_workers=int(gt.get("workers") or 0),
         custom_gates=_list_of_dicts(gt.get("custom_gates")),
         immutable_judge_paths=_tup(gt.get("immutable_judge_paths"), DEFAULT_IMMUTABLE_JUDGE_PATHS),

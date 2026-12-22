@@ -8,6 +8,7 @@ import subprocess
 
 from ..config import DevKitConfig
 from ..forge.env import is_github_pr_env, resolve_github_pr_payload
+from .scope_guard import check_allowed_paths_scope, is_allowed_paths_required, resolve_allowed_paths
 from .two_team_sod import (
     TRAILER_AUTHOR_MODEL_FIELD_RE,
     TRAILER_REVIEWER_RE,
@@ -455,6 +456,18 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
                             extra_suffixes=extra_suffixes,
                         )
                     )
+            if is_ai_branch or resolve_allowed_paths(cfg.repo_root, mr_desc)[0]:
+                allowed_pats, _ = resolve_allowed_paths(cfg.repo_root, mr_desc)
+                changed_paths = [ln.split("\t")[2] for ln in eff_lines if len(ln.split("\t")) >= 3] if is_ai_branch and rc_num == 0 else []
+                if not changed_paths and not is_ai_branch:
+                    rc_np, np_out = _git(cfg.repo_root, "diff", "--name-only", f"{base_sha}...HEAD")
+                    changed_paths = [p_ln.strip() for p_ln in np_out.splitlines() if p_ln.strip()] if rc_np == 0 else []
+                if allowed_pats:
+                    sc_ok, _, sc_msg = check_allowed_paths_scope(changed_paths, allowed_pats)
+                    if not sc_ok:
+                        failures.append(sc_msg)
+                elif is_ai_branch and is_allowed_paths_required(cfg):
+                    failures.append("Allowed-Paths declaration missing on ai/* branch (required by config)")
 
     if mr_desc or strict_two_team:
         commit_authors = resolve_commit_author_models(
