@@ -17,8 +17,10 @@ from .two_team_sod import (
     VALID_REVIEW_VERDICTS,
     check_two_team_review_metadata,
     clean_meta_value,
+    has_pr_body_two_team_entries,
     is_placeholder,
     is_reviewed_sha_required,
+    is_strict_reviewer_identity_enabled,
     is_truthy_flag,
     is_two_team_review_required,
     model_families,
@@ -502,14 +504,21 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
                     if rc_hp == 0:
                         pid_head = head_sha
                 patch_id = _git_patch_id(cfg.repo_root, base_sha, pid_head)
+        defer_to_bot_review = (
+            strict_two_team
+            and is_strict_reviewer_identity_enabled(cfg)
+            and not has_pr_body_two_team_entries(mr_desc)
+        )
         failures.extend(
             check_two_team_review_metadata(
                 mr_desc,
                 commit_authors=commit_authors,
-                require_verdict=strict_two_team,
+                require_verdict=(strict_two_team and not defer_to_bot_review),
                 head_sha=head_sha,
                 patch_id=patch_id,
-                require_reviewed_sha=(is_reviewed_sha_required(cfg) if strict_two_team else False),
+                require_reviewed_sha=(
+                    is_reviewed_sha_required(cfg) if (strict_two_team and not defer_to_bot_review) else False
+                ),
                 cfg=cfg,
             )
         )

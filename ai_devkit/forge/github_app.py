@@ -23,6 +23,7 @@ APP_PERMISSION_SCOPES: dict[str, dict[str, str] | None] = {
     "radar": {"contents": "read", "pull_requests": "write", "issues": "write", "metadata": "read"},
     "mq": {"contents": "write", "pull_requests": "write", "issues": "write", "checks": "read", "actions": "read", "metadata": "read"},
     "review": {"contents": "read", "pull_requests": "write", "issues": "write", "checks": "read", "metadata": "read"},
+    "reviewer": {"contents": "read", "pull_requests": "write", "checks": "read", "metadata": "read"},
     "full": None,
 }
 _TOKEN_CACHE: dict[tuple[str, str, str, str, tuple[str, ...], str], tuple[str, str, float, dict[str, Any]]] = {}

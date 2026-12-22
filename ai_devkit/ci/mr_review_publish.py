@@ -557,7 +557,7 @@ def submit_independent_bot_review(
     if client is None:
         app_id, inst_id, pem = resolve_reviewer_app_credentials(cfg.env_prefix, src)
         if app_id and inst_id and pem:
-            tok = str(mint_installation_token(app_id, inst_id, pem, api_url=eff_api, scope="review", repositories=[eff_repo])["token"])
+            tok = str(mint_installation_token(app_id, inst_id, pem, api_url=eff_api, scope="reviewer", repositories=[eff_repo])["token"])
         else:
             tok = str(src.get(f"{p_pfx}_REVIEWER_BOT_TOKEN") or src.get("AI_DEVKIT_REVIEWER_BOT_TOKEN") or "").strip()
         if not tok:
