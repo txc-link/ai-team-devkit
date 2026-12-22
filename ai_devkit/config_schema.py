@@ -24,6 +24,8 @@ class DevKitConfig:
     config_path: Path | None = None
     project_name: str = "my-project"
     project_slug: str = ""
+    project_profile: str = ""
+    project_stacks: tuple[str, ...] = ("python",)
     allowed_slugs: tuple[str, ...] = ()
     default_branch: str = "main"
     work_item_prefix: str = "TASK"
@@ -101,6 +103,11 @@ class DevKitConfig:
     ci_frontend_dir: str = ""
     ci_frontend_routes: tuple[str, ...] = ("/",)
     ci_qa_marker: str = "<!-- ai-devkit-qa-smoke -->"
+    ci_test_command: str = ""
+    ci_lint_command: str = ""
+    ci_typecheck_command: str = ""
+    ci_build_command: str = ""
+    ci_web_smoke: dict[str, Any] = field(default_factory=dict)
     ci_pytest_db_patterns: tuple[str, ...] = ()
     ci_pytest_pg_env_keys: tuple[str, ...] = ()
 

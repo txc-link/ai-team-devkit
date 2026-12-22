@@ -162,12 +162,19 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
     raw_req_allowed = _first_present(mh_opts.get("require_allowed_paths"), gt.get("require_allowed_paths"))
     ns_sec = raw.get("northstar") if isinstance(raw.get("northstar"), dict) else {}
     raw_max_escape = _first_present(obs.get("max_escape_rate_pct"), ns_sec.get("max_escape_rate_pct"))
+    raw_ws = ci_sec.get("web_smoke") if isinstance(ci_sec.get("web_smoke"), dict) else {}
+    ws_dir = str(raw_ws.get("dir") or ci_sec.get("frontend_dir") or "").strip()
+    ws_routes = _tup(raw_ws.get("routes"), _tup(ci_sec.get("frontend_routes"), ("/",)))
+    ws_marker = str(raw_ws.get("marker") or ci_sec.get("qa_marker") or "<!-- ai-devkit-qa-smoke -->").strip()
+    ci_web_smoke = {**dict(raw_ws), "dir": ws_dir, "routes": list(ws_routes), "marker": ws_marker}
 
     return DevKitConfig(
         repo_root=root,
         config_path=chosen,
         project_name=proj_name,
         project_slug=str(proj.get("slug") or "").strip(),
+        project_profile=str(proj.get("profile") or "").strip().lower(),
+        project_stacks=_tup(proj.get("stacks"), ("python",)),
         allowed_slugs=_tup(proj.get("allowed_slugs"), ()),
         default_branch=str(proj.get("default_branch") or "main").strip(),
         work_item_prefix=str(proj.get("work_item_prefix") or "TASK").strip().upper(),
@@ -232,9 +239,14 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         ci_npm_registry=str(ci_sec.get("npm_registry") or "").strip(),
         ci_pip_index_url=str(ci_sec.get("pip_index_url") or "").strip(),
         ci_cache_dir=str(ci_sec.get("cache_dir") or "").strip(),
-        ci_frontend_dir=str(ci_sec.get("frontend_dir") or "").strip(),
-        ci_frontend_routes=_tup(ci_sec.get("frontend_routes"), ("/",)),
-        ci_qa_marker=str(ci_sec.get("qa_marker") or "<!-- ai-devkit-qa-smoke -->").strip(),
+        ci_frontend_dir=ws_dir,
+        ci_frontend_routes=ws_routes,
+        ci_qa_marker=ws_marker,
+        ci_test_command=str(ci_sec.get("test_command") or "").strip(),
+        ci_lint_command=str(ci_sec.get("lint_command") or "").strip(),
+        ci_typecheck_command=str(ci_sec.get("typecheck_command") or "").strip(),
+        ci_build_command=str(ci_sec.get("build_command") or "").strip(),
+        ci_web_smoke=ci_web_smoke,
         ci_pytest_db_patterns=_tup(ci_sec.get("pytest_db_patterns"), ()),
         ci_pytest_pg_env_keys=_tup(ci_sec.get("pytest_pg_env_keys"), ()),
         review_marker=str(rv.get("marker") or "<!-- ai-devkit-review -->").strip(),
