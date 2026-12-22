@@ -622,16 +622,19 @@ class P0MergeQueueSafetyTests(unittest.TestCase):
             dry = mq_safety.create_revert_pr_github(cfg, gh, merge_commit_sha=bad_sha, original_pr_number=12, dry_run=True)
             self.assertTrue(dry["ok"])
             self.assertEqual(dry["action"], "dry_run")
+            self.assertTrue(dry["draft"])
             gh.create_or_update_pr.assert_not_called()
 
             real = mq_safety.create_revert_pr_github(
                 cfg, gh, merge_commit_sha=bad_sha, original_pr_number=12, reason="unit-tests failed", dry_run=False
             )
             self.assertTrue(real["ok"], real)
+            self.assertTrue(real["draft"])
             self.assertEqual(real["pr_number"], 55)
             rev_branch = f"ai/revert-{bad_sha[:8]}"
             self.assertIn(rev_branch, _git(repo, "ls-remote", "--heads", "origin"))
-            gh.set_pr_labels.assert_called_once_with(55, add="revert")
+            self.assertTrue(gh.create_or_update_pr.call_args.kwargs["draft"])
+            gh.set_pr_labels.assert_not_called()
             # Temporary worktree was cleaned up.
             wt_list = _git(repo, "worktree", "list")
             self.assertEqual(len(wt_list.splitlines()), 1, wt_list)

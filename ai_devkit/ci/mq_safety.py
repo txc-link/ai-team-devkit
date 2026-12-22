@@ -123,9 +123,11 @@ def create_revert_pr_github(
     merge_commit_sha: str,
     original_pr_number: int | None = None,
     reason: str = "",
+    draft: bool = True,
+    add_revert_label: bool = False,
     dry_run: bool = True,
 ) -> dict[str, Any]:
-    """Create a human-reviewed revert PR for a merge commit that broke default branch CI."""
+    """Create a human-reviewed Draft revert PR for a merge commit that broke default branch CI."""
     sha = str(merge_commit_sha or "").strip()
     if not _SHA_RE.match(sha):
         return {"ok": False, "error": "invalid merge_commit_sha"}
@@ -151,6 +153,7 @@ def create_revert_pr_github(
             "target_branch": cfg.default_branch,
             "commit_sha": sha,
             "title": title,
+            "draft": draft,
         }
 
     repo = str(cfg.repo_root)
@@ -181,10 +184,10 @@ def create_revert_pr_github(
         target_branch=cfg.default_branch,
         title=title,
         body=body,
-        draft=False,
+        draft=draft,
     )
     pr_num = pr.get("number") or pr.get("iid")
-    if pr_num is not None and hasattr(client, "set_pr_labels"):
+    if add_revert_label and pr_num is not None and hasattr(client, "set_pr_labels"):
         try:
             client.set_pr_labels(pr_num, add="revert")
         except Exception:
@@ -196,6 +199,7 @@ def create_revert_pr_github(
         "target_branch": cfg.default_branch,
         "commit_sha": sha,
         "title": title,
+        "draft": draft,
         "pr_number": pr_num,
         "web_url": pr.get("web_url", ""),
     }

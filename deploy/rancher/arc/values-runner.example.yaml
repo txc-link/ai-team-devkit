@@ -7,7 +7,7 @@ template:
   spec:
     initContainers:
       - name: init-dind-externals
-        image: <REGISTRY>/ci/arc-runner:2.339.1-devkit2.4.0
+        image: <REGISTRY>/ci/arc-runner:2.339.1-devkit2.4.1
         imagePullPolicy: IfNotPresent
         command: ["cp", "-r", "/home/runner/externals/.", "/home/runner/tmpDir/"]
         volumeMounts:
@@ -45,7 +45,7 @@ template:
             mountPath: /var/lib/docker
     containers:
       - name: runner
-        image: <REGISTRY>/ci/arc-runner:2.339.1-devkit2.4.0
+        image: <REGISTRY>/ci/arc-runner:2.339.1-devkit2.4.1
         imagePullPolicy: IfNotPresent
         command: ["/home/runner/run.sh"]
         env:

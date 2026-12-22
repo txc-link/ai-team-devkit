@@ -160,12 +160,16 @@ def run_mr_review(
     coverage = "deterministic"
     status = "completed"
 
+    omitted_count = 0
     reused: dict[str, Any] | None = None
     if eff_forge == "github" and gh_client is not None:
         src_br = str(src.get("GITHUB_HEAD_REF") or "")
         tgt_br = str(src.get("GITHUB_BASE_REF") or "")
         if patch_id and src_br:
-            reused = try_reuse_completed_review_github(gh_client, source_branch=src_br, patch_id=patch_id, tier=tier)
+            reused = try_reuse_completed_review_github(
+                gh_client, source_branch=src_br, patch_id=patch_id, tier=tier,
+                strict_cross_family=strict_cross_family,
+            )
         if mr_iid:
             overlaps = detect_active_pr_overlaps_github(
                 gh_client, mr_iid, all_files,
@@ -178,6 +182,7 @@ def run_mr_review(
                 reused = try_reuse_completed_review(
                     api_url=gl_api, project_id=gl_proj, mr_iid=str(mr_iid), token=gl_tok,
                     patch_id=patch_id, tier=tier, artifact_path=artifact_path or cfg.review_artifact_path,
+                    strict_cross_family=strict_cross_family,
                 )
             overlaps = detect_active_mr_overlaps(
                 gl_api, gl_proj, mr_iid, gl_tok, all_files,
@@ -189,6 +194,12 @@ def run_mr_review(
     if reused is not None:
         p1_findings = []
         coverage = str(reused.get("coverage") or "patch-id reused")
+    elif raw_diff.strip() and not (api_base and api_key):
+        status = "error"
+        coverage = "blocked: AI_REVIEW_API_BASE / AI_REVIEW_API_KEY not configured"
+        spot_checks = [
+            "FAIL-CLOSED: reviewer credentials (AI_REVIEW_API_BASE / AI_REVIEW_API_KEY) are missing; auto-enqueue blocked until configured."
+        ]
     elif api_base and api_key and raw_diff.strip() and strict_cross_family and family_note.startswith("same-family fallback"):
         status = "error"
         coverage = "blocked: strict cross-family review requires AI_REVIEW_ALT_*"
@@ -302,6 +313,7 @@ def run_mr_review(
         if any(o[1] for o in outcomes):
             reviewer_model = alt_model
             family_note = f"alt-failover ({author_model} -> {alt_model})"
+        omitted_count = len(omitted)
         if packed:
             reviewed_files = [f for ch in packed for f in (ch.get("files") or [])]
             merged = merge_chunk_reviews(
@@ -312,7 +324,13 @@ def run_mr_review(
             tier3_questions = list(merged["tier3_questions"])
             spot_checks = list(merged["spot_checks"])
             status = str(merged["status"])
-        coverage = f"{len(packed)} chunk(s), {len(omitted)} omitted"
+        elif omitted:
+            status = "incomplete"
+            spot_checks = [
+                f"`{rel}` (exceeded {max_chunks}-chunk review budget — manual spot-check recommended)"
+                for rel in omitted
+            ]
+        coverage = f"{len(packed)} chunk(s), {omitted_count} omitted"
 
     markdown = render_review_cockpit(
         cfg, tier=tier, work_item=work_item, author_model=author_model, reviewer_model=reviewer_model,
@@ -325,6 +343,7 @@ def run_mr_review(
         "forge": eff_forge, "tier": tier, "tier_reasons": tier_reasons, "work_item": work_item,
         "author_model": author_model, "reviewer_model": reviewer_model, "family_note": family_note,
         "commit_sha": commit_sha, "patch_id": patch_id, "p1_count": len(p1_findings),
+        "omitted_files_count": omitted_count,
         "status": status, "coverage": coverage, "reused": reused is not None,
         "reused_from": str(reused.get("reused_from") or "") if reused else "", "overlaps": overlaps,
     }
