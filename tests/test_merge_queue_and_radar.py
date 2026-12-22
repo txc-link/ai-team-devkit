@@ -196,17 +196,17 @@ class MergeQueueAndRadarTests(unittest.TestCase):
         self.assertTrue(ok_unlim)
 
     def test_v21_dispatch_bot_routing_label_swap_and_rate_limit_comment(self):
-        self.assertEqual(review_fix_dispatch.bot_author_model("uni-ai-pi-bot"), "pi")
-        self.assertEqual(review_fix_dispatch.bot_author_model("uni-ai-claude-bot"), "claude")
-        self.assertEqual(review_fix_dispatch.bot_author_model("uni-ai-codex-worker"), "codex")
+        self.assertEqual(review_fix_dispatch.bot_author_model("ai-pi-bot"), "pi")
+        self.assertEqual(review_fix_dispatch.bot_author_model("ai-claude-bot"), "claude")
+        self.assertEqual(review_fix_dispatch.bot_author_model("ai-codex-worker"), "codex")
         self.assertEqual(
-            review_fix_dispatch.resolve_bot_agent(["ai:fix-review", "bot:pi"], "uni-ai-codex-worker"),
-            "uni-ai-pi-bot",
+            review_fix_dispatch.resolve_bot_agent(["ai:fix-review", "bot:pi"], "ai-codex-worker"),
+            "ai-pi-bot",
         )
         self.assertEqual(
             review_fix_dispatch.resolve_bot_agent(
                 ["ai:fix-review", "bot:custom"],
-                "uni-ai-codex-worker",
+                "ai-codex-worker",
                 routing={"bot:custom": "custom-bot"},
             ),
             "custom-bot",
@@ -218,7 +218,7 @@ class MergeQueueAndRadarTests(unittest.TestCase):
             github_repo="acme/demo",
             multica_url="https://mc.example",
             multica_workspace_id="ws-1",
-            review_fix_agent="uni-ai-codex-worker",
+            review_fix_agent="ai-codex-worker",
         )
         fake_gh = mock.Mock()
         fake_gh.get_pull_request.return_value = {
@@ -255,7 +255,7 @@ class MergeQueueAndRadarTests(unittest.TestCase):
         ):
             res = review_fix_dispatch.dispatch_fix_task(cfg, forge="github", number=7, mode="auto")
         self.assertTrue(res["ok"])
-        self.assertEqual(res["agent"], "uni-ai-claude-bot")
+        self.assertEqual(res["agent"], "ai-claude-bot")
         self.assertIn("comment_id=9988", created_payloads[0]["description"])
         self.assertIn("AI-Author-Model: claude", created_payloads[0]["description"])
         fake_gh.set_pr_labels.assert_called_once_with(

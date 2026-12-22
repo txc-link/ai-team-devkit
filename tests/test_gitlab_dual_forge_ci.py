@@ -409,7 +409,7 @@ class GitLabDualForgeCiTests(unittest.TestCase):
         ):
             res = review_fix_dispatch.dispatch_fix_task(self.cfg, forge="gitlab", number=9, mode="auto", env=env_gl)
         self.assertTrue(res["ok"])
-        self.assertEqual(res["agent"], "uni-ai-claude-bot")
+        self.assertEqual(res["agent"], "ai-claude-bot")
         self.assertEqual(res["identifier"], "DEMO-77")
         self.assertEqual(mc_payloads[0]["priority"], "urgent")
         self.assertIn("<!-- custom-fix-review:42:9:11223344:conflict -->", mc_payloads[0]["description"])

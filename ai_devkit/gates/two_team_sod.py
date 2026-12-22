@@ -16,8 +16,11 @@ _FIELD_PATTERN = (
 )
 TRAILER_REVIEWER_RE = re.compile(_FIELD_PATTERN % "Independent-Reviewer", re.M | re.I)
 TRAILER_VERDICT_RE = re.compile(_FIELD_PATTERN % "Review-Verdict", re.M | re.I)
+TRAILER_REVIEWED_SHA_RE = re.compile(_FIELD_PATTERN % "Reviewed-SHA", re.M | re.I)
+TRAILER_REVIEWED_PATCH_ID_RE = re.compile(_FIELD_PATTERN % "Reviewed-Patch-ID", re.M | re.I)
 TRAILER_AUTHOR_MODEL_FIELD_RE = re.compile(_FIELD_PATTERN % "AI-Author-Model", re.M | re.I)
 TRAILER_COMMIT_MODEL_RE = re.compile(r"^AI-Author-Model:\s*([a-zA-Z0-9._-]+)\s*$", re.M | re.I)
+SHA_HEX_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
 
 _MODEL_FAMILIES: dict[str, str] = {
     **dict.fromkeys(("claude", "opus", "sonnet", "haiku", "anthropic"), "anthropic"),
@@ -94,30 +97,119 @@ def is_two_team_review_required(
     return False
 
 
+def sha_matches(expected_sha: str, recorded_sha: str) -> bool:
+    """Return True when two 7-40 hex SHA/patch-id strings match by full value or prefix."""
+    exp = clean_meta_value(expected_sha).lower()
+    rec = clean_meta_value(recorded_sha).lower()
+    if not (SHA_HEX_RE.match(exp) and SHA_HEX_RE.match(rec)):
+        return False
+    return exp.startswith(rec) or rec.startswith(exp)
+
+
+def is_reviewed_sha_required(
+    cfg: DevKitConfig | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    env_prefix: str = "",
+) -> bool:
+    """Return True if `Reviewed-SHA` (or `Reviewed-Patch-ID`) is required for strict two-team review."""
+    src = env if env is not None else os.environ
+    p = (env_prefix or (cfg.env_prefix if cfg is not None else "") or "AI_DEVKIT").upper().strip("_")
+    keys: list[str] = []
+    if p and p != "AI_DEVKIT":
+        keys.append(f"{p}_REQUIRE_REVIEWED_SHA")
+    keys.append("AI_DEVKIT_REQUIRE_REVIEWED_SHA")
+    if any(is_truthy_flag(src.get(key)) for key in keys):
+        return True
+    if cfg is not None:
+        if is_truthy_flag(getattr(cfg, "require_reviewed_sha", False)):
+            return True
+        if is_truthy_flag(cfg.gate_option("mr_hygiene", "require_reviewed_sha", None)):
+            return True
+    return False
+
+
+def is_strict_reviewer_identity_enabled(
+    cfg: DevKitConfig | None = None,
+    *,
+    explicit: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Return True if merge queue must verify independent non-author review identity on HEAD."""
+    if explicit is not None:
+        return bool(explicit)
+    if cfg is not None and is_truthy_flag(getattr(cfg, "strict_reviewer_identity", False)):
+        return True
+    src = env if env is not None else os.environ
+    p = (cfg.env_prefix if cfg is not None else "AI_DEVKIT").upper().strip("_")
+    keys: list[str] = []
+    if p and p != "AI_DEVKIT":
+        keys.append(f"{p}_STRICT_REVIEWER_IDENTITY")
+    keys.append("AI_DEVKIT_STRICT_REVIEWER_IDENTITY")
+    return any(is_truthy_flag(src.get(key)) for key in keys)
+
+
+def resolve_trusted_review_actors(
+    cfg: DevKitConfig | None = None,
+    *,
+    extra: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
+) -> set[str]:
+    """Return lowercased allowlist of trusted reviewer logins (empty means any non-author actor)."""
+    actors: set[str] = {str(a).strip().lower() for a in extra if str(a).strip()}
+    if cfg is not None:
+        actors.update(str(a).strip().lower() for a in (getattr(cfg, "trusted_review_actors", ()) or ()) if str(a).strip())
+    src = env if env is not None else os.environ
+    p = (cfg.env_prefix if cfg is not None else "AI_DEVKIT").upper().strip("_")
+    keys: list[str] = ["AI_DEVKIT_TRUSTED_REVIEW_ACTORS"]
+    if p and p != "AI_DEVKIT":
+        keys.insert(0, f"{p}_TRUSTED_REVIEW_ACTORS")
+    for key in keys:
+        for tok in str(src.get(key) or "").split(","):
+            if tok.strip():
+                actors.add(tok.strip().lower())
+    return actors
+
+
 def check_two_team_review_metadata(
     text: str,
     *,
     author_model: str = "",
     commit_authors: Iterable[str] = (),
     require_verdict: bool | None = None,
+    head_sha: str = "",
+    patch_id: str = "",
+    require_reviewed_sha: bool | None = None,
     env: Mapping[str, str] | None = None,
     env_prefix: str = "AI_DEVKIT",
     cfg: DevKitConfig | None = None,
 ) -> list[str]:
-    """Validate two-team reviewer metadata, verdict, author consistency, and vendor-family SoD."""
+    """Validate two-team reviewer metadata, verdict, author consistency, anti-stale SHA, and vendor-family SoD."""
     must = (
         is_two_team_review_required(cfg, env=env, env_prefix=env_prefix)
         if require_verdict is None
         else bool(require_verdict)
     )
+    must_sha = (
+        is_reviewed_sha_required(cfg, env=env, env_prefix=env_prefix)
+        if require_reviewed_sha is None
+        else bool(require_reviewed_sha)
+    )
     body = text or ""
     rev_matches = list(TRAILER_REVIEWER_RE.finditer(body))
     ver_matches = list(TRAILER_VERDICT_RE.finditer(body))
+    sha_matches_list = list(TRAILER_REVIEWED_SHA_RE.finditer(body))
+    pid_matches_list = list(TRAILER_REVIEWED_PATCH_ID_RE.finditer(body))
     auth_matches = list(TRAILER_AUTHOR_MODEL_FIELD_RE.finditer(body))
 
     errs = [
         f"duplicate {label} line(s) ({len(matches)}); only one allowed"
-        for label, matches in (("Independent-Reviewer", rev_matches), ("Review-Verdict", ver_matches))
+        for label, matches in (
+            ("Independent-Reviewer", rev_matches),
+            ("Review-Verdict", ver_matches),
+            ("Reviewed-SHA", sha_matches_list),
+            ("Reviewed-Patch-ID", pid_matches_list),
+        )
         if len(matches) > 1
     ]
 
@@ -128,12 +220,16 @@ def check_two_team_review_metadata(
 
     reviewer = clean_meta_value(rev_matches[0].group(1)) if len(rev_matches) == 1 else ""
     verdict = clean_meta_value(ver_matches[0].group(1)) if len(ver_matches) == 1 else ""
+    reviewed_sha = clean_meta_value(sha_matches_list[0].group(1)) if len(sha_matches_list) == 1 else ""
+    reviewed_patch_id = clean_meta_value(pid_matches_list[0].group(1)) if len(pid_matches_list) == 1 else ""
     body_author = "" if (auth_conflict or not auth_vals) else auth_vals[0]
 
     has_rev = not is_placeholder(reviewer)
     has_ver = not is_placeholder(verdict)
+    has_rsha = not is_placeholder(reviewed_sha)
+    has_rpid = not is_placeholder(reviewed_patch_id)
     need_review = must or has_rev or has_ver
-    if not need_review and not errs:
+    if not need_review and not has_rsha and not has_rpid and not errs:
         return []
 
     if need_review and len(rev_matches) <= 1 and not has_rev:
@@ -146,6 +242,36 @@ def check_two_team_review_metadata(
         errs.append(f"Review-Verdict {verdict!r} invalid; expected {', '.join(VALID_REVIEW_VERDICTS)}")
     elif need_review and len(ver_matches) <= 1 and must and verdict.upper() != "APPROVE":
         errs.append(f"Review-Verdict must be APPROVE when two-team review is required (got {verdict.upper()})")
+
+    rsha_fmt_ok = (not has_rsha) or bool(SHA_HEX_RE.match(reviewed_sha))
+    rpid_fmt_ok = (not has_rpid) or bool(SHA_HEX_RE.match(reviewed_patch_id))
+    if has_rsha and not rsha_fmt_ok:
+        errs.append(f"Reviewed-SHA {reviewed_sha!r} invalid; expected 7-40 hex commit SHA")
+    if has_rpid and not rpid_fmt_ok:
+        errs.append(f"Reviewed-Patch-ID {reviewed_patch_id!r} invalid; expected 7-40 hex git patch-id")
+
+    if must and must_sha and len(sha_matches_list) <= 1 and len(pid_matches_list) <= 1 and not (has_rsha or has_rpid):
+        errs.append("Reviewed-SHA is missing, empty, or placeholder (required to prevent stale approval)")
+
+    eff_head = clean_meta_value(head_sha)
+    eff_pid = clean_meta_value(patch_id)
+    if eff_head and (has_rsha or has_rpid) and rsha_fmt_ok and rpid_fmt_ok:
+        sha_ok = has_rsha and sha_matches(eff_head, reviewed_sha)
+        pid_ok = has_rpid and bool(eff_pid) and sha_matches(eff_pid, reviewed_patch_id)
+        if not (sha_ok or pid_ok):
+            if has_rsha:
+                extra = " and Reviewed-Patch-ID mismatch" if has_rpid else ""
+                errs.append(
+                    f"stale approval: Reviewed-SHA ({reviewed_sha[:12]}) does not match HEAD ({eff_head[:12]}){extra}"
+                )
+            elif eff_pid:
+                errs.append(
+                    f"stale approval: Reviewed-Patch-ID ({reviewed_patch_id[:12]}) does not match current patch-id ({eff_pid[:12]})"
+                )
+            elif must_sha:
+                errs.append(
+                    "stale approval: Reviewed-Patch-ID cannot be verified without current patch-id (provide Reviewed-SHA matching HEAD)"
+                )
 
     commit_fams: set[str] = set()
     for entry in commit_authors:
@@ -199,17 +325,151 @@ def is_auto_tier2_two_team_enabled(
     return any(is_truthy_flag(src.get(key)) for key in keys)
 
 
+def _extract_actor(obj: Mapping[str, Any]) -> tuple[int | None, str]:
+    user = obj.get("user") if isinstance(obj.get("user"), Mapping) else obj.get("author")
+    if not isinstance(user, Mapping):
+        return None, ""
+    raw_id = user.get("id")
+    uid = raw_id if isinstance(raw_id, int) and not isinstance(raw_id, bool) else None
+    login = str(user.get("login") or user.get("username") or "").strip()
+    return uid, login
+
+
+def _body_matches_head(body: str, head_sha: str, patch_id: str) -> bool:
+    rshas = [clean_meta_value(m.group(1)) for m in TRAILER_REVIEWED_SHA_RE.finditer(body)]
+    rpids = [clean_meta_value(m.group(1)) for m in TRAILER_REVIEWED_PATCH_ID_RE.finditer(body)]
+    if any(not is_placeholder(s) and sha_matches(head_sha, s) for s in rshas):
+        return True
+    if patch_id and any(not is_placeholder(p) and sha_matches(patch_id, p) for p in rpids):
+        return True
+    return False
+
+
+def verify_reviewer_identity_evidence(
+    *,
+    pr_author_login: str = "",
+    pr_author_id: int | None = None,
+    head_sha: str = "",
+    patch_id: str = "",
+    reviews: Iterable[Mapping[str, Any]] = (),
+    comments: Iterable[Mapping[str, Any]] = (),
+    trusted_actors: Iterable[str] = (),
+) -> tuple[bool, str]:
+    """Verify an independent non-author PR review approval or structured verdict comment on HEAD."""
+    author_low = str(pr_author_login or "").strip().lower()
+    allowlist = {str(a).strip().lower() for a in trusted_actors if str(a).strip()}
+
+    def _actor_allowed(uid: int | None, login: str) -> bool:
+        if uid is None and not login:
+            return False
+        if pr_author_id is not None and uid is not None and uid == pr_author_id:
+            return False
+        if author_low and login.lower() == author_low:
+            return False
+        if allowlist and login.lower() not in allowlist:
+            return False
+        return True
+
+    latest_reviews: dict[str, tuple[str, int | None, str, str, str]] = {}
+    for rv in reviews or ():
+        if not isinstance(rv, Mapping):
+            continue
+        state = str(rv.get("state") or "").upper()
+        if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+            continue
+        uid, login = _extract_actor(rv)
+        actor_key = f"id:{uid}" if uid is not None else (f"login:{login.lower()}" if login else "")
+        if not actor_key:
+            continue
+        latest_reviews[actor_key] = (
+            state,
+            uid,
+            login,
+            str(rv.get("commit_id") or "").strip(),
+            str(rv.get("body") or ""),
+        )
+    for state, uid, login, commit_id, rv_body in latest_reviews.values():
+        if state != "APPROVED" or not _actor_allowed(uid, login):
+            continue
+        if head_sha and not (
+            (commit_id and sha_matches(head_sha, commit_id)) or _body_matches_head(rv_body, head_sha, patch_id)
+        ):
+            continue
+        return True, f"verified independent PR review approval by {login or uid}"
+
+    latest_verdicts: dict[str, tuple[str, int | None, str, str]] = {}
+    for cm in comments or ():
+        if not isinstance(cm, Mapping):
+            continue
+        body = str(cm.get("body") or "")
+        matches = list(TRAILER_VERDICT_RE.finditer(body))
+        if len(matches) != 1:
+            continue
+        verdict = clean_meta_value(matches[0].group(1)).upper()
+        if verdict not in VALID_REVIEW_VERDICTS:
+            continue
+        uid, login = _extract_actor(cm)
+        actor_key = f"id:{uid}" if uid is not None else (f"login:{login.lower()}" if login else "")
+        if not actor_key:
+            continue
+        latest_verdicts[actor_key] = (verdict, uid, login, body)
+    for verdict, uid, login, cm_body in latest_verdicts.values():
+        if verdict != "APPROVE" or not _actor_allowed(uid, login):
+            continue
+        if head_sha and not _body_matches_head(cm_body, head_sha, patch_id):
+            continue
+        return True, f"verified independent review comment by {login or uid}"
+
+    return False, "strict_reviewer_identity: no independent non-author review/approval matching current HEAD SHA"
+
+
 def verify_two_team_sod_for_mr(
     mr: Mapping[str, Any],
     *,
     commit_authors: Iterable[str] = (),
     commits_verified: bool = True,
+    cfg: DevKitConfig | None = None,
+    head_sha: str = "",
+    patch_id: str = "",
+    require_reviewed_sha: bool | None = None,
+    strict_reviewer_identity: bool | None = None,
+    reviews: Iterable[Mapping[str, Any]] = (),
+    comments: Iterable[Mapping[str, Any]] = (),
+    trusted_review_actors: Iterable[str] = (),
+    env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Verify strict two-team SoD (`APPROVE` + cross-vendor + commit consistency) for a PR/MR."""
+    """Verify strict two-team SoD (`APPROVE` + cross-vendor + anti-stale SHA + optional actor identity)."""
     if not commits_verified:
         return False, "unable to verify commit AI-Author-Model trailers for two-team SoD"
     desc = str(mr.get("description") or mr.get("body") or "")
-    errs = check_two_team_review_metadata(desc, commit_authors=commit_authors, require_verdict=True)
+    eff_sha = head_sha or str(mr.get("sha") or "")
+    errs = check_two_team_review_metadata(
+        desc,
+        commit_authors=commit_authors,
+        require_verdict=True,
+        head_sha=eff_sha,
+        patch_id=patch_id,
+        require_reviewed_sha=require_reviewed_sha,
+        cfg=cfg,
+        env=env,
+    )
     if errs:
         return False, "; ".join(errs[:4])
+    if is_strict_reviewer_identity_enabled(cfg, explicit=strict_reviewer_identity, env=env):
+        author = mr.get("author") if isinstance(mr.get("author"), Mapping) else {}
+        raw_aid = author.get("id")
+        aid = raw_aid if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
+        alogin = str(author.get("username") or author.get("login") or "").strip()
+        actors = resolve_trusted_review_actors(cfg, extra=trusted_review_actors, env=env)
+        id_ok, id_reason = verify_reviewer_identity_evidence(
+            pr_author_login=alogin,
+            pr_author_id=aid,
+            head_sha=eff_sha,
+            patch_id=patch_id,
+            reviews=reviews,
+            comments=comments,
+            trusted_actors=actors,
+        )
+        if not id_ok:
+            return False, id_reason
     return True, "two-team SoD APPROVE verified"

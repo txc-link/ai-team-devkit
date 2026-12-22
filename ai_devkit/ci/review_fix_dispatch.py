@@ -23,11 +23,11 @@ FIX_AGENT_MARKER_RE = re.compile(r"<!--\s*ai-devkit-fix-agent:([^\s>]+)\s*-->")
 DEFAULT_MAX_DISPATCHES_PER_DAY = 10
 DEFAULT_MAX_DISPATCHES_PER_ITEM_DAY = 2
 DEFAULT_BOT_ROUTING = {
-    "bot:pi": "uni-ai-pi-bot",
-    "bot:claude": "uni-ai-claude-bot",
-    "bot:codex": "uni-ai-codex-worker",
+    "bot:pi": "ai-pi-bot",
+    "bot:claude": "ai-claude-bot",
+    "bot:codex": "ai-codex-worker",
 }
-DEFAULT_BOT_ESCALATION_ORDER = ("uni-ai-codex-worker", "uni-ai-claude-bot", "uni-ai-pi-bot")
+DEFAULT_BOT_ESCALATION_ORDER = ("ai-codex-worker", "ai-claude-bot", "ai-pi-bot")
 
 
 def bot_author_model(agent_name: str) -> str:

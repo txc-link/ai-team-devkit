@@ -29,8 +29,11 @@ Use this protocol on any repository bootstrapped with `ai-team-devkit` to delive
   ```markdown
   - **Independent-Reviewer**: `<vendor model / reviewer id>`
   - **Review-Verdict**: `<APPROVE | MINOR_REVISION | MAJOR_REVISION | REJECT>`
+  - **Reviewed-SHA**: `<HEAD SHA verified by Team-A>`
   ```
+- Bind approvals to the exact reviewed commit via `Reviewed-SHA` (or `Reviewed-Patch-ID` to reuse approval across pure rebases). Enable `strict_reviewer_identity: true` (and optional `trusted_review_actors`) so merge queues verify an independent non-author PR Review / structured comment matching HEAD.
 - Updating the PR body automatically triggers lightweight `PR Hygiene` (`pull_request: [edited]`) and immediate merge-queue re-evaluation.
+- Emergency controls: set `AI_DEVKIT_MQ_PAUSE=1` (or `<ENV_PREFIX>_MQ_PAUSE=1`) to halt the merge queue immediately. Default-branch red CI automatically freezes non-hotfix merges (`ci:hotfix` / `revert` labels bypass freeze).
 
 ## 3. Risk-Tier Merge Rules
 - **Tier-1** (docs/tests/templates): Auto-enqueues when non-Draft, CI green, zero unresolved threads, and AI review reports `0 P1`.

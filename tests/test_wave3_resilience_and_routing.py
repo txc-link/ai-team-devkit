@@ -105,7 +105,7 @@ class TestRoutingAndEscalation(unittest.TestCase):
         # Label overrides declarative rules
         self.assertEqual(
             resolve_bot_agent(["bot:pi"], "default", changed_files=["migrations/001.sql"], tier="Tier-3", routing_rules=rules),
-            "uni-ai-pi-bot",
+            "ai-pi-bot",
         )
         # Path rule
         self.assertEqual(resolve_bot_agent([], "default", changed_files=["docs/a.md"], tier="Tier-1", routing_rules=rules), "uni-ai-pi-bot")
@@ -138,7 +138,7 @@ class TestRoutingAndEscalation(unittest.TestCase):
     def test_dispatch_round2_escalation_after_timeout_updates_title_and_marker(self) -> None:
         stale_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=45)).isoformat()
         fresh_ts = (dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=5)).isoformat()
-        prior_desc = "<!-- ai-devkit-fix-review:org/repo:7:aaaa1111 -->\n<!-- ai-devkit-fix-agent:uni-ai-codex-worker -->"
+        prior_desc = "<!-- ai-devkit-fix-review:org/repo:7:aaaa1111 -->\n<!-- ai-devkit-fix-agent:ai-codex-worker -->"
         created_payloads: list[dict] = []
 
         class _GH:
@@ -157,7 +157,7 @@ class TestRoutingAndEscalation(unittest.TestCase):
             def set_pr_labels(self, *_a, **_kw):
                 return True
 
-        cfg = DevKitConfig(repo_root=Path("."), review_fix_agent="uni-ai-codex-worker", fixing_timeout_minutes=30)
+        cfg = DevKitConfig(repo_root=Path("."), review_fix_agent="ai-codex-worker", fixing_timeout_minutes=30)
         with (
             patch.object(DevKitConfig, "resolve_github_auth", return_value=("https://api.github.com", "org/repo", "tok")),
             patch.object(DevKitConfig, "resolve_multica_auth", return_value=("http://mc", "ws", "tok")),
@@ -172,7 +172,7 @@ class TestRoutingAndEscalation(unittest.TestCase):
             # Stale card escalates to Round 2 with updated title/marker
             with patch("ai_devkit.ci.review_fix_dispatch.fetch_all_issues", return_value=[{"status": "in_progress", "created_at": stale_ts, "description": prior_desc}]):
                 r_esc = dispatch_fix_task(cfg, forge="github", number=7, mode="review")
-        self.assertEqual(r_esc["agent"], "uni-ai-claude-bot")
+        self.assertEqual(r_esc["agent"], "ai-claude-bot")
         self.assertIn("[Fix-review R2]", created_payloads[0]["title"])
         self.assertIn(":r2 -->", created_payloads[0]["description"])
 
