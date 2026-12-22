@@ -11,6 +11,15 @@ from typing import Any
 from ..config import CONFIG_FILENAMES, DevKitConfig
 from ..forge.env import is_github_pr_env, resolve_github_pr_payload
 from ..loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_bypass
+from .test_integrity import (
+    _is_measurable_source,
+    check_test_diff_integrity,
+    count_non_test_deleted_lines,
+    evaluate_diff_coverage,
+    extract_added_lines_by_file,
+    parse_coverage_report,
+    resolve_test_integrity_config,
+)
 
 FORBIDDEN_BYPASS_MARKERS = (
     "# noqa: gate",
@@ -269,6 +278,43 @@ def check(
                 failures.append(f"forbidden gate-bypass marker {marker!r} in {rel}")
         if _is_ci_workflow_file(rel) and CI_ALLOW_DEV_VERSION_RE.search(txt):
             failures.append(f"forbidden AI_DEVKIT_ALLOW_DEV_VERSION bypass in CI workflow {rel}")
+
+    # 4. Test-integrity ratchet & optional diff-scoped line coverage threshold.
+    req_integrity, min_diff_cov, cov_path_str = resolve_test_integrity_config(cfg)
+    diff_spec = "HEAD" if resolved_base == "HEAD" else f"{resolved_base}...HEAD"
+    run_integrity = (
+        active_branch.startswith("ai/")
+        and not allow_gate_edit
+        and not bool(cfg.gate_option("anti_cheat", "disable_test_integrity", False))
+    ) or req_integrity
+    if run_integrity and changed:
+        rc_d, diff_txt = _git(cfg.repo_root, "diff", "-U3", diff_spec)
+        if rc_d == 0 and diff_txt.strip():
+            max_drop = int(cfg.gate_option("anti_cheat", "max_net_assertion_drop", 2) or 2)
+            failures.extend(
+                check_test_diff_integrity(
+                    diff_txt,
+                    non_test_deleted_lines=count_non_test_deleted_lines(diff_txt),
+                    max_net_assertion_drop=max_drop,
+                )
+            )
+    if min_diff_cov > 0.0 and any(_is_measurable_source(rel) for rel in changed):
+        if not cov_path_str:
+            failures.append(f"diff coverage report path not configured for min_diff_coverage_pct={min_diff_cov:.1f}% (fail-closed)")
+        else:
+            cov_fp = Path(cov_path_str) if Path(cov_path_str).is_absolute() else (cfg.repo_root / cov_path_str)
+            if not cov_fp.is_file():
+                failures.append(f"coverage report missing for min_diff_coverage_pct={min_diff_cov:.1f}%: {cov_path_str} (fail-closed)")
+            else:
+                try:
+                    cov_map = parse_coverage_report(cov_fp, cfg.repo_root)
+                    rc_u0, u0_txt = _git(cfg.repo_root, "diff", "-U0", diff_spec)
+                    added_map = extract_added_lines_by_file(u0_txt) if rc_u0 == 0 else {}
+                    cov_ok, cov_msg, _ = evaluate_diff_coverage(added_map, cov_map, min_pct=min_diff_cov)
+                    if not cov_ok:
+                        failures.append(cov_msg)
+                except Exception as exc:
+                    failures.append(f"unreadable coverage report {cov_path_str}: {exc} (fail-closed)")
 
     if failures:
         return False, "; ".join(failures[:8])

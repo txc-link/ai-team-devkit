@@ -155,6 +155,10 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
     )
     raw_freeze_red = mq_sec.get("freeze_on_main_red")
     raw_auto_revert = mq_sec.get("auto_revert_on_main_red")
+    ac_opts = gate_options.get("anti_cheat") if isinstance(gate_options.get("anti_cheat"), dict) else {}
+    raw_test_integrity = _first_present(gt.get("require_test_integrity"), ac_opts.get("require_test_integrity"))
+    raw_min_diff_cov = _first_present(gt.get("min_diff_coverage_pct"), ac_opts.get("min_diff_coverage_pct"))
+    raw_cov_path = gt.get("coverage_report_path") if gt.get("coverage_report_path") is not None else ac_opts.get("coverage_report_path")
 
     return DevKitConfig(
         repo_root=root,
@@ -204,6 +208,9 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         require_reviewed_sha=_parse_bool_flag(raw_req_rsha),
         strict_reviewer_identity=_parse_bool_flag(raw_strict_id),
         trusted_review_actors=_tup(raw_trusted_actors, ()),
+        require_test_integrity=_parse_bool_flag(raw_test_integrity),
+        min_diff_coverage_pct=float(raw_min_diff_cov or 0.0),
+        coverage_report_path=str(raw_cov_path or "").strip(),
         gate_workers=int(gt.get("workers") or 0),
         custom_gates=_list_of_dicts(gt.get("custom_gates")),
         immutable_judge_paths=_tup(gt.get("immutable_judge_paths"), DEFAULT_IMMUTABLE_JUDGE_PATHS),
