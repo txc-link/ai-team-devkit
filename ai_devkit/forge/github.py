@@ -185,6 +185,22 @@ class GitHubClient(_GitHubTransportMixin, _GitHubArtifactsMixin):
     def list_pr_reviews(self, number: int | str) -> list[dict[str, Any]]:
         return self.req_paginated(f"repos/{self.repo}/pulls/{number}/reviews", max_pages=5)
 
+    def submit_pr_review(
+        self,
+        number: int | str,
+        *,
+        event: str = "APPROVE",
+        body: str = "",
+        commit_id: str = "",
+    ) -> dict[str, Any]:
+        eff_event = str(event or "").strip().upper()
+        if eff_event not in ("APPROVE", "COMMENT", "REQUEST_CHANGES"):
+            raise ValueError(f"unsupported PR review event: {event!r}")
+        payload: dict[str, Any] = {"event": eff_event, "body": body}
+        if commit_id:
+            payload["commit_id"] = str(commit_id).strip()
+        return self.req("POST", f"repos/{self.repo}/pulls/{number}/reviews", payload)
+
     def list_pr_commits(self, number: int | str) -> list[dict[str, Any]]:
         return self.req_paginated(f"repos/{self.repo}/pulls/{number}/commits", max_pages=5)
 

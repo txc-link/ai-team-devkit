@@ -51,6 +51,7 @@ from .mr_review_publish import (
     find_overlapping_files,
     merge_chunk_reviews,
     post_gitlab_inline_p1_discussions,
+    submit_independent_bot_review,
     sync_github_pr_review_labels as _sync_github_pr_review_labels,
     upsert_gitlab_mr_note,
 )

@@ -12,6 +12,7 @@ from .forge.github import GitHubClient
 from .forge.github_app import (
     APP_PERMISSION_SCOPES,
     build_app_manifest_guide,
+    build_reviewer_app_manifest_guide,
     handle_git_credential_helper,
     mint_installation_token,
     resolve_github_app_credentials,
@@ -161,6 +162,10 @@ def register_dev_subcommands(
         print(json.dumps(build_app_manifest_guide(args.name), indent=2, ensure_ascii=False))
         return 0
 
+    def _cmd_gh_reviewer_app_manifest(args: argparse.Namespace) -> int:
+        print(json.dumps(build_reviewer_app_manifest_guide(args.name), indent=2, ensure_ascii=False))
+        return 0
+
     def _cmd_kb_sync(args: argparse.Namespace) -> int:
         cfg = load_cfg_fn(args)
         print(json.dumps(multica_kb.sync_git_docs_to_multica(cfg, dry_run=args.dry_run), indent=2, ensure_ascii=False))
@@ -267,6 +272,9 @@ def register_dev_subcommands(
     gam = gsub.add_parser("app-manifest", help="Print least-privilege GitHub App manifest creation guide")
     gam.add_argument("--name", default="ai-devkit-devops-app")
     gam.set_defaults(func=_cmd_gh_app_manifest)
+    gram = gsub.add_parser("reviewer-app-manifest", help="Print least-privilege independent Reviewer Bot App manifest guide")
+    gram.add_argument("--name", default="ai-devkit-reviewer-app")
+    gram.set_defaults(func=_cmd_gh_reviewer_app_manifest)
 
     p_kb = sub.add_parser("kb-sync", help="One-way Git -> Multica Knowledge Base mirror & report publisher")
     ksub = p_kb.add_subparsers(dest="kb_cmd", required=True)

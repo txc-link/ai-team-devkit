@@ -6,6 +6,7 @@ import re
 from typing import Any, Iterable, Mapping
 
 from ..config import DevKitConfig
+from ..forge.github_app import verify_review_attestation
 
 VALID_REVIEW_VERDICTS: tuple[str, ...] = ("APPROVE", "MINOR_REVISION", "MAJOR_REVISION", "REJECT")
 TWO_TEAM_TEMPLATE_MARKERS: tuple[str, ...] = ("Independent-Reviewer", "Review-Verdict")
@@ -345,6 +346,24 @@ def _body_matches_head(body: str, head_sha: str, patch_id: str) -> bool:
     return False
 
 
+def resolve_review_hmac_secret(
+    cfg: DevKitConfig | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Resolve optional HMAC-SHA256 secret for cryptographically binding reviewer approvals."""
+    src = env if env is not None else os.environ
+    p = (cfg.env_prefix if cfg is not None else "AI_DEVKIT").upper().strip("_")
+    keys: list[str] = ["AI_DEVKIT_REVIEW_HMAC_SECRET"]
+    if p and p != "AI_DEVKIT":
+        keys.insert(0, f"{p}_REVIEW_HMAC_SECRET")
+    for key in keys:
+        val = str(src.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def verify_reviewer_identity_evidence(
     *,
     pr_author_login: str = "",
@@ -354,10 +373,15 @@ def verify_reviewer_identity_evidence(
     reviews: Iterable[Mapping[str, Any]] = (),
     comments: Iterable[Mapping[str, Any]] = (),
     trusted_actors: Iterable[str] = (),
+    hmac_secret: str = "",
+    repo: str = "",
+    pr_number: int | str = "",
+    expected_reviewer: str = "",
 ) -> tuple[bool, str]:
     """Verify an independent non-author PR review approval or structured verdict comment on HEAD."""
     author_low = str(pr_author_login or "").strip().lower()
     allowlist = {str(a).strip().lower() for a in trusted_actors if str(a).strip()}
+    eff_secret = str(hmac_secret or "").strip()
 
     def _actor_allowed(uid: int | None, login: str) -> bool:
         if uid is None and not login:
@@ -370,6 +394,26 @@ def verify_reviewer_identity_evidence(
             return False
         return True
 
+    def _hmac_ok(body: str) -> tuple[bool, str]:
+        if not eff_secret:
+            return True, ""
+        rev_m = TRAILER_REVIEWER_RE.search(body or "")
+        body_rev = clean_meta_value(rev_m.group(1)) if rev_m else ""
+        reviewer_val = expected_reviewer or body_rev
+        if not (reviewer_val and repo and str(pr_number or "").strip()):
+            return False, "HMAC verification missing reviewer, repo, or pr_number metadata"
+        return verify_review_attestation(
+            body,
+            eff_secret,
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=head_sha,
+            verdict="APPROVE",
+            reviewer=reviewer_val,
+            patch_id=patch_id,
+        )
+
+    last_hmac_err = ""
     latest_reviews: dict[str, tuple[str, int | None, str, str, str]] = {}
     for rv in reviews or ():
         if not isinstance(rv, Mapping):
@@ -395,6 +439,10 @@ def verify_reviewer_identity_evidence(
             (commit_id and sha_matches(head_sha, commit_id)) or _body_matches_head(rv_body, head_sha, patch_id)
         ):
             continue
+        ok_sig, sig_err = _hmac_ok(rv_body)
+        if not ok_sig:
+            last_hmac_err = sig_err
+            continue
         return True, f"verified independent PR review approval by {login or uid}"
 
     latest_verdicts: dict[str, tuple[str, int | None, str, str]] = {}
@@ -418,8 +466,14 @@ def verify_reviewer_identity_evidence(
             continue
         if head_sha and not _body_matches_head(cm_body, head_sha, patch_id):
             continue
+        ok_sig, sig_err = _hmac_ok(cm_body)
+        if not ok_sig:
+            last_hmac_err = sig_err
+            continue
         return True, f"verified independent review comment by {login or uid}"
 
+    if last_hmac_err:
+        return False, f"strict_reviewer_identity: {last_hmac_err}"
     return False, "strict_reviewer_identity: no independent non-author review/approval matching current HEAD SHA"
 
 
@@ -436,9 +490,12 @@ def verify_two_team_sod_for_mr(
     reviews: Iterable[Mapping[str, Any]] = (),
     comments: Iterable[Mapping[str, Any]] = (),
     trusted_review_actors: Iterable[str] = (),
+    hmac_secret: str = "",
+    repo: str = "",
+    pr_number: int | str = "",
     env: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """Verify strict two-team SoD (`APPROVE` + cross-vendor + anti-stale SHA + optional actor identity)."""
+    """Verify strict two-team SoD (`APPROVE` + cross-vendor + anti-stale SHA + optional actor/HMAC identity)."""
     if not commits_verified:
         return False, "unable to verify commit AI-Author-Model trailers for two-team SoD"
     desc = str(mr.get("description") or mr.get("body") or "")
@@ -455,12 +512,17 @@ def verify_two_team_sod_for_mr(
     )
     if errs:
         return False, "; ".join(errs[:4])
-    if is_strict_reviewer_identity_enabled(cfg, explicit=strict_reviewer_identity, env=env):
+    eff_secret = str(hmac_secret or "").strip() or resolve_review_hmac_secret(cfg, env=env)
+    if is_strict_reviewer_identity_enabled(cfg, explicit=strict_reviewer_identity, env=env) or eff_secret:
         author = mr.get("author") if isinstance(mr.get("author"), Mapping) else {}
         raw_aid = author.get("id")
         aid = raw_aid if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
         alogin = str(author.get("username") or author.get("login") or "").strip()
         actors = resolve_trusted_review_actors(cfg, extra=trusted_review_actors, env=env)
+        rev_m = TRAILER_REVIEWER_RE.search(desc)
+        exp_rev = clean_meta_value(rev_m.group(1)) if rev_m else ""
+        eff_repo = repo or (cfg.github_repo if cfg is not None else "")
+        eff_pr = pr_number if str(pr_number or "").strip() else (mr.get("number") or mr.get("iid") or "")
         id_ok, id_reason = verify_reviewer_identity_evidence(
             pr_author_login=alogin,
             pr_author_id=aid,
@@ -469,6 +531,10 @@ def verify_two_team_sod_for_mr(
             reviews=reviews,
             comments=comments,
             trusted_actors=actors,
+            hmac_secret=eff_secret,
+            repo=eff_repo,
+            pr_number=eff_pr,
+            expected_reviewer=exp_rev,
         )
         if not id_ok:
             return False, id_reason
