@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import json
 import os
 from pathlib import Path
 import re
@@ -10,6 +11,12 @@ from typing import Any, Callable, Mapping
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient
+from ..forge.github_app import (
+    format_review_attestation_marker,
+    mint_installation_token,
+    resolve_reviewer_app_credentials,
+    sign_review_attestation,
+)
 from ..forge.gitlab import gitlab_get_paginated, gitlab_request
 
 DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
@@ -468,3 +475,87 @@ def sync_github_pr_review_labels(
     except Exception as exc:
         print(f"[mr_review] WARN: failed to sync GitHub PR #{pr_num} labels: {exc}", file=sys.stderr)
         return {"updated": False, "error": str(exc)}
+
+
+def submit_independent_bot_review(
+    cfg: DevKitConfig,
+    *,
+    pr_number: int | str,
+    artifact_path: str = "",
+    repo_slug: str = "",
+    api_url: str = "",
+    reviewer: str = "",
+    head_sha: str = "",
+    patch_id: str = "",
+    dry_run: bool = False,
+    env: Mapping[str, str] | None = None,
+    gh_client: GitHubClient | None = None,
+) -> dict[str, Any]:
+    """Submit a least-privilege independent bot APPROVED review (with optional HMAC attestation) from review artifact."""
+    src = env if env is not None else os.environ
+    art_p = Path(artifact_path) if artifact_path else (cfg.repo_root / cfg.review_artifact_path)
+    if not art_p.is_absolute():
+        art_p = cfg.repo_root / art_p
+    if not art_p.is_file():
+        return {"submitted": False, "reason": f"review artifact missing: {art_p}"}
+    try:
+        data = json.loads(art_p.read_text(encoding="utf-8"))
+    except Exception as exc:
+        return {"submitted": False, "reason": f"unreadable review artifact: {exc}"}
+    rev_obj = data.get("review") if isinstance(data, dict) and isinstance(data.get("review"), dict) else {}
+    status = str(rev_obj.get("status") or (data.get("status") if isinstance(data, dict) else "") or "").strip()
+    p1_count = int(data.get("p1_count") if isinstance(data, dict) and data.get("p1_count") is not None else len(rev_obj.get("p1_findings") or []))
+    omitted = int(rev_obj.get("omitted_files_count") or (data.get("omitted_files_count") if isinstance(data, dict) else 0) or 0)
+    eff_sha = str(head_sha or (data.get("commit_sha") if isinstance(data, dict) else "") or "").strip()
+    eff_pid = str(patch_id or (data.get("patch_id") if isinstance(data, dict) else "") or "").strip()
+    eff_reviewer = str(reviewer or (data.get("reviewer_model") if isinstance(data, dict) else "") or "").strip()
+    if status != "completed":
+        return {"submitted": False, "reason": f"review status is {status!r} (must be 'completed')"}
+    if p1_count > 0:
+        return {"submitted": False, "reason": f"review reported {p1_count} P1 blocker(s)"}
+    if omitted > 0:
+        return {"submitted": False, "reason": f"review omitted {omitted} file(s) (incomplete coverage)"}
+    if not (eff_sha and eff_reviewer):
+        return {"submitted": False, "reason": "commit_sha and reviewer_model are required in review artifact"}
+
+    cfg_api, cfg_repo = cfg._github_target(src)
+    eff_api = (api_url or cfg_api).rstrip("/")
+    eff_repo = (repo_slug or cfg_repo).strip("/")
+    if not eff_repo:
+        return {"submitted": False, "reason": "GitHub repository slug not configured"}
+
+    lines = [
+        "### Independent Two-Team Review Attestation",
+        f"- Independent-Reviewer: {eff_reviewer}",
+        "- Review-Verdict: APPROVE",
+        f"- Reviewed-SHA: {eff_sha}",
+    ]
+    if eff_pid:
+        lines.append(f"- Reviewed-Patch-ID: {eff_pid}")
+    p_pfx = (cfg.env_prefix or "AI_DEVKIT").upper().strip("_")
+    hmac_secret = str(src.get(f"{p_pfx}_REVIEW_HMAC_SECRET") or src.get("AI_DEVKIT_REVIEW_HMAC_SECRET") or "").strip()
+    signed = False
+    if hmac_secret:
+        sig = sign_review_attestation(
+            hmac_secret, repo=eff_repo, pr_number=pr_number, head_sha=eff_sha,
+            verdict="APPROVE", reviewer=eff_reviewer, patch_id=eff_pid,
+        )
+        lines.append(format_review_attestation_marker(sig))
+        signed = True
+    body = "\n".join(lines) + "\n"
+    if dry_run:
+        return {"submitted": False, "dry_run": True, "repo": eff_repo, "pr_number": str(pr_number), "head_sha": eff_sha, "signed": signed, "body": body}
+
+    client = gh_client
+    if client is None:
+        app_id, inst_id, pem = resolve_reviewer_app_credentials(cfg.env_prefix, src)
+        if app_id and inst_id and pem:
+            tok = str(mint_installation_token(app_id, inst_id, pem, api_url=eff_api, scope="review", repositories=[eff_repo])["token"])
+        else:
+            tok = str(src.get(f"{p_pfx}_REVIEWER_BOT_TOKEN") or src.get("AI_DEVKIT_REVIEWER_BOT_TOKEN") or "").strip()
+        if not tok:
+            return {"submitted": False, "reason": "reviewer bot credentials not configured (AI_DEVKIT_REVIEWER_APP_* or AI_DEVKIT_REVIEWER_BOT_TOKEN)"}
+        client = GitHubClient(eff_repo, tok, api_url=eff_api)
+
+    resp = client.submit_pr_review(pr_number, event="APPROVE", body=body, commit_id=eff_sha)
+    return {"submitted": True, "repo": eff_repo, "pr_number": str(pr_number), "head_sha": eff_sha, "signed": signed, "review_id": resp.get("id") if isinstance(resp, dict) else None}

@@ -660,6 +660,22 @@ def register_ci_subcommands(
     cpp.add_argument("--pytest-args", default="")
     cpp.set_defaults(func=_cmd_parallel_pytest)
 
+    def _cmd_submit_bot_review(args: argparse.Namespace) -> int:
+        cfg = load_cfg_fn(args)
+        res = mr_review.submit_independent_bot_review(
+            cfg,
+            pr_number=args.pr,
+            artifact_path=args.artifact,
+            repo_slug=args.repo_slug,
+            api_url=args.api_url,
+            reviewer=args.reviewer,
+            head_sha=args.head_sha,
+            patch_id=args.patch_id,
+            dry_run=args.dry_run,
+        )
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return 0 if (res.get("submitted") or res.get("dry_run")) else 1
+
     cqa = csub.add_parser("frontend-smoke-qa", help="Run headless Chromium Playwright smoke QA and post PR/MR report")
     cqa.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     cqa.add_argument("--frontend-dir", default="")
@@ -679,3 +695,14 @@ def register_ci_subcommands(
     cqa.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
     cqa.add_argument("--mr", "--pr", dest="number", default="")
     cqa.set_defaults(func=_cmd_frontend_smoke_qa)
+
+    csbr = csub.add_parser("submit-bot-review", help="Submit independent Reviewer Bot APPROVED review with optional HMAC attestation")
+    csbr.add_argument("--pr", required=True)
+    csbr.add_argument("--artifact", default="")
+    csbr.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    csbr.add_argument("--api-url", default="")
+    csbr.add_argument("--reviewer", default="")
+    csbr.add_argument("--head-sha", default="")
+    csbr.add_argument("--patch-id", default="")
+    csbr.add_argument("--dry-run", action="store_true")
+    csbr.set_defaults(func=_cmd_submit_bot_review)

@@ -382,6 +382,8 @@ def process_github_queue(
                     patch_id=pr_patch_id,
                     reviews=ev_reviews,
                     comments=ev_comments,
+                    repo=client.repo,
+                    pr_number=num,
                     env=env,
                 )
         req_tiers = set(getattr(cfg, "mq_require_ai_zero_p1_tiers", ("Tier-1",)) or ("Tier-1",))

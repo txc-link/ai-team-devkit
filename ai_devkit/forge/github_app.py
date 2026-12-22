@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
+import hmac
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -13,6 +16,7 @@ from typing import Any, Callable, Mapping
 import urllib.request
 
 API_VERSION = "2022-11-28"
+REVIEW_ATTESTATION_MARKER_RE = re.compile(r"<!--\s*ai-devkit-review-sig:v1:([0-9a-f]{64})\s*-->", re.I)
 APP_PERMISSION_SCOPES: dict[str, dict[str, str] | None] = {
     "bot": {"contents": "write", "pull_requests": "write", "issues": "write", "metadata": "read"},
     "radar": {"contents": "read", "pull_requests": "write", "issues": "write", "metadata": "read"},
@@ -200,3 +204,135 @@ def build_app_manifest_guide(app_name: str = "ai-devkit-devops-app") -> dict[str
         "scopes": APP_PERMISSION_SCOPES,
         "required_secrets": ["GITHUB_APP_ID", "GITHUB_APP_INSTALLATION_ID", "GITHUB_APP_PRIVATE_KEY"],
     }
+
+
+def build_reviewer_app_manifest_guide(app_name: str = "ai-devkit-reviewer-app") -> dict[str, Any]:
+    """Return least-privilege GitHub App manifest guide for an independent Reviewer Bot."""
+    return {
+        "name": app_name,
+        "recommended_permissions": {
+            "contents": "read",
+            "pull_requests": "write",
+            "checks": "read",
+            "metadata": "read",
+        },
+        "explicitly_excluded": ["contents:write", "workflows", "administration"],
+        "required_secrets": [
+            "AI_DEVKIT_REVIEWER_APP_ID",
+            "AI_DEVKIT_REVIEWER_APP_INSTALLATION_ID",
+            "AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY",
+        ],
+        "optional_secrets": ["AI_DEVKIT_REVIEW_HMAC_SECRET"],
+    }
+
+
+def resolve_reviewer_app_credentials(
+    env_prefix: str = "AI_DEVKIT",
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str, str]:
+    """Return `(app_id, installation_id, pem)` for the dedicated Reviewer App (never falls back to DevOps App)."""
+    src = env if env is not None else os.environ
+    p = (env_prefix or "AI_DEVKIT").upper().strip("_")
+    app_id = _first_env(src, (f"{p}_REVIEWER_APP_ID", "AI_DEVKIT_REVIEWER_APP_ID", "GITHUB_REVIEWER_APP_ID"))
+    inst_id = _first_env(
+        src,
+        (f"{p}_REVIEWER_APP_INSTALLATION_ID", "AI_DEVKIT_REVIEWER_APP_INSTALLATION_ID", "GITHUB_REVIEWER_APP_INSTALLATION_ID"),
+    )
+    raw_key = _first_env(src, (f"{p}_REVIEWER_APP_PRIVATE_KEY", "AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY", "GITHUB_REVIEWER_APP_PRIVATE_KEY"))
+    key_path = _first_env(
+        src,
+        (
+            f"{p}_REVIEWER_APP_PRIVATE_KEY_FILE", f"{p}_REVIEWER_APP_PRIVATE_KEY_PATH",
+            "AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY_FILE", "AI_DEVKIT_REVIEWER_APP_PRIVATE_KEY_PATH",
+            "GITHUB_REVIEWER_APP_PRIVATE_KEY_FILE", "GITHUB_REVIEWER_APP_PRIVATE_KEY_PATH",
+        ),
+    )
+    pem = load_private_key_pem(raw_key, key_path)
+    return (app_id, inst_id, pem) if (app_id and inst_id and pem) else ("", "", "")
+
+
+def _review_attestation_payload(
+    *,
+    repo: str,
+    pr_number: int | str,
+    target_ref: str,
+    verdict: str,
+    reviewer: str,
+) -> bytes:
+    fields = [
+        "v1",
+        str(repo or "").strip().lower(),
+        str(pr_number or "").strip(),
+        str(target_ref or "").strip().lower(),
+        str(verdict or "").strip().upper(),
+        str(reviewer or "").strip().lower(),
+    ]
+    return "\n".join(fields).encode("utf-8")
+
+
+def sign_review_attestation(
+    secret: str,
+    *,
+    repo: str,
+    pr_number: int | str,
+    head_sha: str,
+    verdict: str,
+    reviewer: str,
+    patch_id: str = "",
+) -> str:
+    """Compute HMAC-SHA256 hex digest binding a review verdict to repo, PR, SHA/patch-id, and reviewer."""
+    key = str(secret or "").strip().encode("utf-8")
+    if not key:
+        raise ValueError("HMAC secret must not be empty")
+    target = str(head_sha or "").strip() or str(patch_id or "").strip()
+    if not target:
+        raise ValueError("head_sha or patch_id is required to sign review attestation")
+    msg = _review_attestation_payload(
+        repo=repo,
+        pr_number=pr_number,
+        target_ref=target,
+        verdict=verdict,
+        reviewer=reviewer,
+    )
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def format_review_attestation_marker(sig_hex: str) -> str:
+    """Format an HMAC-SHA256 attestation marker for embedding in a PR review body."""
+    return f"<!-- ai-devkit-review-sig:v1:{sig_hex.strip().lower()} -->"
+
+
+def verify_review_attestation(
+    body: str,
+    secret: str,
+    *,
+    repo: str,
+    pr_number: int | str,
+    head_sha: str,
+    verdict: str,
+    reviewer: str,
+    patch_id: str = "",
+) -> tuple[bool, str]:
+    """Verify embedded HMAC-SHA256 review attestation marker using constant-time comparison."""
+    key = str(secret or "").strip()
+    if not key:
+        return False, "review HMAC secret is empty"
+    matches = REVIEW_ATTESTATION_MARKER_RE.findall(body or "")
+    if len(matches) != 1:
+        return False, "missing or duplicate ai-devkit-review-sig:v1 attestation marker"
+    actual = matches[0].lower()
+    targets = [t for t in (str(head_sha or "").strip(), str(patch_id or "").strip()) if t]
+    if not targets:
+        return False, "head_sha or patch_id required to verify review attestation"
+    for tgt in targets:
+        expected = sign_review_attestation(
+            key,
+            repo=repo,
+            pr_number=pr_number,
+            head_sha=tgt,
+            verdict=verdict,
+            reviewer=reviewer,
+        )
+        if hmac.compare_digest(actual, expected):
+            return True, "verified HMAC-SHA256 review attestation"
+    return False, "HMAC-SHA256 review attestation mismatch"
