@@ -19,11 +19,18 @@ from ..config import DevKitConfig
 from ..gates.two_team_sod import (
     extract_commit_author_models,
     is_auto_tier2_two_team_enabled,
+    is_strict_reviewer_identity_enabled,
     verify_two_team_sod_for_mr,
 )
 from ..tier_policy import classify_mr_tier as _classify_mr_tier_ssot
 from ..tier_policy import explain_mr_tier
 from .health_radar import RadarState, notify_skipped_upvote, run_health_radar_tick
+from .mq_safety import (
+    check_gitlab_default_branch_ci,
+    is_freeze_on_main_red_enabled,
+    is_hotfix_bypass_pr,
+    is_merge_queue_paused,
+)
 
 BOT_USERNAME_RE = re.compile(r"^(?:project|group)_\d+_bot_", re.I)
 
@@ -462,6 +469,9 @@ def process_gitlab_queue(
     api_url: str = "",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    paused, pause_key = is_merge_queue_paused(cfg, env=env)
+    if paused:
+        return {"queue_length": 0, "action": "paused", "paused": True, "reason": f"merge queue paused via {pause_key}", "dry_run": dry_run}
     api, proj, tok = _resolve_mq_gitlab_auth(cfg, env, api_url=api_url, project_id=project_id)
     if client is None:
         if not (api and proj and tok):
@@ -469,6 +479,11 @@ def process_gitlab_queue(
         client = GitLabMergeQueueClient(api, tok)
     elif not proj:
         return {"queue_length": 0, "action": "idle", "skipped": True, "reason": "GITLAB_PROJECT_ID not configured"}
+
+    main_red = False
+    main_red_reason = ""
+    if is_freeze_on_main_red_enabled(cfg, env=env):
+        main_red, main_red_reason = check_gitlab_default_branch_ci(client, proj, cfg.default_branch)
 
     members = _fetch_project_members(client, proj)
     require_ff = _detect_require_ff_rebase(client, proj)
@@ -530,6 +545,17 @@ def process_gitlab_queue(
             elif eff_auto_t2 and tier == "Tier-2" and not (raw.get("draft") or raw.get("work_in_progress")):
                 enrolled.append((2, iid, raw, files, "auto_tier2_two_team"))
 
+    if main_red:
+        enrolled = [e for e in enrolled if is_hotfix_bypass_pr(e[2].get("labels") or [])]
+        if not enrolled:
+            return {
+                "queue_length": 0,
+                "action": "frozen_main_red",
+                "frozen": True,
+                "main_ci_red": True,
+                "reason": f"default branch {cfg.default_branch} CI is red ({main_red_reason}); only ci:hotfix / revert MRs allowed",
+                "dry_run": dry_run,
+            }
     if not enrolled:
         return {"queue_length": 0, "action": "idle", "detail": "No eligible MRs in merge queue"}
     enrolled.sort(key=lambda item: (item[0], item[1]))
@@ -563,7 +589,20 @@ def process_gitlab_queue(
         sod_reason = ""
         if trigger == "auto_tier2_two_team":
             commit_authors, commits_ok = _fetch_mr_commit_authors_gitlab(client, proj, iid)
-            sod_ok, sod_reason = verify_two_team_sod_for_mr(mr, commit_authors=commit_authors, commits_verified=commits_ok)
+            gl_notes: list[dict[str, Any]] = []
+            notes_err = ""
+            if is_strict_reviewer_identity_enabled(cfg, env=env):
+                try:
+                    gl_notes = _fetch_paginated_client(client, f"projects/{proj}/merge_requests/{iid}/notes", max_pages=5)
+                except Exception:
+                    notes_err = "failed to fetch MR notes for strict_reviewer_identity"
+            if notes_err:
+                sod_ok, sod_reason = False, notes_err
+            else:
+                sod_ok, sod_reason = verify_two_team_sod_for_mr(
+                    mr, commit_authors=commit_authors, commits_verified=commits_ok,
+                    cfg=cfg, head_sha=str(mr.get("sha") or ""), comments=gl_notes, env=env,
+                )
         need_zero_p1 = (trigger in ("auto_tier1", "auto_tier2_two_team")) or (tier in req_tiers and tier != "Tier-1")
         ai_p1 = (
             _fetch_mr_ai_p1(cfg, client, proj, mr, members)

@@ -59,11 +59,13 @@ def _render_config_yaml(
     runner_tags: list[str],
     required_skills: list[str],
     require_two_team_review: bool = False,
+    require_reviewed_sha: bool = False,
     auto_tier2_two_team: bool = False,
 ) -> str:
     tags_json = json.dumps(runner_tags, ensure_ascii=False)
     skills_json = json.dumps(required_skills, ensure_ascii=False)
     req_two_team_s = "true" if require_two_team_review else "false"
+    req_rsha_s = "true" if require_reviewed_sha else "false"
     auto_t2_s = "true" if auto_tier2_two_team else "false"
     env_prefix = "".join(ch if ch.isalnum() else "_" for ch in project_name.upper()).strip("_") or "AI_DEVKIT"
     api_url = f"https://{gitlab_host}/api/v4" if gitlab_host else ""
@@ -125,6 +127,7 @@ def _render_config_yaml(
             "gates:",
             '  enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]',
             f"  require_two_team_review: {req_two_team_s}",
+            f"  require_reviewed_sha: {req_rsha_s}",
             "  max_file_lines: 800",
             "  max_root_agents_lines: 120",
             '  baselines_dir: "tools/gates/baselines"',
@@ -202,6 +205,7 @@ def init_repository(
         runner_tags=tags,
         required_skills=required_skills,
         require_two_team_review=eff_require_two_team,
+        require_reviewed_sha=eff_require_two_team,
         auto_tier2_two_team=eff_auto_tier2,
     )
     actions[".ai-devkit.yml"] = _write_if_needed(root / ".ai-devkit.yml", cfg_text, force=force)

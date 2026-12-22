@@ -27,6 +27,11 @@ import urllib.request
 from ..config import DevKitConfig
 from ..forge.env import append_github_step_summary
 from ..forge.github import GitHubClient
+from ..gates.two_team_sod import (
+    is_auto_tier2_two_team_enabled,
+    is_truthy_flag,
+    is_two_team_review_required,
+)
 from ..telemetry import deterministic_trace_id, emit_otel_span
 from ..tier_policy import classify_files_tier, explain_files_tier, explain_mr_tier, is_test_or_doc_path
 from .mr_review_context import (
@@ -160,6 +165,40 @@ def select_reviewer_backend(
             f"same-family fallback ({author_model} -> {prim_model}; configure AI_REVIEW_ALT_* for strict cross-family)",
         )
     return prim_base, prim_key, prim_model, f"heterogeneous ({author_model} -> {prim_model})"
+
+
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.S | re.I)
+_REVIEW_SCHEMA_KEYS = ("p1_findings", "spot_checks", "reverse_questions", "tier3_questions", "summary")
+
+
+def _strip_markdown_json_fence(raw: str) -> str:
+    txt = str(raw or "").strip()
+    m = _JSON_FENCE_RE.match(txt)
+    return m.group(1).strip() if m else txt
+
+
+def is_strict_cross_family_review(cfg: DevKitConfig, *, env: Mapping[str, str] | None = None) -> bool:
+    """Return True when same-family fallback must fail closed instead of running self-review."""
+    if is_two_team_review_required(cfg, env=env) or is_auto_tier2_two_team_enabled(cfg, env=env):
+        return True
+    src = env if env is not None else os.environ
+    p = (cfg.env_prefix if cfg is not None else "AI_DEVKIT").upper().strip("_")
+    keys: list[str] = ["AI_DEVKIT_STRICT_CROSS_FAMILY_REVIEW"]
+    if p and p != "AI_DEVKIT":
+        keys.insert(0, f"{p}_STRICT_CROSS_FAMILY_REVIEW")
+    return any(is_truthy_flag(src.get(k)) for k in keys)
+
+
+def _reviewer_error(code: str, summary: str) -> dict[str, Any]:
+    return {
+        "status": "error",
+        "error": code,
+        "p1_findings": [],
+        "spot_checks": [],
+        "reverse_questions": [],
+        "tier3_questions": [],
+        "summary": summary,
+    }
 
 
 def _normalize_p1_finding(item: dict[str, Any]) -> dict[str, Any]:
@@ -300,32 +339,44 @@ def call_openai_compatible_reviewer(
                 time.sleep(1.0)
                 continue
             raise
-    content = str((((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or "{}")
+    choices = data.get("choices") if isinstance(data, dict) else None
+    raw_content = (
+        (((choices or [{}])[0].get("message") or {}).get("content"))
+        if isinstance(choices, list) and choices and isinstance(choices[0], dict)
+        else ""
+    )
+    content = _strip_markdown_json_fence(str(raw_content or ""))
+    if not content:
+        return _reviewer_error("empty_reviewer_response", "reviewer returned empty response")
     try:
         parsed = json.loads(content)
-        if not isinstance(parsed, dict):
-            return {"status": "completed", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": ""}
-        findings = [
-            _normalize_p1_finding(item)
-            for item in (parsed.get("p1_findings") or [])
-            if isinstance(item, dict)
-        ]
-        questions = list(dict.fromkeys(
-            str(q).strip()
-            for q in (parsed.get("tier3_questions") or []) + (parsed.get("reverse_questions") or [])
-            if str(q).strip()
-        ))
-        return {
-            **parsed,
-            "status": "completed",
-            "p1_findings": findings,
-            "spot_checks": [str(s).strip() for s in (parsed.get("spot_checks") or []) if str(s).strip()],
-            "reverse_questions": questions,
-            "tier3_questions": questions,
-            "summary": str(parsed.get("summary") or "").strip(),
-        }
-    except json.JSONDecodeError:
-        return {"status": "completed", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": ""}
+    except json.JSONDecodeError as exc:
+        return _reviewer_error(f"invalid_json_response: {exc.msg}", f"reviewer returned invalid JSON: {exc.msg}")
+    if not isinstance(parsed, dict):
+        return _reviewer_error(
+            "non_object_json_response",
+            f"reviewer returned non-object JSON ({type(parsed).__name__})",
+        )
+    if not any(k in parsed for k in _REVIEW_SCHEMA_KEYS):
+        return _reviewer_error("missing_review_schema_keys", "reviewer JSON missing expected schema keys")
+    raw_p1s = parsed.get("p1_findings", [])
+    if not isinstance(raw_p1s, list):
+        return _reviewer_error("invalid_p1_findings_type", "reviewer JSON field p1_findings is not a list")
+    findings = [_normalize_p1_finding(item) for item in raw_p1s if isinstance(item, dict)]
+    questions = list(dict.fromkeys(
+        str(q).strip()
+        for q in (parsed.get("tier3_questions") or []) + (parsed.get("reverse_questions") or [])
+        if str(q).strip()
+    ))
+    return {
+        **parsed,
+        "status": "completed",
+        "p1_findings": findings,
+        "spot_checks": [str(s).strip() for s in (parsed.get("spot_checks") or []) if str(s).strip()],
+        "reverse_questions": questions,
+        "tier3_questions": questions,
+        "summary": str(parsed.get("summary") or "").strip(),
+    }
 
 
 def render_review_cockpit(
@@ -382,7 +433,11 @@ def render_review_cockpit(
         "",
         "### 异构跨模型 P1 阻断项（P1-Only Findings）",
     ]
-    if not p1_findings:
+    if not p1_findings and status != "completed":
+        lines.append(
+            f"- ⚠️ AI 评审未完整完成（status: `{status}`），已按 fail-closed 阻断自动合入，请重试或人工复核。"
+        )
+    elif not p1_findings:
         lines.append("- Zero P1 blockers reported（未发现可证明的 P1 阻断级缺陷）。")
         cta = (
             "CI 全绿后可 Approve、👍、评论 `/enqueue` 或贴 `mq:ready` 入队。"
@@ -514,9 +569,17 @@ def run_mr_review(
     all_files = [x["path"] for x in logic + mechanical]
     tier, tier_reasons = explain_mr_tier({"labels": pr_labels, "description": pr_body}, all_files, cfg)
     api_base, api_key, reviewer_model, family_note = select_reviewer_backend(cfg, author_model, env=src)
+    strict_cross_family = is_strict_cross_family_review(cfg, env=src)
     alt_base = str(src.get("AI_REVIEW_ALT_API_BASE") or "").strip().rstrip("/")
     alt_key = str(src.get("AI_REVIEW_ALT_API_KEY") or "").strip()
     alt_model = str(src.get("AI_REVIEW_ALT_MODEL") or src.get("AI_REVIEW_SECONDARY_MODEL") or "").strip()
+    fam_overrides: dict[str, str] = {
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in (getattr(cfg, "review_author_family_overrides", None) or {}).items()
+    }
+    fam_overrides.update(_parse_override_map(src.get("AI_REVIEW_AUTHOR_FAMILY_OVERRIDES", "")))
+    author_fam = normalize_model_family(author_model, fam_overrides)
+    alt_fam = normalize_model_family(f"{alt_base} {alt_model}") if alt_model else "unknown"
     p1_findings: list[dict[str, Any]] = []
     tier3_questions: list[str] = []
     cross_file_risks: list[str] = []
@@ -554,6 +617,15 @@ def run_mr_review(
     if reused is not None:
         p1_findings = []
         coverage = str(reused.get("coverage") or "patch-id reused")
+    elif api_base and api_key and raw_diff.strip() and strict_cross_family and family_note.startswith("same-family fallback"):
+        status = "error"
+        coverage = "blocked: strict cross-family review requires AI_REVIEW_ALT_*"
+        family_note = (
+            f"same-family blocked ({author_model} == {reviewer_model}; configure AI_REVIEW_ALT_* credentials)"
+        )
+        spot_checks = [
+            f"FAIL-CLOSED: author model ({author_model}) shares vendor family with primary reviewer ({reviewer_model}); configure AI_REVIEW_ALT_* credentials."
+        ]
     elif api_base and api_key and raw_diff.strip():
         chunk_chars, max_chunks = resolve_review_budgets(reviewer_model)
         file_diffs = split_diff_by_file(raw_diff)
@@ -573,7 +645,13 @@ def run_mr_review(
             weight_fn=lambda p: 2 if _file_priority(cfg, p) <= 1 else 1,
         )
         domain_prompts = match_domain_contracts(cfg, all_files)
-        can_failover = bool(alt_base and alt_key and alt_model and (alt_base, alt_model) != (api_base, reviewer_model))
+        can_failover = bool(
+            alt_base
+            and alt_key
+            and alt_model
+            and (alt_base, alt_model) != (api_base, reviewer_model)
+            and not (strict_cross_family and author_fam != "unknown" and alt_fam == author_fam)
+        )
         intent_parts = []
         if pr_title.strip():
             intent_parts.append(f"Title: {pr_title.strip()[:200]}")
@@ -587,29 +665,49 @@ def run_mr_review(
             else ""
         )
 
+        def _call_with_parse_retry(base: str, key: str, mdl: str, chunk_diff: str) -> dict[str, Any]:
+            res = call_openai_compatible_reviewer(
+                api_base=base, api_key=key, model=mdl,
+                diff_chunk=chunk_diff, tier=tier, domain_prompts=domain_prompts,
+            )
+            if str(res.get("status") or "completed") != "completed":
+                res = call_openai_compatible_reviewer(
+                    api_base=base, api_key=key, model=mdl,
+                    diff_chunk=chunk_diff, tier=tier, domain_prompts=domain_prompts,
+                )
+            return res
+
         def _exec_chunk(chunk: dict[str, Any]) -> tuple[dict[str, Any], bool]:
             diff_only = str(chunk.get("diff_only") or chunk.get("diff") or "")
             visible = extract_visible_diff_files(diff_only) or set(chunk.get("files") or [])
             trunc = bool(chunk.get("truncated"))
             used_fb = False
+            chunk_input = pr_intent_header + chunk["diff"]
+            raw_res: dict[str, Any] | None = None
+            err_msg = ""
             try:
-                raw_res = call_openai_compatible_reviewer(
-                    api_base=api_base, api_key=api_key, model=reviewer_model,
-                    diff_chunk=pr_intent_header + chunk["diff"], tier=tier, domain_prompts=domain_prompts,
-                )
+                raw_res = _call_with_parse_retry(api_base, api_key, reviewer_model, chunk_input)
+                if str(raw_res.get("status") or "completed") != "completed":
+                    err_msg = str(raw_res.get("summary") or raw_res.get("error") or "reviewer error")
+                    print(f"[mr_review] WARN: reviewer chunk {chunk.get('index', '?')} non-completed on {reviewer_model}: {err_msg}", file=sys.stderr)
+                    raw_res = None
             except Exception as exc:
+                err_msg = str(exc)
                 print(f"[mr_review] WARN: reviewer chunk {chunk.get('index', '?')} failed on {reviewer_model}: {exc}", file=sys.stderr)
+            if raw_res is None:
                 if not can_failover:
-                    return {"status": "error", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": str(exc)}, False
+                    return _reviewer_error("reviewer_failed", err_msg or "reviewer error"), False
                 try:
-                    raw_res = call_openai_compatible_reviewer(
-                        api_base=alt_base, api_key=alt_key, model=alt_model,
-                        diff_chunk=pr_intent_header + chunk["diff"], tier=tier, domain_prompts=domain_prompts,
-                    )
+                    alt_res = _call_with_parse_retry(alt_base, alt_key, alt_model, chunk_input)
+                    if str(alt_res.get("status") or "completed") != "completed":
+                        alt_err = str(alt_res.get("summary") or alt_res.get("error") or "alt reviewer error")
+                        print(f"[mr_review] WARN: alt failover chunk {chunk.get('index', '?')} non-completed on {alt_model}: {alt_err}", file=sys.stderr)
+                        return _reviewer_error("alt_reviewer_failed", alt_err), False
+                    raw_res = alt_res
                     used_fb = True
                 except Exception as exc2:
                     print(f"[mr_review] WARN: alt failover chunk {chunk.get('index', '?')} failed on {alt_model}: {exc2}", file=sys.stderr)
-                    return {"status": "error", "p1_findings": [], "spot_checks": [], "tier3_questions": [], "summary": str(exc2)}, False
+                    return _reviewer_error("alt_reviewer_failed", str(exc2)), False
             norm_p1s = [_normalize_p1_finding(x) for x in (raw_res.get("p1_findings") or []) if isinstance(x, dict)]
             real_p1s, demoted = filter_truncated_p1_findings(norm_p1s, visible, trunc)
             real_p1s, false_sym_demoted = filter_false_undefined_symbol_p1s(real_p1s, cfg.repo_root)

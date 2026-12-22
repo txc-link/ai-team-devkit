@@ -415,13 +415,17 @@ class PrHygieneWorkflowAndOnboardTests(unittest.TestCase):
 
     def test_zero_uni_prefix_hardcoding_in_upstream_package(self):
         hits: list[str] = []
-        for fp in (REPO_ROOT / "ai_devkit").rglob("*"):
-            if not fp.is_file() or "__pycache__" in fp.parts:
+        leak_re = re.compile(r"uni_|uni-ai-", re.I)
+        for base in (REPO_ROOT / "ai_devkit", REPO_ROOT / "deploy"):
+            if not base.is_dir():
                 continue
-            txt = fp.read_text(encoding="utf-8", errors="ignore")
-            if "UNI_" in txt:
-                hits.append(str(fp.relative_to(REPO_ROOT)))
-        self.assertEqual(hits, [], f"Found forbidden UNI_ hardcoding in: {hits}")
+            for fp in base.rglob("*"):
+                if not fp.is_file() or "__pycache__" in fp.parts:
+                    continue
+                txt = fp.read_text(encoding="utf-8", errors="ignore")
+                if leak_re.search(txt):
+                    hits.append(str(fp.relative_to(REPO_ROOT)))
+        self.assertEqual(hits, [], f"Found forbidden uni_/uni-ai- hardcoding in: {hits}")
 
 
 if __name__ == "__main__":

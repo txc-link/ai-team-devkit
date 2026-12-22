@@ -47,9 +47,11 @@ jobs:
         env:
           GITHUB_PR_NUMBER: ${{{{ github.event.pull_request.number || '' }}}}
           GITHUB_PR_BASE_SHA: ${{{{ github.event.pull_request.base.sha || '' }}}}
+          GITHUB_PR_HEAD_SHA: ${{{{ github.event.pull_request.head.sha || '' }}}}
           GITHUB_PR_BODY: ${{{{ github.event.pull_request.body || '' }}}}
           AI_DEVKIT_BASE_REF: ${{{{ github.event.merge_group.base_sha || '' }}}}
           AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW: ${{{{ vars.AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW || '' }}}}
+          AI_DEVKIT_REQUIRE_REVIEWED_SHA: ${{{{ vars.AI_DEVKIT_REQUIRE_REVIEWED_SHA || '' }}}}
         run: |
           set -euo pipefail
           if [ -n "${{AI_DEVKIT_PATH:-}}" ]; then

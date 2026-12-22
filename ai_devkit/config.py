@@ -323,6 +323,9 @@ class DevKitConfig:
 
     enabled_gates: tuple[str, ...] = DEFAULT_GATES
     require_two_team_review: bool = False
+    require_reviewed_sha: bool = False
+    strict_reviewer_identity: bool = False
+    trusted_review_actors: tuple[str, ...] = ()
     gate_workers: int = 0
     custom_gates: list[dict[str, Any]] = field(default_factory=list)
     immutable_judge_paths: tuple[str, ...] = DEFAULT_IMMUTABLE_JUDGE_PATHS
@@ -364,6 +367,8 @@ class DevKitConfig:
     fixing_timeout_minutes: int = 30
     mq_require_ai_zero_p1_tiers: tuple[str, ...] = ("Tier-1",)
     auto_tier2_two_team: bool = False
+    mq_freeze_on_main_red: bool = True
+    mq_auto_revert_on_main_red: bool = False
     large_mr_logic_lines: int = 600
     large_mr_logic_files: int = 12
     chunk_char_limit: int = 18000
@@ -562,6 +567,34 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
     else:
         raw_auto_t2 = False
 
+    if mh_opts.get("require_reviewed_sha") is not None:
+        raw_req_rsha = mh_opts.get("require_reviewed_sha")
+    elif gt.get("require_reviewed_sha") is not None:
+        raw_req_rsha = gt.get("require_reviewed_sha")
+    elif rv.get("require_reviewed_sha") is not None:
+        raw_req_rsha = rv.get("require_reviewed_sha")
+    elif mq_sec.get("require_reviewed_sha") is not None:
+        raw_req_rsha = mq_sec.get("require_reviewed_sha")
+    else:
+        raw_req_rsha = False
+
+    if mq_sec.get("strict_reviewer_identity") is not None:
+        raw_strict_id = mq_sec.get("strict_reviewer_identity")
+    elif gt.get("strict_reviewer_identity") is not None:
+        raw_strict_id = gt.get("strict_reviewer_identity")
+    elif rv.get("strict_reviewer_identity") is not None:
+        raw_strict_id = rv.get("strict_reviewer_identity")
+    else:
+        raw_strict_id = False
+
+    raw_trusted_actors = (
+        mq_sec.get("trusted_review_actors")
+        if mq_sec.get("trusted_review_actors") is not None
+        else rv.get("trusted_review_actors")
+    )
+    raw_freeze_red = mq_sec.get("freeze_on_main_red")
+    raw_auto_revert = mq_sec.get("auto_revert_on_main_red")
+
     return DevKitConfig(
         repo_root=root,
         config_path=chosen,
@@ -607,6 +640,9 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         tier2_prefixes=_tup(rt.get("tier2_prefixes"), DEFAULT_TIER2_PREFIXES),
         enabled_gates=_tup(gt.get("enabled"), DEFAULT_GATES),
         require_two_team_review=_parse_bool_flag(raw_two_team),
+        require_reviewed_sha=_parse_bool_flag(raw_req_rsha),
+        strict_reviewer_identity=_parse_bool_flag(raw_strict_id),
+        trusted_review_actors=_tup(raw_trusted_actors, ()),
         gate_workers=int(gt.get("workers") or 0),
         custom_gates=_list_of_dicts(gt.get("custom_gates")),
         immutable_judge_paths=_tup(gt.get("immutable_judge_paths"), DEFAULT_IMMUTABLE_JUDGE_PATHS),
@@ -659,6 +695,8 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             ("Tier-1",),
         ),
         auto_tier2_two_team=_parse_bool_flag(raw_auto_t2),
+        mq_freeze_on_main_red=True if raw_freeze_red is None else _parse_bool_flag(raw_freeze_red),
+        mq_auto_revert_on_main_red=_parse_bool_flag(raw_auto_revert),
         large_mr_logic_lines=int(rv.get("large_mr_logic_lines") or 600),
         large_mr_logic_files=int(rv.get("large_mr_logic_files") or 12),
         chunk_char_limit=int(rv.get("chunk_char_limit") or 18000),

@@ -4,17 +4,26 @@ from __future__ import annotations
 import datetime as dt
 import os
 import re
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 import urllib.error
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient, is_github_bot, normalize_pr
 from ..gates.two_team_sod import (
+    TRAILER_REVIEWED_PATCH_ID_RE,
     extract_commit_author_models,
     is_auto_tier2_two_team_enabled,
+    is_strict_reviewer_identity_enabled,
     verify_two_team_sod_for_mr,
 )
 from ..tier_policy import explain_mr_tier
+from .mq_safety import (
+    check_github_default_branch_ci,
+    create_revert_pr_github,
+    is_freeze_on_main_red_enabled,
+    is_hotfix_bypass_pr,
+    is_merge_queue_paused,
+)
 from .health_radar import (
     CONFLICT_LABEL,
     CONFLICT_NOTE_MARKER,
@@ -204,6 +213,30 @@ def _fetch_pr_commit_authors_github(client: GitHubClient, number: int) -> tuple[
     return extract_commit_author_models(msgs), True
 
 
+def _fetch_pr_artifact_patch_id_github(client: GitHubClient, pr: dict[str, Any]) -> str:
+    sha = str(pr.get("sha") or "")
+    src = str(pr.get("source_branch") or "")
+    if not (src and sha and hasattr(client, "list_workflow_runs") and hasattr(client, "download_artifact_json")):
+        return ""
+    try:
+        runs = client.list_workflow_runs(branch=src, event="pull_request", per_page=10)
+        if not isinstance(runs, list):
+            return ""
+        for run in runs:
+            if not isinstance(run, dict):
+                continue
+            if str(run.get("head_sha") or "").startswith(sha[:8]) and str(run.get("status") or "").lower() == "completed":
+                for art_name in ("mr-review", "mr-review-report"):
+                    data = client.download_artifact_json(run["id"], art_name, "mr-review.json")
+                    if isinstance(data, dict) and str(data.get("commit_sha") or "").startswith(sha[:8]):
+                        pid = str(data.get("patch_id") or "").strip()
+                        if pid:
+                            return pid
+    except Exception:
+        pass
+    return ""
+
+
 def process_github_queue(
     cfg: DevKitConfig,
     client: GitHubClient,
@@ -214,13 +247,61 @@ def process_github_queue(
     auto_tier2_two_team: bool | None = None,
     dry_run: bool = False,
     merge_method: str = "rebase",
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    paused, pause_key = is_merge_queue_paused(cfg, env=env)
+    if paused:
+        return {
+            "queue_length": 0,
+            "action": "paused",
+            "paused": True,
+            "reason": f"merge queue paused via {pause_key}",
+            "dry_run": dry_run,
+        }
     open_prs = client.list_pull_requests(state="open", max_pages=3, sort="created", direction="asc")
     if not open_prs:
         return {"queue_length": 0, "action": "idle", "detail": "No open GitHub PRs"}
+    if is_freeze_on_main_red_enabled(cfg, env=env):
+        main_red, main_red_reason = check_github_default_branch_ci(client, cfg.default_branch)
+        if main_red:
+            open_prs = [raw for raw in open_prs if is_hotfix_bypass_pr(raw.get("labels") or [])]
+            if not open_prs:
+                freeze_res: dict[str, Any] = {
+                    "queue_length": 0,
+                    "action": "frozen_main_red",
+                    "frozen": True,
+                    "main_ci_red": True,
+                    "reason": f"default branch {cfg.default_branch} CI is red ({main_red_reason}); only ci:hotfix / revert PRs allowed",
+                    "dry_run": dry_run,
+                }
+                if getattr(cfg, "mq_auto_revert_on_main_red", False):
+                    try:
+                        closed = client.list_pull_requests(state="closed", max_pages=1, sort="updated", direction="desc")
+                        culprit = next(
+                            (
+                                m for m in (closed if isinstance(closed, list) else [])
+                                if isinstance(m, dict)
+                                and m.get("merged_at")
+                                and str(((m.get("base") or {}).get("ref")) or "") == cfg.default_branch
+                                and m.get("merge_commit_sha")
+                            ),
+                            None,
+                        )
+                        if culprit is not None:
+                            freeze_res["revert_pr"] = create_revert_pr_github(
+                                cfg,
+                                client,
+                                merge_commit_sha=str(culprit["merge_commit_sha"]),
+                                original_pr_number=int(culprit.get("number") or 0) or None,
+                                reason=main_red_reason,
+                                dry_run=dry_run,
+                            )
+                    except Exception:
+                        pass
+                return freeze_res
     allow_maint_self = env_truthy("MQ_ALLOW_MAINTAINER_SELF_APPROVE", default=True)
     require_ff = merge_method in ("rebase", "ff")
-    eff_auto_t2 = is_auto_tier2_two_team_enabled(cfg, explicit=auto_tier2_two_team)
+    eff_auto_t2 = is_auto_tier2_two_team_enabled(cfg, explicit=auto_tier2_two_team, env=env)
 
     candidates: list[tuple[int, int, dict[str, Any], list[str], str, list[dict[str, Any]], dict[int, dict[str, Any]], list[dict[str, Any]]]] = []
     for raw in open_prs:
@@ -274,7 +355,37 @@ def process_github_queue(
         sod_reason = ""
         if trigger == "auto_tier2_two_team":
             commit_authors, commits_ok = _fetch_pr_commit_authors_github(client, num)
-            sod_ok, sod_reason = verify_two_team_sod_for_mr(pr, commit_authors=commit_authors, commits_verified=commits_ok)
+            ev_reviews: list[dict[str, Any]] = []
+            ev_comments: list[dict[str, Any]] = []
+            ev_fetch_err = ""
+            if is_strict_reviewer_identity_enabled(cfg, env=env):
+                try:
+                    raw_revs = client.list_pr_reviews(num)
+                    raw_cms = client.list_issue_comments(num)
+                    ev_reviews = raw_revs if isinstance(raw_revs, list) else []
+                    ev_comments = raw_cms if isinstance(raw_cms, list) else []
+                except Exception:
+                    ev_fetch_err = "failed to fetch PR reviews/comments for strict_reviewer_identity"
+            if ev_fetch_err:
+                sod_ok, sod_reason = False, ev_fetch_err
+            else:
+                desc_txt = str(pr.get("description") or pr.get("body") or "")
+                pr_patch_id = (
+                    _fetch_pr_artifact_patch_id_github(client, pr)
+                    if TRAILER_REVIEWED_PATCH_ID_RE.search(desc_txt)
+                    else ""
+                )
+                sod_ok, sod_reason = verify_two_team_sod_for_mr(
+                    pr,
+                    commit_authors=commit_authors,
+                    commits_verified=commits_ok,
+                    cfg=cfg,
+                    head_sha=str(pr.get("sha") or ""),
+                    patch_id=pr_patch_id,
+                    reviews=ev_reviews,
+                    comments=ev_comments,
+                    env=env,
+                )
         req_tiers = set(getattr(cfg, "mq_require_ai_zero_p1_tiers", ("Tier-1",)) or ("Tier-1",))
         need_zero_p1 = (trigger in ("auto_tier1", "auto_tier2_two_team")) or (tier in req_tiers)
         ai_p1 = (

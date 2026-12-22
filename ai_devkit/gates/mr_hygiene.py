@@ -17,6 +17,7 @@ from .two_team_sod import (
     check_two_team_review_metadata,
     clean_meta_value,
     is_placeholder,
+    is_reviewed_sha_required,
     is_truthy_flag,
     is_two_team_review_required,
     model_families,
@@ -66,6 +67,27 @@ TRAILER_WORK_RE = re.compile(r"^Work-Item:\s*(\S+)\s*$", re.M | re.I)
 def _git(repo_root: Path, *args: str) -> tuple[int, str]:
     proc = subprocess.run(["git", "-C", str(repo_root), *args], capture_output=True, text=True)
     return proc.returncode, proc.stdout
+
+
+def _git_patch_id(repo_root: Path, base_sha: str, head_ref: str = "HEAD") -> str:
+    diff_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "diff", "--no-ext-diff", "--binary", f"{base_sha}...{head_ref}"],
+        capture_output=True,
+    )
+    if diff_proc.returncode != 0 or not diff_proc.stdout.strip():
+        return ""
+    pid_proc = subprocess.run(
+        ["git", "-C", str(repo_root), "patch-id", "--stable"],
+        input=diff_proc.stdout,
+        capture_output=True,
+    )
+    if pid_proc.returncode != 0:
+        return ""
+    first = pid_proc.stdout.decode("utf-8", errors="ignore").strip().splitlines()
+    if not first:
+        return ""
+    tok = first[0].split()[0].strip()
+    return tok if len(tok) == 40 else ""
 
 
 def _is_business_file(
@@ -442,11 +464,39 @@ def check(cfg: DevKitConfig, *, write_baseline: bool = False) -> tuple[bool, str
             base_sha=base_sha,
             merged_main=merged_main,
         )
+        gh_head_sha = (
+            str((gh_pr.get("head") or {}).get("sha") or "").strip()
+            if isinstance(gh_pr.get("head"), dict)
+            else ""
+        )
+        head_sha = (
+            os.environ.get("CI_MERGE_REQUEST_SOURCE_BRANCH_SHA")
+            or os.environ.get("GITHUB_PR_HEAD_SHA")
+            or gh_head_sha
+            or os.environ.get("CI_COMMIT_SHA")
+            or ""
+        ).strip()
+        if not head_sha:
+            rc_h, out_h = _git(cfg.repo_root, "rev-parse", "HEAD")
+            head_sha = out_h.strip() if rc_h == 0 else ""
+        patch_id = ""
+        if base_sha:
+            rc_bp, _ = _git(cfg.repo_root, "cat-file", "-e", f"{base_sha}^{{commit}}")
+            if rc_bp == 0:
+                pid_head = "HEAD"
+                if head_sha:
+                    rc_hp, _ = _git(cfg.repo_root, "cat-file", "-e", f"{head_sha}^{{commit}}")
+                    if rc_hp == 0:
+                        pid_head = head_sha
+                patch_id = _git_patch_id(cfg.repo_root, base_sha, pid_head)
         failures.extend(
             check_two_team_review_metadata(
                 mr_desc,
                 commit_authors=commit_authors,
                 require_verdict=strict_two_team,
+                head_sha=head_sha,
+                patch_id=patch_id,
+                require_reviewed_sha=(is_reviewed_sha_required(cfg) if strict_two_team else False),
                 cfg=cfg,
             )
         )
