@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import statistics
 from typing import Any, Mapping
 import urllib.request
@@ -10,9 +11,18 @@ import urllib.request
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient
 from ..forge.gitlab import gitlab_get_paginated, gitlab_request
-from ..telemetry import backfill_review_scores
+from ..gates.two_team_sod import (
+    TRAILER_REVIEWER_RE,
+    TRAILER_VERDICT_RE,
+    VALID_REVIEW_VERDICTS,
+    clean_meta_value,
+    is_placeholder,
+)
+from ..telemetry import backfill_review_scores, backfill_two_team_metrics
 from .entropy_gc import count_baseline_items, summarize_debt_inventory
 from .review_feedback import collect_ai_review_feedback, collect_ai_review_feedback_github
+
+_FIX_DISPATCH_COMMENT_RE = re.compile(r"<!--\s*(?:ai-devkit-fix-(?:review|dispatch)|[a-z0-9_-]+-fix-review):", re.I)
 
 
 def _gitlab_get(api: str, token: str, path: str) -> Any:
@@ -137,6 +147,195 @@ def count_ledger_incidents(cfg: DevKitConfig, *, days: int = 7) -> dict[str, int
     return {"total_entries": total, "recent_entries": recent}
 
 
+def _parse_body_two_team(text: str) -> tuple[str, str]:
+    body = text or ""
+    rev_m = TRAILER_REVIEWER_RE.search(body)
+    ver_m = TRAILER_VERDICT_RE.search(body)
+    reviewer = clean_meta_value(rev_m.group(1)) if rev_m else ""
+    verdict = clean_meta_value(ver_m.group(1)).upper() if ver_m else ""
+    if is_placeholder(reviewer):
+        reviewer = ""
+    if is_placeholder(verdict) or verdict not in VALID_REVIEW_VERDICTS:
+        verdict = ""
+    return reviewer, verdict
+
+
+def compute_two_team_metrics(
+    records: list[dict[str, Any]],
+    *,
+    kpi3_tp: int = 0,
+    escaped_incidents: int = 0,
+) -> dict[str, Any]:
+    """Compute first-pass approval rate, avg rework rounds & P1 interception rate."""
+    normalized: list[dict[str, Any]] = []
+    first_pass_approved = 0
+    total_rework = 0
+    prs_with_p1 = 0
+    sum_p1 = 0
+    for rec in records:
+        if not isinstance(rec, Mapping):
+            continue
+        verdict = str(rec.get("verdict") or "").strip().upper()
+        rework = max(0, int(rec.get("rework_rounds") or 0))
+        approved = (verdict == "APPROVE") or bool(rec.get("approved"))
+        first_pass = bool(rec["first_pass_approved"]) if "first_pass_approved" in rec else (approved and rework == 0)
+        raw_p1 = rec.get("p1_intercepted") if rec.get("p1_intercepted") is not None else rec.get("p1_count")
+        p1 = max(0, int(raw_p1 or 0))
+        first_pass_approved += 1 if first_pass else 0
+        total_rework += rework
+        if p1 > 0:
+            prs_with_p1 += 1
+        sum_p1 += p1
+        normalized.append(
+            {
+                **dict(rec),
+                "verdict": verdict,
+                "rework_rounds": rework,
+                "first_pass_approved": first_pass,
+                "p1_intercepted": p1,
+            }
+        )
+    reviewed = len(normalized)
+    p1_intercepted = max(sum_p1, max(0, int(kpi3_tp or 0)))
+    p1_escaped = max(0, int(escaped_incidents or 0))
+    p1_denom = p1_intercepted + p1_escaped
+    return {
+        "reviewed_prs": reviewed,
+        "first_pass_approved": first_pass_approved,
+        "first_pass_approval_rate_pct": round((first_pass_approved / reviewed) * 100.0, 1) if reviewed else None,
+        "total_rework_rounds": total_rework,
+        "avg_rework_rounds": round(total_rework / reviewed, 2) if reviewed else None,
+        "prs_with_p1": prs_with_p1,
+        "p1_intercepted": p1_intercepted,
+        "p1_escaped": p1_escaped,
+        "p1_interception_rate_pct": round((p1_intercepted / p1_denom) * 100.0, 1) if p1_denom else None,
+        "records": normalized,
+    }
+
+
+def collect_two_team_records_github(
+    gh: Any,
+    prs: list[dict[str, Any]],
+    *,
+    kpi3_items: list[dict[str, Any]] | None = None,
+    max_prs: int = 25,
+) -> list[dict[str, Any]]:
+    """Extract two-team review records from GitHub PR bodies, reviews & fix-dispatch comments."""
+    p1_by_pr: dict[int, int] = {}
+    for item in kpi3_items or []:
+        if not isinstance(item, Mapping) or item.get("verdict") == "fp":
+            continue
+        pnum = item.get("pr_number")
+        if pnum is not None:
+            p1_by_pr[int(pnum)] = p1_by_pr.get(int(pnum), 0) + 1
+
+    records: list[dict[str, Any]] = []
+    for pr in prs[:max_prs]:
+        if not isinstance(pr, Mapping):
+            continue
+        raw_num = pr.get("number")
+        if raw_num is None:
+            continue
+        num = int(raw_num)
+        reviewer, verdict = _parse_body_two_team(str(pr.get("body") or pr.get("description") or ""))
+        p1_cnt = p1_by_pr.get(num, 0)
+        if not (reviewer or verdict or p1_cnt > 0):
+            continue
+        rework = 0
+        if hasattr(gh, "list_pr_reviews"):
+            try:
+                reviews = gh.list_pr_reviews(num) or []
+            except Exception:
+                reviews = []
+            for rv in reviews if isinstance(reviews, list) else []:
+                if not isinstance(rv, Mapping):
+                    continue
+                st = str(rv.get("state") or "").upper()
+                _, rv_verdict = _parse_body_two_team(str(rv.get("body") or ""))
+                if st == "CHANGES_REQUESTED" or (rv_verdict and rv_verdict != "APPROVE"):
+                    rework += 1
+        if hasattr(gh, "list_issue_comments"):
+            try:
+                comments = gh.list_issue_comments(num) or []
+            except Exception:
+                comments = []
+            for cm in comments if isinstance(comments, list) else []:
+                if not isinstance(cm, Mapping):
+                    continue
+                cbody = str(cm.get("body") or "")
+                _, cm_verdict = _parse_body_two_team(cbody)
+                if _FIX_DISPATCH_COMMENT_RE.search(cbody) or (cm_verdict and cm_verdict != "APPROVE"):
+                    rework += 1
+        if verdict in ("MINOR_REVISION", "MAJOR_REVISION", "REJECT"):
+            rework = max(rework, 1)
+        records.append(
+            {
+                "pr_number": num,
+                "reviewer": reviewer,
+                "verdict": verdict,
+                "rework_rounds": rework,
+                "p1_intercepted": p1_cnt,
+            }
+        )
+    return records
+
+
+def collect_two_team_records_gitlab(
+    gitlab_get: Any,
+    project_id: str,
+    mrs: list[dict[str, Any]],
+    *,
+    kpi3_items: list[dict[str, Any]] | None = None,
+    max_mrs: int = 25,
+) -> list[dict[str, Any]]:
+    """Extract two-team review records from GitLab MR descriptions & notes."""
+    p1_by_mr: dict[int, int] = {}
+    for item in kpi3_items or []:
+        if not isinstance(item, Mapping) or item.get("verdict") == "fp":
+            continue
+        mid = item.get("mr_iid")
+        if mid is not None:
+            p1_by_mr[int(mid)] = p1_by_mr.get(int(mid), 0) + 1
+
+    records: list[dict[str, Any]] = []
+    for mr in mrs[:max_mrs]:
+        if not isinstance(mr, Mapping):
+            continue
+        raw_iid = mr.get("iid")
+        if raw_iid is None:
+            continue
+        iid = int(raw_iid)
+        reviewer, verdict = _parse_body_two_team(str(mr.get("description") or ""))
+        p1_cnt = p1_by_mr.get(iid, 0)
+        if not (reviewer or verdict or p1_cnt > 0):
+            continue
+        rework = 0
+        if reviewer or verdict:
+            try:
+                notes = gitlab_get(f"projects/{project_id}/merge_requests/{iid}/notes?per_page=100") or []
+            except Exception:
+                notes = []
+            for note in notes if isinstance(notes, list) else []:
+                if not isinstance(note, Mapping) or note.get("system"):
+                    continue
+                nbody = str(note.get("body") or "")
+                _, n_verdict = _parse_body_two_team(nbody)
+                if _FIX_DISPATCH_COMMENT_RE.search(nbody) or (n_verdict and n_verdict != "APPROVE"):
+                    rework += 1
+        if verdict in ("MINOR_REVISION", "MAJOR_REVISION", "REJECT"):
+            rework = max(rework, 1)
+        records.append(
+            {
+                "mr_iid": iid,
+                "reviewer": reviewer,
+                "verdict": verdict,
+                "rework_rounds": rework,
+                "p1_intercepted": p1_cnt,
+            }
+        )
+    return records
+
+
 def build_weekly_digest(
     cfg: DevKitConfig,
     *,
@@ -149,6 +348,7 @@ def build_weekly_digest(
     langfuse_url: str = "",
     env: Mapping[str, str] | None = None,
     sync_telemetry: bool = True,
+    two_team_records: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=env)
     now = dt.datetime.now(dt.timezone.utc)
@@ -167,6 +367,7 @@ def build_weekly_digest(
         "adoption_rate_pct": None, "fpr_pct": None, "fpr_alert": False,
         "tp": 0, "fp": 0, "pending": 0, "total_inline_p1": 0, "fp_hotspots": [], "items": [],
     }
+    collected_two_team: list[dict[str, Any]] = []
     telemetry_repo = repo_slug or cfg.github_repo or cfg.project_name
 
     if not offline and eff_forge == "github":
@@ -199,6 +400,10 @@ def build_weekly_digest(
                     status_fn=lambda r: str(r.get("conclusion") or "").lower() == "success",
                 )
                 kpi3 = collect_ai_review_feedback_github(gh, recent_merged or recent_prs)
+                if two_team_records is None:
+                    collected_two_team = collect_two_team_records_github(
+                        gh, recent_merged or recent_prs, kpi3_items=kpi3.get("items") or []
+                    )
                 forge_status = "ok"
             except Exception as exc:
                 forge_status = str(exc)
@@ -232,6 +437,13 @@ def build_weekly_digest(
                     status_fn=lambda p: str(p.get("status") or "").lower() == "success",
                 )
                 kpi3 = collect_ai_review_feedback(lambda path: _gitlab_get(eff_api, tok, path), eff_proj, recent_merged or recent_mrs)
+                if two_team_records is None:
+                    collected_two_team = collect_two_team_records_gitlab(
+                        lambda path: _gitlab_get(eff_api, tok, path),
+                        eff_proj,
+                        recent_merged or recent_mrs,
+                        kpi3_items=kpi3.get("items") or [],
+                    )
                 forge_status = "ok"
             except Exception as exc:
                 forge_status = str(exc)
@@ -239,10 +451,28 @@ def build_weekly_digest(
     debt = summarize_debt_inventory(cfg)
     baselines = _baseline_snapshot(cfg)
     incidents = count_ledger_incidents(cfg, days=days)
+    eff_two_team_records = two_team_records if two_team_records is not None else collected_two_team
+    two_team_metrics = compute_two_team_metrics(
+        eff_two_team_records,
+        kpi3_tp=int(kpi3.get("tp") or 0),
+        escaped_incidents=incidents["recent_entries"],
+    )
     pass_rate = round(pipeline_success / pipeline_total, 4) if pipeline_total else None
     merge_rate_pct = round((merged_mrs / mrs_in_window) * 100.0, 1) if mrs_in_window else None
     telemetry_scores = (
         backfill_review_scores(cfg, kpi3, repo=telemetry_repo, env=env)
+        if (sync_telemetry and not offline)
+        else {"enabled": False, "attempted": 0, "sent": 0, "failed": 0}
+    )
+    telemetry_two_team = (
+        backfill_two_team_metrics(
+            cfg,
+            two_team_metrics,
+            repo=telemetry_repo,
+            window_days=days,
+            week_key=now.isoformat(timespec="seconds")[:10],
+            env=env,
+        )
         if (sync_telemetry and not offline)
         else {"enabled": False, "attempted": 0, "sent": 0, "failed": 0}
     )
@@ -268,6 +498,10 @@ def build_weekly_digest(
             "ai_review_tp": int(kpi3.get("tp") or 0),
             "ai_review_fp": int(kpi3.get("fp") or 0),
             "ai_review_pending": int(kpi3.get("pending") or 0),
+            "two_team_reviewed_prs": two_team_metrics["reviewed_prs"],
+            "two_team_first_pass_approval_rate_pct": two_team_metrics["first_pass_approval_rate_pct"],
+            "two_team_avg_rework_rounds": two_team_metrics["avg_rework_rounds"],
+            "two_team_p1_interception_rate_pct": two_team_metrics["p1_interception_rate_pct"],
             "median_review_wait_hours": median_wait_h,
             "escaped_incidents_recent": incidents["recent_entries"],
             "evolution_ledger_total": incidents["total_entries"],
@@ -276,7 +510,9 @@ def build_weekly_digest(
         },
         "baselines": baselines,
         "review_feedback": kpi3,
+        "two_team_metrics": two_team_metrics,
         "telemetry_scores": telemetry_scores,
+        "telemetry_two_team": telemetry_two_team,
         "debt_inventory": debt,
     }
 
@@ -298,6 +534,19 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
     fpr_badge = " 🚨 超过 15% 红线" if k.get("ai_review_fpr_alert") else ""
     wait_h = k.get("median_review_wait_hours")
     wait_cell = f"**{wait_h:.2f} h**" if isinstance(wait_h, (int, float)) else "N/A"
+    tt = digest.get("two_team_metrics") or {}
+    tt_fp_val = k.get("two_team_first_pass_approval_rate_pct")
+    if tt_fp_val is None:
+        tt_fp_val = tt.get("first_pass_approval_rate_pct")
+    tt_rw_val = k.get("two_team_avg_rework_rounds")
+    if tt_rw_val is None:
+        tt_rw_val = tt.get("avg_rework_rounds")
+    tt_p1_val = k.get("two_team_p1_interception_rate_pct")
+    if tt_p1_val is None:
+        tt_p1_val = tt.get("p1_interception_rate_pct")
+    tt_fp_cell = f"**{tt_fp_val:.1f}%**" if isinstance(tt_fp_val, (int, float)) else "N/A"
+    tt_rw_cell = f"**{tt_rw_val:.2f}**" if isinstance(tt_rw_val, (int, float)) else "N/A"
+    tt_p1_cell = f"**{tt_p1_val:.1f}%**" if isinstance(tt_p1_val, (int, float)) else "N/A"
     lines = [
         f"# AI 工程效能北极星周报 — `{digest.get('project', 'repo')}`（近 {digest.get('window_days', 7)} 天）",
         "",
@@ -318,6 +567,9 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
             f"| AI 评审有效采纳率（KPI #3） | **{adopt}** |",
             f"| AI 评审误报率 FPR（Tricorder <=15%） | **{fpr}**{fpr_badge} (TP={k.get('ai_review_tp', 0)} / FP={k.get('ai_review_fp', 0)} / Pending={k.get('ai_review_pending', 0)}) |",
             f"| Review 排队中位耗时（KPI #4） | {wait_cell} |",
+            f"| 双团队一次过审率 | {tt_fp_cell} (n={int(tt.get('reviewed_prs') or k.get('two_team_reviewed_prs') or 0)}) |",
+            f"| 双团队平均返工轮次 | {tt_rw_cell} |",
+            f"| 双团队 P1 拦截率 | {tt_p1_cell} |",
             f"| 近 {digest.get('window_days', 7)} 天新增逃逸故障 | **{k.get('escaped_incidents_recent', 0)}** |",
             f"| 演进账本沉淀规则总数 | **{k.get('evolution_ledger_total', 0)}** |",
             f"| 剩余基线债务类别 | **{k.get('remaining_debt_classes', 0)}** |",
