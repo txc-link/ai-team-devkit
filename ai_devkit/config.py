@@ -164,6 +164,8 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
     ns_sec = raw.get("northstar") if isinstance(raw.get("northstar"), dict) else {}
     raw_max_escape = _first_present(obs.get("max_escape_rate_pct"), ns_sec.get("max_escape_rate_pct"))
     raw_ws = ci_sec.get("web_smoke") if isinstance(ci_sec.get("web_smoke"), dict) else {}
+    acc_sec = raw.get("acceptance") if isinstance(raw.get("acceptance"), dict) else {}
+    raw_holdout = acc_sec.get("holdout") if isinstance(acc_sec.get("holdout"), dict) else {}
     ws_dir = str(raw_ws.get("dir") or ci_sec.get("frontend_dir") or "").strip()
     ws_routes = _tup(raw_ws.get("routes"), _tup(ci_sec.get("frontend_routes"), ("/",)))
     ws_marker = str(raw_ws.get("marker") or ci_sec.get("qa_marker") or "<!-- ai-devkit-qa-smoke -->").strip()
@@ -250,6 +252,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         ci_web_smoke=ci_web_smoke,
         ci_pytest_db_patterns=_tup(ci_sec.get("pytest_db_patterns"), ()),
         ci_pytest_pg_env_keys=_tup(ci_sec.get("pytest_pg_env_keys"), ()),
+        acceptance_holdout=dict(raw_holdout),
         review_marker=str(rv.get("marker") or "<!-- ai-devkit-review -->").strip(),
         inline_marker_prefix=str(rv.get("inline_marker_prefix") or "ai-devkit-inline").strip(),
         diag_marker=str(rv.get("diag_marker") or "<!-- ai-devkit-ci-diagnostic -->").strip(),
