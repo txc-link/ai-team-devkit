@@ -1,24 +1,66 @@
 """Diff grouping, chunking, cockpit markdown rendering, and review artifact writer (stdlib-only)."""
 from __future__ import annotations
 
+import fnmatch
 import json
 from pathlib import Path
+import posixpath
 import re
-from typing import Any
+from typing import Any, Callable, Iterable
 
 from ..config import DevKitConfig
-from ..tier_policy import is_test_or_doc_path
+from ..tier_policy import is_test_or_doc_path, is_tier3_file
 
 MECHANICAL_PREFIXES = ("docs/", "tests/", ".gitlab/", ".github/", ".agents/", "tools/gates/baselines/")
 MECHANICAL_SUFFIXES = (".md", ".json", ".lock", ".yaml", ".yml", ".toml", ".gitignore")
 SKIP_REVIEW_BASENAMES = ("package-lock.json", "pnpm-lock.yaml", "yarn.lock", "poetry.lock", "requirements.lock")
 SKIP_REVIEW_SUFFIXES = (".min.js", ".min.css", ".map", ".svg", ".png", ".jpg", ".lock")
+_OVERLY_BROAD_SKIP_PATTERNS = frozenset({"", ".", "*", "**", "*/*", "**/*", "*/**", "**/**"})
 
 
-def group_changes(numstat_lines: list[str]) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
+def _norm_rel_path(raw: str) -> str:
+    cleaned = str(raw or "").strip().strip('"').replace("\\", "/")
+    trailing_slash = cleaned.endswith("/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    cleaned = cleaned.lstrip("/")
+    if not cleaned:
+        return ""
+    if ".." in cleaned.split("/"):
+        return ""
+    norm = posixpath.normpath(cleaned)
+    if norm in ("", ".", "..") or norm.startswith("../"):
+        return ""
+    return f"{norm}/" if trailing_slash else norm
+
+
+def _is_overly_broad_skip_pattern(pat: str) -> bool:
+    norm = _norm_rel_path(pat).strip("/")
+    return norm in _OVERLY_BROAD_SKIP_PATTERNS or bool(re.fullmatch(r"[\*/]+", norm))
+
+
+def _matches_skip_pattern(rel: str, pattern: str) -> bool:
+    norm_rel = _norm_rel_path(rel).rstrip("/")
+    norm_pat = _norm_rel_path(pattern)
+    if not norm_rel or not norm_pat or _is_overly_broad_skip_pattern(norm_pat):
+        return False
+    if norm_pat.endswith("/"):
+        return norm_rel.startswith(norm_pat)
+    if any(ch in norm_pat for ch in ("*", "?", "[")):
+        return fnmatch.fnmatch(norm_rel, norm_pat)
+    return norm_rel == norm_pat or norm_rel.startswith(norm_pat + "/")
+
+
+def group_changes(
+    numstat_lines: list[str],
+    *,
+    skip_paths: Iterable[str] = (),
+    skip_fn: Callable[[str], bool] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, int]]:
     logic: list[dict[str, Any]] = []
     mechanical: list[dict[str, Any]] = []
     area_counts: dict[str, int] = {}
+    extra_skips = tuple(skip_paths or ())
     for line in numstat_lines:
         parts = line.split("\t")
         if len(parts) < 3:
@@ -29,16 +71,48 @@ def group_changes(numstat_lines: list[str]) -> tuple[list[dict[str, Any]], list[
         area = rel.split("/", 1)[0] if "/" in rel else "(root)"
         area_counts[area] = area_counts.get(area, 0) + 1
         rec = {"path": rel, "added": added, "deleted": deleted}
-        if is_test_or_doc_path(rel) or rel.startswith(MECHANICAL_PREFIXES) or rel.endswith(MECHANICAL_SUFFIXES):
+        is_skipped = skip_fn(rel) if skip_fn is not None else (bool(extra_skips) and _should_skip_review(rel, extra_skips))
+        if is_skipped or is_test_or_doc_path(rel) or rel.startswith(MECHANICAL_PREFIXES) or rel.endswith(MECHANICAL_SUFFIXES):
             mechanical.append(rec)
         else:
             logic.append(rec)
     return logic, mechanical, area_counts
 
 
-def _should_skip_review(rel: str) -> bool:
-    name = Path(rel).name
-    return name in SKIP_REVIEW_BASENAMES or rel.endswith(SKIP_REVIEW_SUFFIXES)
+def _should_skip_review(rel: str, skip_paths: Iterable[str] = ()) -> bool:
+    norm = _norm_rel_path(rel).rstrip("/")
+    if not norm:
+        return False
+    name = Path(norm).name
+    if name in SKIP_REVIEW_BASENAMES or norm.endswith(SKIP_REVIEW_SUFFIXES):
+        return True
+    return any(_matches_skip_pattern(norm, pat) for pat in (skip_paths or ()))
+
+
+def build_skip_review_fn(cfg: DevKitConfig) -> Callable[[str], bool]:
+    """Return a skip predicate honoring `cfg.review_skip_paths` while never blinding Tier-3/judge paths."""
+    extra = tuple(
+        pat for pat in (getattr(cfg, "review_skip_paths", None) or ())
+        if not _is_overly_broad_skip_pattern(pat)
+    )
+    if not extra:
+        return _should_skip_review
+    judge_paths = tuple(getattr(cfg, "immutable_judge_paths", None) or ())
+
+    def _skip(rel: str) -> bool:
+        norm = _norm_rel_path(rel).rstrip("/")
+        if not norm:
+            return False
+        name = Path(norm).name
+        if name in SKIP_REVIEW_BASENAMES or norm.endswith(SKIP_REVIEW_SUFFIXES):
+            return True
+        if any(_matches_skip_pattern(norm, pat) for pat in extra):
+            if is_tier3_file(norm, cfg) or any(_matches_skip_pattern(norm, jp) for jp in judge_paths):
+                return False
+            return True
+        return False
+
+    return _skip
 
 
 def _file_priority(cfg: DevKitConfig, rel: str) -> int:
@@ -52,17 +126,26 @@ def _file_priority(cfg: DevKitConfig, rel: str) -> int:
     return 2
 
 
-def chunk_diff_by_file(raw_diff: str, *, chunk_limit: int = 18000, max_chunks: int = 6) -> list[str]:
+def chunk_diff_by_file(
+    raw_diff: str,
+    *,
+    chunk_limit: int = 18000,
+    max_chunks: int = 6,
+    skip_paths: Iterable[str] = (),
+) -> list[str]:
     if not raw_diff.strip():
         return []
     blocks = re.split(r"(?m)(?=^diff --git )", raw_diff)
     filtered: list[str] = []
+    extra_skips = tuple(skip_paths or ())
     for blk in blocks:
         blk = blk.strip()
         if not blk:
             continue
         first = blk.splitlines()[0]
-        if any(first.endswith(s) for s in SKIP_REVIEW_SUFFIXES) or any(b in first for b in SKIP_REVIEW_BASENAMES):
+        match = re.search(r" b/(.+)$", first)
+        rel = match.group(1).strip() if match else first
+        if _should_skip_review(rel, extra_skips):
             continue
         filtered.append(blk)
     chunks: list[str] = []
@@ -212,6 +295,7 @@ def _write_review_artifact(
             "p1_findings": p1_findings,
             "coverage": coverage,
             "omitted_files_count": int(meta.get("omitted_files_count") or 0),
+            "skipped_files_count": int(meta.get("skipped_files_count") or 0),
         },
     }
     art_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

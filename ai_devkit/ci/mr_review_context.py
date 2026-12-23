@@ -59,18 +59,31 @@ def build_reviewer_extra_payload(model: str, env: Mapping[str, str] | None = Non
     return {}
 
 
-def resolve_review_budgets(model: str) -> tuple[int, int]:
-    """Return `(chunk_char_limit, max_chunks)`, scaling up for large-context models."""
+def resolve_review_budgets(
+    model: str,
+    cfg: DevKitConfig | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> tuple[int, int]:
+    """Return `(chunk_char_limit, max_chunks)`, scaling up for large-context models & config headroom."""
+    src = env if env is not None else os.environ
     low = str(model or "").lower()
     is_large = any(h in low for h in LARGE_CONTEXT_MODEL_HINTS)
     default_chars = DEFAULT_LARGE_CHUNK_CHARS if is_large else 18_000
     default_chunks = DEFAULT_LARGE_MAX_CHUNKS if is_large else 6
+    if cfg is not None:
+        cfg_chars = int(getattr(cfg, "chunk_char_limit", 0) or 0)
+        cfg_chunks = int(getattr(cfg, "max_chunks", 0) or 0)
+        if cfg_chars > default_chars:
+            default_chars = cfg_chars
+        if cfg_chunks > default_chunks:
+            default_chunks = cfg_chunks
     try:
-        chars = int(os.environ.get("AI_REVIEW_CHUNK_CHARS") or default_chars)
+        chars = int(src.get("AI_REVIEW_CHUNK_CHARS") or default_chars)
     except ValueError:
         chars = default_chars
     try:
-        chunks = int(os.environ.get("AI_REVIEW_MAX_CHUNKS") or default_chunks)
+        chunks = int(src.get("AI_REVIEW_MAX_CHUNKS") or default_chunks)
     except ValueError:
         chunks = default_chunks
     return max(8_000, min(chars, 120_000)), max(1, min(chunks, 16))
