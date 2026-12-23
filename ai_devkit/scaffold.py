@@ -21,14 +21,70 @@ from .loader_guard import render_devkit_loader_template
 
 TEMPLATES_DIR = Path(__file__).resolve().parent / "templates"
 VALID_PROFILES: tuple[str, ...] = ("l2", "l3-lite", "l3-full", "l4-multica")
-VALID_STACKS: tuple[str, ...] = ("python", "typescript", "go", "rust", "java")
+VALID_STACKS: tuple[str, ...] = ("python", "node", "typescript", "go", "rust", "java")
 STACK_DEFAULT_CI_COMMANDS: dict[str, dict[str, str]] = {
     "python": {"test": "python -m unittest discover -s tests -v", "lint": "python -m compileall -q ."},
+    "node": {"test": "npm test", "lint": "npm run lint", "typecheck": "npx tsc --noEmit"},
     "typescript": {"test": "npm test", "lint": "npm run lint", "typecheck": "npx tsc --noEmit"},
     "go": {"test": "go test ./...", "lint": "go vet ./..."},
     "rust": {"test": "cargo test", "lint": "cargo clippy --all-targets"},
     "java": {"test": "./gradlew test", "build": "./gradlew build -x test"},
 }
+STACK_CUSTOM_GATES: dict[str, list[dict[str, Any]]] = {
+    "node": [{"name": "tsc-typecheck", "command": "npx tsc --noEmit", "fix_pattern": "Fix TypeScript type errors reported by tsc --noEmit.", "reverify_cmd": "npx tsc --noEmit"}],
+    "typescript": [{"name": "tsc-typecheck", "command": "npx tsc --noEmit", "fix_pattern": "Fix TypeScript type errors reported by tsc --noEmit.", "reverify_cmd": "npx tsc --noEmit"}],
+    "go": [{"name": "go-vet", "command": "go vet ./...", "fix_pattern": "Fix static defects reported by go vet ./...", "reverify_cmd": "go vet ./..."}],
+    "rust": [{"name": "cargo-clippy", "command": "cargo clippy --all-targets", "fix_pattern": "Fix clippy warnings reported by cargo clippy --all-targets.", "reverify_cmd": "cargo clippy --all-targets"}],
+}
+_PY_UNIT_TEST_STEPS_BLOCK = (
+    "      - uses: actions/setup-python@v5\n"
+    "        with:\n"
+    '          python-version: "3.12"\n'
+    "      - name: Run tests\n"
+    "        run: python -m unittest discover -s tests -v"
+)
+
+
+def _render_github_unit_test_steps(stacks: list[str]) -> str:
+    steps: list[str] = []
+    seen: set[str] = set()
+    for st in stacks or ["python"]:
+        key = "node" if st in ("node", "typescript") else st
+        if key in seen:
+            continue
+        seen.add(key)
+        if key == "python":
+            steps.append(_PY_UNIT_TEST_STEPS_BLOCK)
+        elif key == "node":
+            steps.append(
+                "      - uses: actions/setup-node@v4\n        with:\n          node-version: \"22\"\n"
+                "      - name: Install dependencies & test\n        run: |\n          npm ci\n          npx tsc --noEmit\n          npm test"
+            )
+        elif key == "go":
+            steps.append(
+                "      - uses: actions/setup-go@v5\n        with:\n          go-version: \"1.23\"\n"
+                "      - name: Go vet & test\n        run: |\n          go vet ./...\n          go test ./..."
+            )
+        elif key == "rust":
+            steps.append("      - name: Rust clippy & test\n        run: |\n          cargo clippy --all-targets\n          cargo test")
+        elif key == "java":
+            steps.append(
+                "      - uses: actions/setup-java@v4\n        with:\n          distribution: temurin\n          java-version: \"21\"\n"
+                "      - name: Gradle test\n        run: ./gradlew test"
+            )
+    return "\n".join(steps) if steps else _PY_UNIT_TEST_STEPS_BLOCK
+
+
+def _collect_stack_custom_gates(stacks: list[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for st in stacks or ["python"]:
+        for spec in STACK_CUSTOM_GATES.get(st, ()):
+            name = str(spec["name"])
+            if name not in seen:
+                seen.add(name)
+                out.append(spec)
+    return out
 
 
 def _resolve_profile_flags(profile: str, *, l3: bool, with_loader: bool) -> tuple[str, dict[str, bool]]:
@@ -121,6 +177,10 @@ def _render_config_yaml(
     project_profile: str = "",
     project_stacks: list[str] | None = None,
     ci_test_command: str = "",
+    ci_lint_command: str = "",
+    ci_typecheck_command: str = "",
+    ci_build_command: str = "",
+    custom_gates: list[dict[str, Any]] | None = None,
     require_two_team_review: bool = False,
     require_reviewed_sha: bool = False,
     strict_reviewer_identity: bool = False,
@@ -198,6 +258,9 @@ def _render_config_yaml(
             "",
             "ci:",
             f'  test_command: "{ci_test_command}"',
+            *([f'  lint_command: "{ci_lint_command}"'] if ci_lint_command else []),
+            *([f'  typecheck_command: "{ci_typecheck_command}"'] if ci_typecheck_command else []),
+            *([f'  build_command: "{ci_build_command}"'] if ci_build_command else []),
             "",
             "gates:",
             '  enabled: ["file_sizes", "repo_hygiene", "py_undefined_symbols", "py_cycles", "module_boundaries", "evolution_sync", "anti_cheat", "mr_hygiene"]',
@@ -213,7 +276,7 @@ def _render_config_yaml(
             '  required_agents: ["AGENTS.md"]',
             f"  required_skills: {skills_json}",
             "  boundary_rules: []",
-            "  custom_gates: []",
+            f"  custom_gates: {json.dumps(custom_gates or [], ensure_ascii=False)}",
             "",
         ]
     )
@@ -258,7 +321,9 @@ def init_repository(
         if st not in VALID_STACKS:
             raise ValueError(f"unsupported stack {st!r}; expected one of {', '.join(VALID_STACKS)}")
     primary_stack = eff_stacks[0] if eff_stacks else "python"
-    ci_test_cmd = STACK_DEFAULT_CI_COMMANDS.get(primary_stack, {}).get("test", "")
+    ci_defaults = STACK_DEFAULT_CI_COMMANDS.get(primary_stack, {})
+    ci_test_cmd = ci_defaults.get("test", "")
+    starter_custom_gates = _collect_stack_custom_gates(eff_stacks)
     eff_with_loader = pflags["with_loader"]
     eff_l3 = bool(l3 or eff_profile in ("l3-full", "l4-multica"))
     actions: dict[str, str] = {}
@@ -293,6 +358,10 @@ def init_repository(
         project_profile=eff_profile,
         project_stacks=eff_stacks,
         ci_test_command=ci_test_cmd,
+        ci_lint_command=ci_defaults.get("lint", ""),
+        ci_typecheck_command=ci_defaults.get("typecheck", ""),
+        ci_build_command=ci_defaults.get("build", ""),
+        custom_gates=starter_custom_gates,
         require_two_team_review=pflags["require_two_team_review"],
         require_reviewed_sha=pflags["require_reviewed_sha"],
         strict_reviewer_identity=pflags["strict_reviewer_identity"],
@@ -368,6 +437,8 @@ def init_repository(
                     default_branch=default_branch,
                     github_runner=github_runner.strip() or "ubuntu-latest",
                 )
+                if src_name == "github_ci.yml.tmpl" and eff_stacks != ["python"]:
+                    rendered = rendered.replace(_PY_UNIT_TEST_STEPS_BLOCK, _render_github_unit_test_steps(eff_stacks), 1)
                 actions[dst_rel] = _write_if_needed(root / dst_rel, rendered, force=force)
 
     skills_src = TEMPLATES_DIR / "skills"

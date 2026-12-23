@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import time
 from typing import Any, Mapping
@@ -221,6 +222,14 @@ def upsert_gitlab_qa_note(
     return "created qa note"
 
 
+def _parse_start_cmd(raw_cmd: str | list[str] | tuple[str, ...] | None, port: int) -> list[str] | None:
+    if not raw_cmd:
+        return None
+    parts = list(raw_cmd) if isinstance(raw_cmd, (list, tuple)) else shlex.split(str(raw_cmd))
+    tokens = [str(part).replace("{port}", str(port)) for part in parts if str(part)]
+    return tokens or None
+
+
 def run_frontend_smoke_qa(
     cfg: DevKitConfig,
     *,
@@ -228,6 +237,8 @@ def run_frontend_smoke_qa(
     frontend_dir: str = "",
     routes: list[str] | tuple[str, ...] | None = None,
     base_url: str = "",
+    start_cmd: str | list[str] | tuple[str, ...] | None = None,
+    health_url: str = "",
     port: int = 3011,
     output_dir: str = "artifacts/qa-screenshots",
     allow_statuses: list[int] | None = None,
@@ -250,7 +261,10 @@ def run_frontend_smoke_qa(
     if not eff_routes:
         eff_routes = list(DEFAULT_ROUTES)
     eff_marker = (qa_marker or cfg.ci_qa_marker or DEFAULT_QA_MARKER).strip()
-    eff_fdir_raw = (frontend_dir or cfg.ci_frontend_dir or "frontend").strip()
+    ws_cfg = cfg.ci_web_smoke if isinstance(cfg.ci_web_smoke, Mapping) else {}
+    eff_fdir_raw = (frontend_dir or cfg.ci_frontend_dir or str(ws_cfg.get("dir") or "") or "").strip()
+    eff_start_cmd = _parse_start_cmd(start_cmd if start_cmd is not None else ws_cfg.get("start_cmd"), port)
+    eff_health_raw = str(health_url or ws_cfg.get("health_url") or "").strip()
     out_dir = Path(output_dir)
 
     if dry_run:
@@ -267,20 +281,23 @@ def run_frontend_smoke_qa(
     try:
         out_dir.mkdir(parents=True, exist_ok=True)
         if not eff_base:
-            fdir = Path(eff_fdir_raw)
-            if not fdir.is_absolute():
+            fdir = Path(eff_fdir_raw or ("" if eff_start_cmd else "frontend"))
+            if not eff_fdir_raw and eff_start_cmd:
+                fdir = cfg.repo_root
+            elif not fdir.is_absolute():
                 fdir = (cfg.repo_root / fdir).resolve()
-            if not (fdir / ".next" / "BUILD_ID").is_file():
+            if not eff_start_cmd and not (fdir / ".next" / "BUILD_ID").is_file():
                 if require_build:
                     print(f"[frontend_smoke_qa] FAIL: .next/BUILD_ID missing in {fdir}", file=__import__("sys").stderr)
                     return 1
                 print(f"[frontend_smoke_qa] .next/BUILD_ID absent in {fdir}; skipping browser smoke cleanly.")
                 return 0
             log_handle = (out_dir / "next-server.log").open("w", encoding="utf-8")
-            proc = start_next_server(fdir, port, log_handle, prebaked_node_modules=prebaked_node_modules)
+            proc = start_next_server(fdir, port, log_handle, prebaked_node_modules=prebaked_node_modules, start_cmd=eff_start_cmd)
             eff_base = f"http://127.0.0.1:{port}"
-            if not wait_http_ready(eff_base, timeout_s=ready_timeout):
-                raise RuntimeError(f"Next.js server did not become ready within {ready_timeout}s")
+            probe_url = eff_health_raw.replace("{port}", str(port)) if eff_health_raw else eff_base
+            if not wait_http_ready(probe_url, timeout_s=ready_timeout):
+                raise RuntimeError(f"Web server did not become ready at {probe_url} within {ready_timeout}s")
 
         results = run_playwright_routes(eff_base, eff_routes, out_dir, allow_statuses=allow_statuses)
         (out_dir / "qa-smoke-report.json").write_text(json.dumps(results, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -337,3 +354,6 @@ def run_frontend_smoke_qa(
                 proc.kill()
         if log_handle is not None:
             log_handle.close()
+
+
+run_web_smoke_qa = run_frontend_smoke_qa

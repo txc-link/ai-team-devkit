@@ -455,6 +455,8 @@ def register_ci_subcommands(
             frontend_dir=args.frontend_dir,
             routes=routes,
             base_url=args.base_url,
+            start_cmd=args.start_cmd or None,
+            health_url=args.health_url,
             port=args.port,
             output_dir=args.output_dir,
             allow_statuses=allow_statuses,
@@ -688,11 +690,13 @@ def register_ci_subcommands(
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return 0 if (res.get("submitted") or res.get("dry_run")) else 1
 
-    cqa = csub.add_parser("frontend-smoke-qa", help="Run headless Chromium Playwright smoke QA and post PR/MR report")
+    cqa = csub.add_parser("frontend-smoke-qa", aliases=["web-smoke-qa"], help="Run headless Chromium Playwright smoke QA and post PR/MR report")
     cqa.add_argument("--forge", choices=("auto", "gitlab", "github"), default="auto")
     cqa.add_argument("--frontend-dir", default="")
     cqa.add_argument("--routes", default="")
     cqa.add_argument("--base-url", default="")
+    cqa.add_argument("--start-cmd", default="", help="Generic server start command (supports {port}, skips .next/BUILD_ID)")
+    cqa.add_argument("--health-url", default="", help="Readiness probe URL (supports {port})")
     cqa.add_argument("--port", type=int, default=3011)
     cqa.add_argument("--output-dir", default="artifacts/qa-screenshots")
     cqa.add_argument("--allow-status", default="")
