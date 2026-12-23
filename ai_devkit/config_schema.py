@@ -121,6 +121,9 @@ class DevKitConfig:
     fix_marker_prefix: str = "ai-devkit-fix-review"
     review_artifact_path: str = "artifacts/mr-review.json"
     review_fix_agent: str = ""
+    review_fix_backend: str = "auto"
+    review_fix_workflow: str = "agent-autofix.yml"
+    review_fix_webhook_url: str = ""
     review_skip_paths: tuple[str, ...] = ()
     review_domain_contracts: list[dict[str, Any]] = field(default_factory=list)
     review_author_family_overrides: dict[str, str] = field(default_factory=dict)
