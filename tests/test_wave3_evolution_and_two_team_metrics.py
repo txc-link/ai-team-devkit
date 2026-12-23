@@ -306,23 +306,23 @@ class TwoTeamTelemetryAndNorthstarTests(unittest.TestCase):
 
 class Version250ReleaseParityTests(unittest.TestCase):
     def test_version_2_5_0_synced_across_package_and_rancher_recipes(self):
-        self.assertEqual(__version__, "2.5.1")
+        self.assertEqual(__version__, "2.5.2")
         pyproject = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.5.1"', pyproject)
+        self.assertIn('version = "2.5.2"', pyproject)
         for rel in (
             "deploy/rancher/arc/Dockerfile.arc-runner",
             "deploy/rancher/multica/Dockerfile.agent-runtime",
         ):
-            self.assertIn("ARG AI_DEVKIT_VERSION=2.5.1", (REPO_ROOT / rel).read_text(encoding="utf-8"), rel)
+            self.assertIn("ARG AI_DEVKIT_VERSION=2.5.2", (REPO_ROOT / rel).read_text(encoding="utf-8"), rel)
         self.assertIn(
-            "arc-runner:2.339.1-devkit2.5.1",
+            "arc-runner:2.339.1-devkit2.5.2",
             (REPO_ROOT / "deploy/rancher/arc/values-runner.example.yaml").read_text(encoding="utf-8"),
         )
         for rel in (
             "deploy/rancher/multica/github-pr-radar.example.yaml",
             "deploy/rancher/multica/multica-agent-runtime.example.yaml",
         ):
-            self.assertIn("multica-agent-runtime:devkit2.5.1", (REPO_ROOT / rel).read_text(encoding="utf-8"), rel)
+            self.assertIn("multica-agent-runtime:devkit2.5.2", (REPO_ROOT / rel).read_text(encoding="utf-8"), rel)
 
 
 if __name__ == "__main__":

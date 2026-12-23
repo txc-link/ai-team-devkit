@@ -15,15 +15,18 @@ permissions:
 
 jobs:
   mr-hygiene:
+    if: github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout trusted default branch (never execute PR code with secrets)
+        uses: actions/checkout@v4
         with:
+          ref: {default_branch}
           fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+      - name: Ensure pinned ai-team-devkit from trusted default branch (fail-closed)
         env:
           AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
           AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
@@ -36,20 +39,80 @@ jobs:
               exit 1
               ;;
           esac
+          _assert_outside_ws() {{
+            local target="$1"
+            local ws="${{GITHUB_WORKSPACE:-$PWD}}"
+            if [ -z "${{target}}" ]; then
+              echo "[pr-hygiene] ERROR: refusing empty ai-team-devkit path (fail-closed)" >&2
+              exit 1
+            fi
+            local r_target r_ws
+            r_target="$(python -P -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "${{target}}")"
+            r_ws="$(python -P -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())' "${{ws}}")"
+            case "${{r_target}}" in
+              "${{r_ws}}"|"${{r_ws}}"/*)
+                echo "[pr-hygiene] ERROR: refusing to load ai-team-devkit from workspace path '${{target}}' (fail-closed)" >&2
+                exit 1
+                ;;
+            esac
+          }}
           if [ -f tools/ci/_devkit_loader.py ]; then
-            DEVKIT_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            DEVKIT_PATH="$(python -P tools/ci/_devkit_loader.py --ensure --print-path)"
+            _assert_outside_ws "${{DEVKIT_PATH}}"
+            if ! PYTHONSAFEPATH=1 PYTHONPATH="${{DEVKIT_PATH}}" python -P -c "import ai_devkit.ci.mr_review_publish as m; assert hasattr(m, 'submit_independent_bot_review')" 2>/dev/null; then
+              DEVKIT_PATH="$(python -P tools/ci/_devkit_loader.py --ref v2.5.1 --ensure --print-path)"
+              _assert_outside_ws "${{DEVKIT_PATH}}"
+            fi
             echo "AI_DEVKIT_PATH=${{DEVKIT_PATH}}" >> "$GITHUB_ENV"
             echo "PYTHONPATH=${{DEVKIT_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+            echo "PYTHONSAFEPATH=1" >> "$GITHUB_ENV"
           elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
-            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+            TRUSTED_DK="${{RUNNER_TEMP:-/tmp}}/trusted-ai-devkit"
+            _assert_outside_ws "${{TRUSTED_DK}}"
+            rm -rf "${{TRUSTED_DK}}"
+            mkdir -p "${{TRUSTED_DK}}"
+            cp -R ai_devkit "${{TRUSTED_DK}}/ai_devkit"
+            echo "AI_DEVKIT_PATH=${{TRUSTED_DK}}" >> "$GITHUB_ENV"
+            echo "PYTHONPATH=${{TRUSTED_DK}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+            echo "PYTHONSAFEPATH=1" >> "$GITHUB_ENV"
           else
-            python -c "import ai_devkit"
+            echo "PYTHONSAFEPATH=1" >> "$GITHUB_ENV"
+            PYTHONSAFEPATH=1 python -P -c "import os, pathlib, ai_devkit; ws = pathlib.Path(os.environ.get('GITHUB_WORKSPACE', os.getcwd())).resolve(); mod = pathlib.Path(ai_devkit.__file__).resolve(); assert ws not in mod.parents and mod != ws, f'refusing workspace ai_devkit: {{mod}}'"
           fi
+      - name: Fetch PR/merge-group commits (read-only metadata & diff inspection, keep trusted default branch config)
+        env:
+          TARGET_BASE_SHA: ${{{{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}}}
+          TARGET_HEAD_SHA: ${{{{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || '' }}}}
+          TARGET_HEAD_REF: ${{{{ github.event.merge_group.head_ref || '' }}}}
+        run: |
+          set -euo pipefail
+          if [ -z "${{TARGET_BASE_SHA}}" ] || [ -z "${{TARGET_HEAD_SHA}}" ]; then
+            echo "[pr-hygiene] ERROR: missing base/head SHA for event '${{GITHUB_EVENT_NAME}}' (fail-closed)" >&2
+            exit 1
+          fi
+          TRUSTED_CFG_NAME=""
+          for cand in .ai-devkit.yml .ai-devkit.yaml .ai-devkit.json; do
+            if [ -f "${{cand}}" ]; then
+              TRUSTED_CFG_NAME="${{cand}}"
+              break
+            fi
+          done
+          if [ -z "${{TRUSTED_CFG_NAME}}" ]; then
+            echo "[pr-hygiene] ERROR: trusted default branch .ai-devkit.yml missing (fail-closed)" >&2
+            exit 1
+          fi
+          TRUSTED_CFG="${{RUNNER_TEMP:-/tmp}}/trusted-${{TRUSTED_CFG_NAME#.}}"
+          cp "${{TRUSTED_CFG_NAME}}" "${{TRUSTED_CFG}}"
+          git fetch --no-tags origin "${{TARGET_BASE_SHA}}" "${{TARGET_HEAD_REF:-${{TARGET_HEAD_SHA}}}}"
+          git checkout --detach "${{TARGET_HEAD_SHA}}"
+          # Pin DevKit config in working tree to trusted default branch so PR cannot weaken mr_hygiene rules.
+          rm -rf .ai-devkit.yml .ai-devkit.yaml .ai-devkit.json
+          cp "${{TRUSTED_CFG}}" "${{TRUSTED_CFG_NAME}}"
       - name: Run mr_hygiene gate
         env:
           GITHUB_PR_NUMBER: ${{{{ github.event.pull_request.number || '' }}}}
-          GITHUB_PR_BASE_SHA: ${{{{ github.event.pull_request.base.sha || '' }}}}
-          GITHUB_PR_HEAD_SHA: ${{{{ github.event.pull_request.head.sha || '' }}}}
+          GITHUB_PR_BASE_SHA: ${{{{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || '' }}}}
+          GITHUB_PR_HEAD_SHA: ${{{{ github.event.pull_request.head.sha || github.event.merge_group.head_sha || '' }}}}
           GITHUB_PR_BODY: ${{{{ github.event.pull_request.body || '' }}}}
           AI_DEVKIT_BASE_REF: ${{{{ github.event.merge_group.base_sha || '' }}}}
           AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW: ${{{{ vars.AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW || '' }}}}
@@ -57,7 +120,5 @@ jobs:
           AI_DEVKIT_STRICT_REVIEWER_IDENTITY: ${{{{ vars.AI_DEVKIT_STRICT_REVIEWER_IDENTITY || '' }}}}
         run: |
           set -euo pipefail
-          if [ -n "${{AI_DEVKIT_PATH:-}}" ]; then
-            export PYTHONPATH="${{AI_DEVKIT_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}"
-          fi
-          python -m ai_devkit gates --only mr_hygiene --format agent
+          python -P -c "import os, pathlib, ai_devkit; ws = pathlib.Path(os.environ.get('GITHUB_WORKSPACE', os.getcwd())).resolve(); mod = pathlib.Path(ai_devkit.__file__).resolve(); assert ws not in mod.parents and mod != ws, f'refusing workspace ai_devkit: {{mod}}'"
+          python -P -m ai_devkit gates --only mr_hygiene --format agent

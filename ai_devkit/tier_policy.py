@@ -100,7 +100,7 @@ def _match_tier3_reason(norm: str, cfg: DevKitConfig | None = None) -> str:
     for pat in patterns:
         pl = pat.lower()
         # Keep infra prefixes enforced everywhere; let generic word patterns skip pure docs/tests.
-        is_path_rule = "/" in pl or pl.endswith((".yml", ".yaml"))
+        is_path_rule = "/" in pl or pl.endswith((".yml", ".yaml", ".json"))
         if is_path_rule:
             if low == pl or low.startswith(pl) or pl in low:
                 if is_doc_or_test and pl in (".gitlab/", ".github/issue_template/", "docs/", "tests/"):

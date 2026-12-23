@@ -360,13 +360,21 @@ class PrHygieneWorkflowAndOnboardTests(unittest.TestCase):
             "pull_request:",
             "types: [edited]",
             "merge_group:",
+            "github.event_name == 'merge_group' || github.event.pull_request.head.repo.full_name == github.repository",
+            "ref: main",
             "fetch-depth: 0",
+            "_assert_outside_ws",
+            "PYTHONSAFEPATH=1",
+            "trusted-ai-devkit",
+            "rm -rf .ai-devkit.yml .ai-devkit.yaml .ai-devkit.json",
+            "ai_devkit.__file__",
             "tools/ci/_devkit_loader.py --ensure",
             "AI_DEVKIT_ALLOW_DEV_VERSION",
             "AI_DEVKIT_REQUIRE_TWO_TEAM_REVIEW",
-            "gates --only mr_hygiene --format agent",
+            "python -P -m ai_devkit gates --only mr_hygiene --format agent",
         ):
             self.assertIn(needle, live)
+        self.assertNotIn("PYTHONPATH=${PWD}", live)
         self.assertNotIn("UNI_", live)
         for run_block in re.findall(r"run:\s*\|?\n((?:[ ]{10,}.*\n)+)", live):
             self.assertNotIn("${{ github.event.", run_block)
