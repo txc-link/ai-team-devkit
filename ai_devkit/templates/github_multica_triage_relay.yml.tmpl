@@ -23,20 +23,95 @@ jobs:
         && github.event.workflow_run.head_branch == '{default_branch}'
         && github.event.workflow_run.head_repository.full_name == github.repository
         && github.event.workflow_run.conclusion == 'failure')
-    env:
-      MULTICA_TRIAGE_WEBHOOK_URL: ${{{{ secrets.MULTICA_TRIAGE_WEBHOOK_URL }}}}
-      GH_EVENT_NAME: ${{{{ github.event_name }}}}
-      GH_DELIVERY_ID: ${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}
     steps:
+      - name: Checkout default branch
+        uses: actions/checkout@v4
+        with:
+          ref: '{default_branch}'
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve pinned ai-team-devkit (optional unless secret set)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
+        shell: bash
+        run: |
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            if DK_PATH="$(python3 tools/ci/_devkit_loader.py --ensure --print-path)" && [ -n "${{DK_PATH}}" ]; then
+              echo "AI_DEVKIT_PATH=${{DK_PATH}}" >> "$GITHUB_ENV"
+              echo "PYTHONPATH=${{DK_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+            else
+              echo "[multica-relay] WARN: _devkit_loader.py failed; deferring to forwarding step check" >&2
+            fi
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          fi
       - name: Forward filtered event to private Multica Autopilot webhook
+        env:
+          MULTICA_TRIAGE_WEBHOOK_URL: ${{{{ secrets.MULTICA_TRIAGE_WEBHOOK_URL }}}}
+          MULTICA_TRIAGE_WEBHOOK_SECRET: ${{{{ secrets.MULTICA_TRIAGE_WEBHOOK_SECRET }}}}
+          GH_EVENT_NAME: ${{{{ github.event_name }}}}
+          GH_DELIVERY_ID: ${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}
+          GH_REPOSITORY: ${{{{ github.repository }}}}
+          GH_HEAD_SHA: ${{{{ github.event.workflow_run.head_sha || github.sha }}}}
+          GH_RUN_URL: ${{{{ github.event.workflow_run.html_url || github.event.issue.html_url || '' }}}}
+        shell: bash
         run: |
           if [ -z "${{MULTICA_TRIAGE_WEBHOOK_URL:-}}" ]; then
             echo "[multica-relay] SKIP: MULTICA_TRIAGE_WEBHOOK_URL unset"
             exit 0
           fi
-          curl -fsS -o /dev/null -w "[multica-relay] HTTP %{{http_code}}\n" --max-time 10 \
-            -X POST "${{MULTICA_TRIAGE_WEBHOOK_URL}}" \
-            -H "Content-Type: application/json" \
-            -H "X-GitHub-Event: ${{GH_EVENT_NAME}}" \
-            -H "X-GitHub-Delivery: ${{GH_DELIVERY_ID}}" \
-            --data-binary "@${{GITHUB_EVENT_PATH}}"
+          case "${{GH_EVENT_NAME}}" in
+            workflow_run) EVENT_KIND="ci.main_red" ;;
+            issues) EVENT_KIND="issue.triaged" ;;
+            *) EVENT_KIND="github.${{GH_EVENT_NAME}}" ;;
+          esac
+          RUN_URL="${{GH_RUN_URL:-${{GITHUB_SERVER_URL}}/${{GH_REPOSITORY}}/actions/runs/${{GITHUB_RUN_ID}}}}"
+          DEVKIT_CMD=()
+          if python3 -m ai_devkit orchestration emit-event --help >/dev/null 2>&1; then
+            DEVKIT_CMD=(python3 -m ai_devkit)
+          elif command -v ai-devkit >/dev/null 2>&1 && ai-devkit orchestration emit-event --help >/dev/null 2>&1; then
+            DEVKIT_CMD=(ai-devkit)
+          fi
+          if [ "${{#DEVKIT_CMD[@]}}" -gt 0 ]; then
+            TMP_DIR="$(mktemp -d)"
+            chmod 700 "${{TMP_DIR}}"
+            trap 'rm -rf "${{TMP_DIR}}"' EXIT
+            "${{DEVKIT_CMD[@]}}" orchestration emit-event \
+              --kind "${{EVENT_KIND}}" \
+              --repo "${{GH_REPOSITORY}}" \
+              --head-sha "${{GH_HEAD_SHA}}" \
+              --run-url "${{RUN_URL}}" \
+              --payload-file "${{GITHUB_EVENT_PATH}}" \
+              --secret-env MULTICA_TRIAGE_WEBHOOK_SECRET \
+              --output-body "${{TMP_DIR}}/body.json" \
+              --output-headers "${{TMP_DIR}}/headers.txt" \
+              --format json >/dev/null
+            HDR_ARGS=()
+            while IFS= read -r line || [ -n "${{line}}" ]; do
+              line="${{line%$'\r'}}"
+              if [ -n "${{line}}" ]; then
+                HDR_ARGS+=(-H "${{line}}")
+              fi
+            done < "${{TMP_DIR}}/headers.txt"
+            curl -fsS -o /dev/null -w "[multica-relay] HTTP %{{http_code}}\n" --max-time 10 \
+              -X POST "${{MULTICA_TRIAGE_WEBHOOK_URL}}" \
+              "${{HDR_ARGS[@]+"${{HDR_ARGS[@]}}"}}" \
+              -H "X-GitHub-Event: ${{GH_EVENT_NAME}}" \
+              -H "X-GitHub-Delivery: ${{GH_DELIVERY_ID}}" \
+              --data-binary "@${{TMP_DIR}}/body.json"
+          elif [ -n "${{MULTICA_TRIAGE_WEBHOOK_SECRET:-}}" ]; then
+            echo "[multica-relay] FAIL: MULTICA_TRIAGE_WEBHOOK_SECRET is set but ai-devkit orchestration emit-event is unavailable" >&2
+            exit 1
+          else
+            curl -fsS -o /dev/null -w "[multica-relay] HTTP %{{http_code}}\n" --max-time 10 \
+              -X POST "${{MULTICA_TRIAGE_WEBHOOK_URL}}" \
+              -H "Content-Type: application/json" \
+              -H "X-GitHub-Event: ${{GH_EVENT_NAME}}" \
+              -H "X-GitHub-Delivery: ${{GH_DELIVERY_ID}}" \
+              --data-binary "@${{GITHUB_EVENT_PATH}}"
+          fi
