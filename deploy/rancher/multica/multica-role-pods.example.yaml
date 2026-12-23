@@ -1,0 +1,162 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: multica-reviewer-home
+  namespace: multica
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 10Gi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: multica-fixer-workspace
+  namespace: multica
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 20Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multica-reviewer-runtime
+  namespace: multica
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: multica-reviewer-runtime
+  template:
+    metadata:
+      labels:
+        app: multica-reviewer-runtime
+        devkit-role: reviewer
+    spec:
+      securityContext:
+        runAsUser: 1002
+        runAsGroup: 1002
+        fsGroup: 1002
+      containers:
+        - name: reviewer-daemon
+          image: <YOUR_REGISTRY>/ci/multica-agent-runtime:<TAG>
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MULTICA_URL
+              value: "<YOUR_MULTICA_URL>"
+            - name: MULTICA_WORKSPACE_ID
+              value: "<YOUR_WORKSPACE_ID>"
+            - name: GITHUB_APP_SCOPE
+              value: "reviewer"
+            - name: MAGPIE_MCP_ENDPOINT
+              value: "/mcp/reviewer"
+            - name: DEVKIT_WHEEL_PATH
+              value: "/opt/devkit/ai_team_devkit-<DEVKIT_VERSION>.whl"
+            - name: SKILL_BUNDLE_CACHE
+              value: "/opt/skills-cache"
+            - name: HEARTBEAT_FENCING_ENABLED
+              value: "true"
+            - name: MAX_TOKENS
+              value: "120000"
+            - name: MAX_MINUTES
+              value: "20"
+            - name: MAX_TURNS
+              value: "18"
+            - name: REVIEW_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: multica-reviewer-secrets
+                  key: review_signing_key
+          volumeMounts:
+            - name: reviewer-home
+              mountPath: /home/agent
+            - name: role-mcp-config
+              mountPath: /etc/magpie
+              readOnly: true
+            - name: reviewer-secrets
+              mountPath: /run/secrets/reviewer
+              readOnly: true
+      volumes:
+        - name: reviewer-home
+          persistentVolumeClaim:
+            claimName: multica-reviewer-home
+        - name: role-mcp-config
+          configMap:
+            name: magpie-role-mcp-config
+        - name: reviewer-secrets
+          secret:
+            secretName: multica-reviewer-secrets
+            defaultMode: 0440
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: multica-fixer-runtime
+  namespace: multica
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: multica-fixer-runtime
+  template:
+    metadata:
+      labels:
+        app: multica-fixer-runtime
+        devkit-role: fixer
+    spec:
+      securityContext:
+        runAsUser: 1002
+        runAsGroup: 1002
+        fsGroup: 1002
+      containers:
+        - name: fixer-daemon
+          image: <YOUR_REGISTRY>/ci/multica-agent-runtime:<TAG>
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: MULTICA_URL
+              value: "<YOUR_MULTICA_URL>"
+            - name: MULTICA_WORKSPACE_ID
+              value: "<YOUR_WORKSPACE_ID>"
+            - name: GITHUB_APP_SCOPE
+              value: "bot"
+            - name: MAGPIE_MCP_ENDPOINT
+              value: "/mcp/fixer"
+            - name: DEVKIT_WHEEL_PATH
+              value: "/opt/devkit/ai_team_devkit-<DEVKIT_VERSION>.whl"
+            - name: SKILL_BUNDLE_CACHE
+              value: "/opt/skills-cache"
+            - name: HEARTBEAT_FENCING_ENABLED
+              value: "true"
+            - name: MAX_TOKENS
+              value: "120000"
+            - name: MAX_MINUTES
+              value: "25"
+            - name: MAX_TURNS
+              value: "24"
+          volumeMounts:
+            - name: fixer-workspace
+              mountPath: /workspace
+            - name: role-mcp-config
+              mountPath: /etc/magpie
+              readOnly: true
+            - name: fixer-secrets
+              mountPath: /run/secrets/fixer
+              readOnly: true
+      volumes:
+        - name: fixer-workspace
+          persistentVolumeClaim:
+            claimName: multica-fixer-workspace
+        - name: role-mcp-config
+          configMap:
+            name: magpie-role-mcp-config
+        - name: fixer-secrets
+          secret:
+            secretName: multica-fixer-secrets
+            defaultMode: 0440
