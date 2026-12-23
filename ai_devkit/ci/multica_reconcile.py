@@ -6,7 +6,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from ..config import DevKitConfig
-from ..multica import LOCAL_WORKTREE_MARKER
+from ..multica import LOCAL_WORKTREE_MARKER, resolve_multica_project_id
 
 GH_SYNC_START = "<!-- github-ci-sync:start -->"
 GH_SYNC_END = "<!-- github-ci-sync:end -->"
@@ -79,6 +79,14 @@ def reconcile_multica_board_impl(
         return {"ok": False, "skipped": True, "checked": 0, "updated": []}
     repo = (repo_slug or getattr(client, "repo", "") or cfg.github_repo or cfg.project_slug).strip()
     issues = fetch_issues_fn(url, token, ws_id)
+    has_projects = bool(getattr(cfg, "multica_projects", None))
+    remote_projects: Any = []
+    if has_projects:
+        try:
+            raw_proj = request_fn(url, token, ws_id, "GET", "/api/projects")
+            remote_projects = raw_proj.get("projects", []) if isinstance(raw_proj, dict) else (raw_proj if isinstance(raw_proj, list) else [])
+        except Exception:
+            remote_projects = []
     fix_re = _build_fix_detail_re(cfg.fix_marker_prefix)
     url_re = _build_pr_url_re(repo)
     pr_cache: dict[int, dict[str, Any]] = {}
@@ -90,14 +98,17 @@ def reconcile_multica_board_impl(
         if warn_fn is not None:
             warn_fn(msg)
 
-    def _apply_update(it: dict[str, Any], pr_label: str, cur: str, target: str, summary: str) -> None:
+    def _apply_update(it: dict[str, Any], pr_label: str, cur: str, target: str, summary: str, project_id: str | None = None) -> None:
         if not dry_run:
             new_desc = _upsert_sync_block(str(it.get("description") or ""), summary)
-            request_fn(
-                url, token, ws_id, "PUT", f"/api/issues/{it['id']}",
-                {"title": it.get("title"), "description": new_desc, "status": target},
-            )
-        updated.append({"identifier": str(it.get("identifier") or ""), "pr": pr_label, "from": cur, "to": target})
+            body: dict[str, Any] = {"title": it.get("title"), "description": new_desc, "status": target}
+            if project_id and not it.get("project_id"):
+                body["project_id"] = project_id
+            request_fn(url, token, ws_id, "PUT", f"/api/issues/{it['id']}", body)
+        row = {"identifier": str(it.get("identifier") or ""), "pr": pr_label, "from": cur, "to": target}
+        if project_id and not it.get("project_id"):
+            row["project_id"] = project_id
+        updated.append(row)
 
     # Pre-index active fix sub-cards per PR so superseded rounds can be cancelled cleanly.
     latest_fix_by_pr: dict[int, tuple[tuple[str, int], str]] = {}
@@ -190,9 +201,24 @@ def reconcile_multica_board_impl(
                         note = f"GitHub PR `#{pr_num}` HEAD `{head_sha8}` CI 已恢复绿灯 -> `{target}`"
                 except Exception:
                     pass
+        resolved_pid: str | None = None
+        if has_projects and not is_fix and not it.get("project_id"):
+            resolved_pid = resolve_multica_project_id(cfg, labels=sorted(labels_low), projects=remote_projects, allow_default=False)
+            if not resolved_pid:
+                raw_f = ()
+                if hasattr(client, "list_pr_files"):
+                    try:
+                        raw_f = client.list_pr_files(pr_num)
+                    except Exception:
+                        raw_f = ()
+                pr_files = [str(f) for f in raw_f] if isinstance(raw_f, (list, tuple)) else []
+                resolved_pid = resolve_multica_project_id(cfg, labels=sorted(labels_low), paths=pr_files, projects=remote_projects)
         if target and target != cur:
-            summary = f"- **看板对账同步**（`{now_iso}`）：{note}"
-            _apply_update(it, str(pr_num), cur, target, summary)
+            _apply_update(it, str(pr_num), cur, target, f"- **看板对账同步**（`{now_iso}`）：{note}", project_id=resolved_pid)
+        elif resolved_pid:
+            if not dry_run:
+                request_fn(url, token, ws_id, "PUT", f"/api/issues/{it['id']}", {"title": it.get("title"), "description": it.get("description"), "status": cur, "project_id": resolved_pid})
+            updated.append({"identifier": str(it.get("identifier") or ""), "pr": str(pr_num), "project_id": resolved_pid, "action": "backfilled_project_id"})
 
     if wip_candidates and hasattr(client, "list_pull_requests"):
         try:

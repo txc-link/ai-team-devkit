@@ -52,6 +52,7 @@ class DevKitConfig:
     multica_kb_root_folder_id: str = ""
     multica_kb_mirrors: list[dict[str, Any]] = field(default_factory=list)
     multica_agent_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
+    multica_projects: list[dict[str, Any]] = field(default_factory=list)
 
     metamcp_url: str = ""
     metamcp_default_namespace: str = "default-readonly"
