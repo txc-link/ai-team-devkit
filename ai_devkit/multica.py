@@ -16,7 +16,7 @@ import re
 import stat
 import subprocess
 import sys
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 import urllib.error
 import urllib.request
 
@@ -151,13 +151,17 @@ def format_agent_ready_description(
     tier: str,
     blueprint: str = "bugfix",
     forbid: str = "tools/gates/, tools/gates/baselines/, migrations/",
+    allowed_paths: Sequence[str] = (),
+    depends_on: Sequence[str] = (),
+    spec_id: str = "",
+    skill_fingerprint: str = "",
 ) -> str:
     extra_asserts = [a.strip() for a in assertions if a.strip()]
     assert_lines = [
         "- [ ] `ai-devkit gates --format agent` 全绿",
     ] + [f"- [ ] `{a}`" for a in extra_asserts]
     tier_norm = tier if tier in ("Tier-1", "Tier-2", "Tier-3") else "Tier-2"
-    return "\n".join(
+    body = "\n".join(
         [
             "# 3-Minute Agent-Ready 任务契约",
             "",
@@ -177,6 +181,11 @@ def format_agent_ready_description(
             f"- [x] `{tier_norm}`",
         ]
     )
+    if allowed_paths or depends_on or spec_id or skill_fingerprint:
+        from .orchestration.planner import format_devkit_contract_marker
+        marker = format_devkit_contract_marker(allowed_paths=allowed_paths, depends_on=depends_on, spec_id=spec_id, skill_fingerprint=skill_fingerprint)
+        return f"{body}\n\n{marker}" if marker else body
+    return body
 
 
 def multica_request(
