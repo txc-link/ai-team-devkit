@@ -1,0 +1,41 @@
+name: Protected Holdout Acceptance
+
+on:
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+
+permissions:
+  contents: read
+
+jobs:
+  holdout-acceptance:
+    name: holdout-acceptance
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    if: >-
+      github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.head_repository.full_name == github.repository
+      && github.event.workflow_run.conclusion == 'success'
+    env:
+      HOLDOUT_READ_TOKEN: ${{{{ secrets.HOLDOUT_READ_TOKEN }}}}
+      HOLDOUT_CONFIG_JSON: ${{{{ vars.HOLDOUT_CONFIG_JSON }}}}
+    steps:
+      - name: Checkout trusted target commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{{{ github.event.workflow_run.head_sha }}}}
+          persist-credentials: false
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Run isolated out-of-repo Holdout suite (fail-closed)
+        run: |
+          if [ -z "${{HOLDOUT_CONFIG_JSON:-}}" ]; then
+            echo "[holdout] SKIP: HOLDOUT_CONFIG_JSON unset"
+            exit 0
+          fi
+          python3 -m ai_devkit.acceptance.holdout_runner \
+            --repo-root . \
+            --config-json "${{HOLDOUT_CONFIG_JSON}}" \
+            --token-env HOLDOUT_READ_TOKEN

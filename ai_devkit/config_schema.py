@@ -110,6 +110,7 @@ class DevKitConfig:
     ci_web_smoke: dict[str, Any] = field(default_factory=dict)
     ci_pytest_db_patterns: tuple[str, ...] = ()
     ci_pytest_pg_env_keys: tuple[str, ...] = ()
+    acceptance_holdout: dict[str, Any] = field(default_factory=dict)
 
     review_marker: str = "<!-- ai-devkit-review -->"
     inline_marker_prefix: str = "ai-devkit-inline"
