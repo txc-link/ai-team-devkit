@@ -55,11 +55,14 @@ class DiffMutationReport:
 
 
 def _is_eligible_py(rel_path: str) -> bool:
-    norm = rel_path.strip().replace("\\", "/").lstrip("./")
+    raw = rel_path.strip().replace("\\", "/")
+    if not raw or raw.startswith("/") or re.match(r"^[A-Za-z]:", raw):
+        return False
+    norm = re.sub(r"^(?:\./)+", "", raw)
     if not norm.endswith(".py"):
         return False
     parts = norm.split("/")
-    if any(p in _SKIP_PARTS for p in parts):
+    if ".." in parts or any(p in _SKIP_PARTS for p in parts):
         return False
     return not parts[-1].startswith("test_")
 
@@ -172,6 +175,7 @@ def discover_diff_mutants(
 ) -> list[MutantSpec]:
     """Generate up to `min(12, max_mutants)` single-site AST mutants for changed functions."""
     cap = max(1, min(HARD_MAX_MUTANTS, int(max_mutants)))
+    root_res = repo_root.resolve()
     mutants: list[MutantSpec] = []
     for rel_path in sorted(changed_lines):
         if len(mutants) >= cap:
@@ -179,6 +183,8 @@ def discover_diff_mutants(
         lines = changed_lines[rel_path]
         target = repo_root / rel_path
         if not lines or not _is_eligible_py(rel_path) or not target.is_file():
+            continue
+        if not target.resolve().is_relative_to(root_res):
             continue
         try:
             tree = ast.parse(target.read_text(encoding="utf-8"), filename=rel_path)

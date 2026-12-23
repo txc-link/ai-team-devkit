@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from ..forge.env import append_github_step_summary, resolve_change_context
 from ..forge.github import GitHubClient
+from ..orchestration.cli_subcommands import register_ci_l4_subcommands
 from . import (
     autofix,
     conflict_fast_fail,
@@ -729,3 +730,4 @@ def register_ci_subcommands(
     cmrc.add_argument("--dry-run", action="store_true")
     cmrc.add_argument("--json", action="store_true")
     cmrc.set_defaults(func=_cmd_multica_reconcile)
+    register_ci_l4_subcommands(csub, load_cfg_fn)
