@@ -12,6 +12,7 @@ from . import __version__
 from .blueprint import BLUEPRINTS, run_blueprint
 from .ci.cli_subcommands import register_ci_subcommands
 from .config import load_config
+from .deps_audit import audit_repository_dependencies, render_deps_audit_markdown
 from .dev_cli_subcommands import register_dev_subcommands
 from .gates.engine import format_gate_output, run_gates
 from .loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_bypass
@@ -230,6 +231,15 @@ def _cmd_blueprint(args: argparse.Namespace) -> int:
     return rc
 
 
+def _cmd_deps_audit(args: argparse.Namespace) -> int:
+    cfg = _load(args)
+    report = audit_repository_dependencies(cfg.repo_root)
+    print(json.dumps(report, indent=2, ensure_ascii=False) if args.format == "json" else render_deps_audit_markdown(report))
+    if (args.fail_on_conflict and not report["ok"]) or (args.fail_on_unpinned and report["summary"]["unpinned"] > 0):
+        return 1
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ai-devkit", description="Team AI Engineering Workflow DevKit CLI")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -334,6 +344,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_bp.add_argument("--watch-ci", action="store_true")
     p_bp.add_argument("--resume", action="store_true")
     p_bp.set_defaults(func=_cmd_blueprint)
+
+    p_da = sub.add_parser("deps-audit", help="Read-only multi-stack dependency version drift & unpinned audit")
+    p_da.add_argument("--format", choices=("json", "md"), default="md")
+    p_da.add_argument("--fail-on-conflict", action="store_true")
+    p_da.add_argument("--fail-on-unpinned", action="store_true")
+    p_da.set_defaults(func=_cmd_deps_audit)
 
     register_dev_subcommands(sub, _load)
     register_ci_subcommands(sub, _load)
