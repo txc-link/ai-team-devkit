@@ -10,6 +10,7 @@ Guarantees:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -18,7 +19,7 @@ import shutil
 import socket
 import subprocess
 import sys
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -408,6 +409,34 @@ def sync_local_mcp_clients(
     return results
 
 
+def compute_skill_fingerprint(skill_dirs: Iterable[Path]) -> str:
+    """Compute deterministic 16-hex SHA-256 fingerprint across sorted SKILL.md payloads."""
+    h = hashlib.sha256()
+    entries: list[tuple[str, str]] = []
+    for sdir in skill_dirs:
+        sm = sdir / "SKILL.md"
+        if sm.is_file():
+            name, _, content = parse_skill_frontmatter(sm)
+            entries.append((name.strip().lower(), content))
+    for name, content in sorted(entries):
+        h.update(f"{name}\0{content}\n".encode("utf-8"))
+    return h.hexdigest()[:16]
+
+
+def _upsert_multica_skill_on_conflict(url: str, headers: dict[str, str], name: str, desc: str, content: str) -> bool:
+    list_req = urllib.request.Request(f"{url}/api/skills", method="GET", headers=headers)
+    with urllib.request.urlopen(list_req, timeout=15) as resp:
+        data = json.loads(resp.read().decode("utf-8") or "[]")
+    items = data.get("skills", data) if isinstance(data, dict) else data
+    target = next((s for s in (items or []) if isinstance(s, dict) and str(s.get("name") or "").strip().lower() == name.strip().lower()), None)
+    if not target or not target.get("id"):
+        return False
+    put_body = json.dumps({"description": desc or name, "content": content}).encode("utf-8")
+    put_req = urllib.request.Request(f"{url}/api/skills/{target['id']}", data=put_body, method="PUT", headers=headers)
+    with urllib.request.urlopen(put_req, timeout=15):
+        return True
+
+
 def sync_skills_to_multica(
     cfg: DevKitConfig,
     *,
@@ -417,8 +446,9 @@ def sync_skills_to_multica(
 ) -> list[dict[str, str]]:
     url, ws_id, token = cfg.resolve_multica_auth(env)
     skills = list(discover_repo_skills(cfg)) + [d for d in (extra_skill_dirs or []) if (d / "SKILL.md").is_file()]
+    fingerprint = compute_skill_fingerprint(skills)
     if dry_run:
-        return [_result("sync_multica_skills", "PASS", f"dry-run: would upsert {len(skills)} skills to {url or '(unset)'}")]
+        return [_result("sync_multica_skills", "PASS", f"dry-run: would upsert {len(skills)} skills (fp={fingerprint}) to {url or '(unset)'}")]
     if not (url and ws_id and token):
         return [_result("sync_multica_skills", "WARN", "MULTICA_URL / WORKSPACE_ID / TOKEN not configured (skipped)")]
     headers = {"Authorization": f"Bearer {token}", "X-Workspace-ID": ws_id, "Content-Type": "application/json"}
@@ -431,9 +461,11 @@ def sync_skills_to_multica(
             with urllib.request.urlopen(req, timeout=15):
                 pushed += 1
         except urllib.error.HTTPError as exc:
-            if exc.code not in (409,):
+            if exc.code == 409 and _upsert_multica_skill_on_conflict(url, headers, name, desc, content):
+                pushed += 1
+            elif exc.code != 409:
                 return [_result("sync_multica_skills", "FAIL", f"HTTP {exc.code} pushing {name}")]
-    return [_result("sync_multica_skills", "PASS", f"synced {pushed}/{len(skills)} skills to Multica workspace {ws_id}")]
+    return [_result("sync_multica_skills", "PASS", f"synced {pushed}/{len(skills)} skills (fp={fingerprint}) to Multica workspace {ws_id}")]
 
 
 def probe_endpoint(name: str, url: str, timeout: float = 3.0) -> dict[str, str]:
