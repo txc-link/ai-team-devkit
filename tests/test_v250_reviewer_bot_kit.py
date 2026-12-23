@@ -160,6 +160,8 @@ class ReviewerBotKitTests(unittest.TestCase):
     def test_two_team_review_template_security_invariants(self) -> None:
         tmpl = (REPO_ROOT / "ai_devkit" / "templates" / "github_two_team_review.yml.tmpl").read_text(encoding="utf-8")
         rendered = tmpl.format(default_branch="main", github_runner="ubuntu-latest")
+        live_review = (REPO_ROOT / ".github" / "workflows" / "two-team-review.yml").read_text(encoding="utf-8")
+        self.assertEqual(rendered, live_review)
         self.assertIn("pull-requests: write", rendered)
         self.assertIn("contents: read", rendered)
         self.assertNotIn("contents: write", rendered)
@@ -169,6 +171,11 @@ class ReviewerBotKitTests(unittest.TestCase):
         self.assertIn("python -P -m ai_devkit ci submit-bot-review", rendered)
         self.assertIn("GITHUB_WORKSPACE", rendered)
         self.assertIn("trusted-ai-devkit", rendered)
+        self.assertIn("rm -rf .ai-devkit.yml .ai-devkit.yaml .ai-devkit.json", rendered)
+        self.assertIn('OUT_FILE="${RUNNER_TEMP:-/tmp}/two-team-mr-review.json"', rendered)
+        self.assertIn('rm -f "${OUT_FILE}"', rendered)
+        self.assertGreaterEqual(rendered.count("ai_devkit.__file__"), 3)
+        self.assertNotIn("artifacts/mr-review.json", rendered)
         self.assertNotIn("PYTHONPATH=${PWD}", rendered)
         self.assertIn("tools/ci/_devkit_loader.py --ensure --print-path", rendered)
         self.assertIn("AI_DEVKIT_ALLOW_DEV_VERSION", rendered)
@@ -177,9 +184,27 @@ class ReviewerBotKitTests(unittest.TestCase):
         for block in re.split(r"(?m)^\s*run:\s*", rendered)[1:]:
             snippet = block.split("\n      - ", 1)[0]
             self.assertNotIn("github.event.", snippet)
+
         mq_tmpl = (REPO_ROOT / "ai_devkit" / "templates" / "github_merge_queue.yml.tmpl").read_text(encoding="utf-8")
         mq_rendered = mq_tmpl.format(default_branch="main", github_runner="ubuntu-latest")
-        self.assertIn("fetch-depth: 0", mq_rendered)
+        mq_live = (REPO_ROOT / ".github" / "workflows" / "pr-merge-queue-and-radar.yml").read_text(encoding="utf-8")
+        self.assertEqual(mq_rendered, mq_live)
+        for needle in (
+            "fetch-depth: 0",
+            "github.event_name != 'workflow_run' || github.event.workflow_run.head_repository.full_name == github.repository",
+            "_assert_outside_ws",
+            "PYTHONSAFEPATH=1",
+            "trusted-ai-devkit",
+            "ai_devkit.__file__",
+            "python -P -m ai_devkit ci merge-queue",
+            "python -P -m ai_devkit ci multica-notify",
+        ):
+            self.assertIn(needle, mq_rendered)
+        self.assertNotIn("PYTHONPATH=${PWD}", mq_rendered)
+        self.assertNotIn('PYTHONPATH: "."', mq_rendered)
+        for block in re.split(r"(?m)^\s*run:\s*", mq_rendered)[1:]:
+            snippet = block.split("\n      - ", 1)[0]
+            self.assertNotIn("github.event.", snippet)
 
 
 if __name__ == "__main__":

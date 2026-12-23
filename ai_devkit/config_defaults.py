@@ -8,6 +8,9 @@ CONFIG_FILENAMES = (".ai-devkit.yml", ".ai-devkit.yaml", ".ai-devkit.json")
 DEFAULT_TIER3_PATTERNS = (
     "migrations/",
     "alembic",
+    ".ai-devkit.yml",
+    ".ai-devkit.yaml",
+    ".ai-devkit.json",
     ".gitlab-ci.yml",
     ".github/workflows/",
     "tools/gates/",

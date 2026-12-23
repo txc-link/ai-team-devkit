@@ -110,6 +110,9 @@ class ForgeAndTierPolicyTests(unittest.TestCase):
         self.assertEqual(tier_policy.classify_files_tier(["src/service.py"], cfg), "Tier-2")
         self.assertEqual(tier_policy.classify_files_tier(["src/core/identity.py"], cfg), "Tier-3")
         self.assertEqual(tier_policy.classify_files_tier([".github/workflows/ci.yml"], cfg), "Tier-3")
+        self.assertEqual(tier_policy.classify_files_tier([".ai-devkit.yml"], cfg), "Tier-3")
+        self.assertEqual(tier_policy.classify_files_tier([".ai-devkit.yaml"], cfg), "Tier-3")
+        self.assertEqual(tier_policy.classify_files_tier([".ai-devkit.json"], cfg), "Tier-3")
         self.assertEqual(tier_policy.classify_files_tier(["package-lock.json"], cfg), "Tier-3")
 
         # Default template placeholders and unchecked checkboxes MUST NOT self-poison into Tier-3.

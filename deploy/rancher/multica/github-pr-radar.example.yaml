@@ -23,7 +23,7 @@ spec:
         fsGroup: 1002
       containers:
         - name: radar
-          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.5.1
+          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.5.2
           imagePullPolicy: IfNotPresent
           command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon"]
           env:
