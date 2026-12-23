@@ -175,6 +175,7 @@ class GitLabDualForgeCiTests(unittest.TestCase):
             "MULTICA_TOKEN": "mc-tok",
         }
         with (
+            mock.patch.object(multica_notify, "gitlab_request", return_value={"description": ""}),
             mock.patch.object(multica_notify, "resolve_gitlab_pipeline_outcome", return_value=("failed", ["gates"], failed_jobs)),
             mock.patch.object(failure_diagnoser, "diagnose_failed_jobs_gitlab", return_value=[{"job": "gates", "job_url": "", "category": "门禁", "summary": "bad", "excerpt": "e", "suggestion": "fix"}]),
             mock.patch.object(failure_diagnoser, "upsert_gitlab_diagnostic_note", return_value="created:1") as m_diag_note,
@@ -203,6 +204,7 @@ class GitLabDualForgeCiTests(unittest.TestCase):
             "MULTICA_TOKEN": "mc-tok",
         }
         with (
+            mock.patch.object(multica_notify, "gitlab_request", return_value={"description": ""}),
             mock.patch.object(multica_notify, "lookup_mr_iid_by_commit", return_value=23),
             mock.patch.object(multica_notify, "resolve_gitlab_pipeline_outcome", return_value=("passed", [], [])),
             mock.patch.object(failure_diagnoser, "upsert_gitlab_diagnostic_note", return_value="noop_clean") as m_green,

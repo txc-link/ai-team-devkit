@@ -28,8 +28,11 @@ from ..multica import (
     MR_MARKER_PREFIX,
     fetch_all_issues,
     match_multica_project,
+    merge_t3_context_anchors,
     multica_request,
+    parse_t3_context_anchor,
     resolve_multica_project_id,
+    upsert_t3_context_anchor,
 )
 from .multica_reconcile import reconcile_multica_board_impl
 
@@ -246,7 +249,7 @@ def upsert_ci_sync_block(
     block = f"{start_marker}\n{sync_block.strip()}\n{end_marker}"
     pattern = re.compile(rf"{re.escape(start_marker)}.*?{re.escape(end_marker)}", flags=re.S)
     if pattern.search(existing_desc):
-        return pattern.sub(block, existing_desc).strip()
+        return pattern.sub(lambda _m: block, existing_desc).strip()
     return (existing_desc.rstrip() + "\n\n" + block).strip() if existing_desc.strip() else block
 
 
@@ -342,6 +345,7 @@ def sync_ci_event_to_multica(
     detail_jobs: list[str] = []
     failed_job_objs: list[dict[str, Any]] = []
     mr_desc = ""
+    pr_body = ""
     gl_api = gl_tok = gl_job_tok = ""
     sha_short = ""
     eff_labels: list[str] = [str(lb).strip() for lb in labels if str(lb).strip()] if labels is not None else []
@@ -366,6 +370,7 @@ def sync_ci_event_to_multica(
         if not eff_commit_msg:
             head_commit = ev.get("head_commit") if isinstance(ev.get("head_commit"), dict) else {}
             eff_commit_msg = str(src.get("GITHUB_PR_BODY") or pr_obj.get("body") or head_commit.get("message") or "")
+        pr_body = str(src.get("GITHUB_PR_BODY") or pr_obj.get("body") or "")
         if not eff_pipe_url and src.get("GITHUB_RUN_ID") and src.get("GITHUB_REPOSITORY"):
             srv = str(src.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
             eff_pipe_url = f"{srv}/{src['GITHUB_REPOSITORY']}/actions/runs/{src['GITHUB_RUN_ID']}"
@@ -466,6 +471,7 @@ def sync_ci_event_to_multica(
         auto_label = "**GitLab MR 自动镜像**（未指派云端沙盒）"
 
     url, ws_id, token = cfg.resolve_multica_auth(src)
+    pr_ctx = parse_t3_context_anchor(pr_body or mr_desc) or parse_t3_context_anchor(eff_commit_msg)
     status = compute_board_status(
         is_default_branch_merge=eff_default_merge,
         is_draft=eff_draft,
@@ -564,9 +570,21 @@ def sync_ci_event_to_multica(
             "sync_summary": sync_summary,
             **({"matched_project": matched_project} if matched_project else {}),
             **({"project_id": project_id} if project_id else {}),
+            **({"t3_context": pr_ctx} if pr_ctx else {}),
         }
     if not (url and ws_id and token):
         return {"skipped": True, "reason": "MULTICA_URL / MULTICA_WORKSPACE_ID / MULTICA_TOKEN not configured"}
+
+    if not is_gh and pr_ctx is None and item_num and gl_api and (gl_tok or gl_job_tok):
+        try:
+            full_mr = gitlab_request(
+                gl_api, gl_tok, f"projects/{pid}/merge_requests/{item_num}",
+                job_token=gl_job_tok, timeout=5,
+            )
+            if isinstance(full_mr, Mapping):
+                pr_ctx = parse_t3_context_anchor(str(full_mr.get("description") or ""))
+        except Exception:
+            pass
 
     issues = fetch_all_issues(url, token, ws_id)
     target_issue: dict[str, Any] | None = None
@@ -593,19 +611,26 @@ def sync_ci_event_to_multica(
                 "identifier": target_issue.get("identifier"),
                 "status": "done",
             }
+        card_ctx = parse_t3_context_anchor(str(target_issue.get("description") or ""))
+        merged_ctx = merge_t3_context_anchors(card_ctx, pr_ctx, branch=eff_src_br, pr=item_num)
         if mode == "comment":
             multica_request(url, token, ws_id, "POST", f"/api/issues/{target_issue['id']}/comments", {"content": sync_summary})
             need_pid = bool(project_id and not target_issue.get("project_id"))
-            if status != str(target_issue.get("status") or "") or need_pid:
+            ctx_changed = bool(merged_ctx and merged_ctx != card_ctx)
+            if status != str(target_issue.get("status") or "") or need_pid or ctx_changed:
                 put_body: dict[str, Any] = {"title": target_issue.get("title"), "status": status}
                 if need_pid:
                     put_body["project_id"] = project_id
+                if ctx_changed and merged_ctx:
+                    put_body["description"] = upsert_t3_context_anchor(str(target_issue.get("description") or ""), merged_ctx)
                 multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", put_body)
         else:
             desc = str(target_issue.get("description") or "")
             if mr_marker and mr_marker not in desc:
                 desc = f"{mr_marker}\n{desc}"
             new_desc = upsert_ci_sync_block(desc, sync_summary, start_marker=sync_start, end_marker=sync_end)
+            if merged_ctx:
+                new_desc = upsert_t3_context_anchor(new_desc, merged_ctx)
             new_title = (
                 f"{card_prefix} {eff_title}".strip()[:160]
                 if (card_prefix and str(target_issue.get("title") or "").startswith("[WIP]"))
@@ -644,6 +669,10 @@ def sync_ci_event_to_multica(
 
     header_markers = "\n".join(x for x in (mr_marker, br_marker) if x)
     desc = upsert_ci_sync_block(f"{header_markers}\n{auto_label}", sync_summary, start_marker=sync_start, end_marker=sync_end)
+    if pr_ctx:
+        merged_new = merge_t3_context_anchors(None, pr_ctx, branch=eff_src_br, pr=item_num)
+        if merged_new:
+            desc = upsert_t3_context_anchor(desc, merged_new)
     create_payload: dict[str, Any] = {"title": f"{card_prefix} {eff_title or eff_src_br}"[:160], "description": desc, "status": status}
     if project_id:
         create_payload["project_id"] = project_id
