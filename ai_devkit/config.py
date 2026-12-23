@@ -151,6 +151,31 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
                 entry["id"] = item["id"].strip() if isinstance(item["id"], str) else item["id"]
             multica_projects.append(entry)
 
+    raw_autopilots = mc.get("autopilots")
+    multica_autopilots: list[dict[str, Any]] = []
+    if raw_autopilots is not None and not isinstance(raw_autopilots, list):
+        multica_autopilots.append({"_invalid_root": raw_autopilots})
+    elif isinstance(raw_autopilots, list):
+        for item in raw_autopilots:
+            if not isinstance(item, dict):
+                multica_autopilots.append({"_invalid": item})
+                continue
+            r_title, r_agent = item.get("title"), item.get("assignee_agent")
+            r_proj, r_prompt = item.get("project"), item.get("prompt")
+            r_trigs = item.get("triggers")
+            extra_keys = sorted({str(k) for k in item} - {"title", "assignee_agent", "project", "prompt", "triggers", "enabled"})
+            ap_entry: dict[str, Any] = {
+                "title": r_title.strip() if isinstance(r_title, str) else r_title,
+                "assignee_agent": r_agent.strip() if isinstance(r_agent, str) else r_agent,
+                "project": "" if "project" not in item or r_proj is None else r_proj,
+                "prompt": "" if r_prompt is None else (r_prompt.strip() if isinstance(r_prompt, str) else r_prompt),
+                "enabled": True if item.get("enabled") is None else item.get("enabled"),
+                "triggers": [] if r_trigs is None else ([dict(t) if isinstance(t, dict) else t for t in r_trigs] if isinstance(r_trigs, list) else r_trigs),
+            }
+            if extra_keys:
+                ap_entry["_extra_keys"] = extra_keys
+            multica_autopilots.append(ap_entry)
+
     proj_name = str(proj.get("name") or root.name).strip()
     env_prefix = str(proj.get("env_prefix") or "AI_DEVKIT").strip().upper()
     forge_provider = str(fg.get("provider") or "auto").strip().lower()
@@ -268,6 +293,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         multica_kb_mirrors=_list_of_dicts(mc.get("kb_mirrors")),
         multica_agent_profiles=agent_profiles,
         multica_projects=multica_projects,
+        multica_autopilots=multica_autopilots,
         metamcp_url=str(mm.get("url") or "").strip().rstrip("/"),
         metamcp_default_namespace=str(mm.get("default_namespace") or f"{proj_name}-readonly").strip(),
         metamcp_server_name=str(mm.get("server_name") or f"{proj_name}-mcp").strip(),
