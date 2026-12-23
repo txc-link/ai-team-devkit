@@ -1,0 +1,66 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: magpie-role-mcp-config
+  namespace: multica
+data:
+  role-mcp.yaml: |
+    version: v1
+    default_policy: deny
+    heartbeat:
+      fencing_enabled: true
+      lease_ttl_seconds: 90
+    budgets:
+      max_tokens: 120000
+      max_minutes: 25
+      max_turns: 24
+    routes:
+      /mcp/reviewer:
+        default_policy: deny
+        max_tools: 15
+        allow_tools:
+          - git_read_diff
+          - git_show_file
+          - repo_search
+          - pr_get_metadata
+          - pr_list_files
+          - pr_list_checks
+          - sign_review_attestation
+          - pr_submit_review
+      /mcp/fixer:
+        default_policy: deny
+        max_tools: 15
+        allow_tools:
+          - repo_read_file
+          - repo_write_file
+          - repo_search
+          - run_unit_tests
+          - run_devkit_gates
+          - git_create_branch
+          - git_commit_push
+          - pr_create_or_update
+          - pr_comment_status
+      /mcp/planner:
+        default_policy: deny
+        max_tools: 15
+        allow_tools:
+          - repo_read_file
+          - repo_search
+          - issue_list
+          - issue_get
+          - spec_validate_dag
+          - spec_create_draft_cards
+          - kb_read_doc
+      /mcp/gc:
+        default_policy: deny
+        max_tools: 15
+        allow_tools:
+          - repo_read_file
+          - repo_write_file
+          - repo_search
+          - baseline_read
+          - run_unit_tests
+          - run_devkit_gates
+          - git_create_branch
+          - git_commit_push
+          - pr_create_draft
