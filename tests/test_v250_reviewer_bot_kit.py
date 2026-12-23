@@ -163,6 +163,13 @@ class ReviewerBotKitTests(unittest.TestCase):
         self.assertIn("pull-requests: write", rendered)
         self.assertIn("contents: read", rendered)
         self.assertNotIn("contents: write", rendered)
+        self.assertIn("ref: main", rendered)
+        self.assertIn("PYTHONSAFEPATH=1", rendered)
+        self.assertIn("python -P -m ai_devkit ci mr-review", rendered)
+        self.assertIn("python -P -m ai_devkit ci submit-bot-review", rendered)
+        self.assertIn("GITHUB_WORKSPACE", rendered)
+        self.assertIn("trusted-ai-devkit", rendered)
+        self.assertNotIn("PYTHONPATH=${PWD}", rendered)
         self.assertIn("tools/ci/_devkit_loader.py --ensure --print-path", rendered)
         self.assertIn("AI_DEVKIT_ALLOW_DEV_VERSION", rendered)
         self.assertIn("submit-bot-review", rendered)
@@ -170,6 +177,9 @@ class ReviewerBotKitTests(unittest.TestCase):
         for block in re.split(r"(?m)^\s*run:\s*", rendered)[1:]:
             snippet = block.split("\n      - ", 1)[0]
             self.assertNotIn("github.event.", snippet)
+        mq_tmpl = (REPO_ROOT / "ai_devkit" / "templates" / "github_merge_queue.yml.tmpl").read_text(encoding="utf-8")
+        mq_rendered = mq_tmpl.format(default_branch="main", github_runner="ubuntu-latest")
+        self.assertIn("fetch-depth: 0", mq_rendered)
 
 
 if __name__ == "__main__":
