@@ -256,7 +256,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--with-loader", action="store_true", help="Also scaffold tools/ci/_devkit_loader.py with CI hard-lock")
     p_init.add_argument("--l3", action="store_true", help="Alias for --profile l3-full")
     p_init.add_argument("--profile", choices=("", "l2", "l3-lite", "l3-full", "l4-multica"), default="", help="Onboarding profile tier")
-    p_init.add_argument("--stack", action="append", default=[], help="Primary language stack(s): python,typescript,go,rust,java (repeatable or comma-separated)")
+    p_init.add_argument("--stack", action="append", default=[], help="Primary language stack(s): python,node,typescript,go,rust,java (repeatable or comma-separated)")
     p_init.add_argument("--force", action="store_true")
     p_init.set_defaults(func=_cmd_init)
 
