@@ -1,0 +1,54 @@
+name: Agent Autofix
+
+on:
+  workflow_dispatch:
+    inputs:
+      task_id:
+        description: "Idempotent task identifier"
+        required: true
+      kind:
+        description: "Fix kind (fix_review or fix_conflict)"
+        required: false
+        default: "fix_review"
+      pr_number:
+        description: "Target PR number"
+        required: true
+      head_branch:
+        description: "Source branch to repair (never default branch)"
+        required: true
+      agent:
+        description: "Assigned bot identifier"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  autofix:
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    env:
+      TASK_ID: ${{{{ inputs.task_id }}}}
+      FIX_KIND: ${{{{ inputs.kind }}}}
+      PR_NUMBER: ${{{{ inputs.pr_number }}}}
+      HEAD_BRANCH: ${{{{ inputs.head_branch }}}}
+      ASSIGNED_AGENT: ${{{{ inputs.agent }}}}
+      DEFAULT_BRANCH: "{default_branch}"
+      AI_DEVKIT_AUTOFIX_CMD: ${{{{ vars.AI_DEVKIT_AUTOFIX_CMD || '' }}}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Guard branch boundary and run configured autofix CLI
+        run: |
+          set -euo pipefail
+          if [ -z "${{HEAD_BRANCH}}" ] || [ "${{HEAD_BRANCH}}" = "${{DEFAULT_BRANCH}}" ]; then
+            echo "[agent-autofix] ERROR: refusing to run on empty or default branch" >&2
+            exit 1
+          fi
+          if [ -z "${{AI_DEVKIT_AUTOFIX_CMD}}" ]; then
+            echo "[agent-autofix] SKIP: AI_DEVKIT_AUTOFIX_CMD unset"
+            exit 0
+          fi
+          bash -c "${{AI_DEVKIT_AUTOFIX_CMD}}"

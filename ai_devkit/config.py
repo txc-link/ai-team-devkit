@@ -71,6 +71,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
     gt = raw.get("gates") if isinstance(raw.get("gates"), dict) else {}
     ci_sec = raw.get("ci") if isinstance(raw.get("ci"), dict) else {}
     rv = raw.get("review") if isinstance(raw.get("review"), dict) else {}
+    orch = raw.get("orchestration") if isinstance(raw.get("orchestration"), dict) else {}
     mq_sec = raw.get("merge_queue") if isinstance(raw.get("merge_queue"), dict) else {}
 
     def _tup(val: Any, default: tuple[str, ...]) -> tuple[str, ...]:
@@ -259,6 +260,9 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         fix_marker_prefix=str(rv.get("fix_marker_prefix") or "ai-devkit-fix-review").strip(),
         review_artifact_path=str(rv.get("artifact_path") or "artifacts/mr-review.json").strip(),
         review_fix_agent=str(rv.get("fix_agent") or "").strip(),
+        review_fix_backend=str(rv.get("fix_backend") or orch.get("backend") or "auto").strip().lower(),
+        review_fix_workflow=str(rv.get("fix_workflow") or "agent-autofix.yml").strip(),
+        review_fix_webhook_url=str(rv.get("fix_webhook_url") or orch.get("webhook_url") or "").strip(),
         review_skip_paths=_tup(rv.get("skip_paths"), ()),
         review_domain_contracts=_list_of_dicts(rv.get("domain_contracts")),
         review_author_family_overrides={

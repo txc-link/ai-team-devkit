@@ -13,6 +13,7 @@ from ..config import DevKitConfig
 from ..forge.github import GitHubClient
 from ..forge.gitlab import gitlab_get_paginated, gitlab_request
 from ..multica import fetch_all_issues, find_sandbox_agent_id, multica_request
+from ..orchestration import TaskSpec, build_dispatcher
 from ..tier_policy import classify_files_tier
 from .mq_policy import verify_human_label_actor
 
@@ -604,7 +605,9 @@ def dispatch_fix_task(
             round_num=round_num, escalated_from=escalated_from,
         )
 
-    if mc_url and mc_ws and mc_tok:
+    eff_backend = str(src.get("AI_DEVKIT_FIX_BACKEND") or cfg.review_fix_backend or "auto").strip().lower()
+    wh_url = str(src.get("AI_DEVKIT_FIX_WEBHOOK_URL") or cfg.review_fix_webhook_url or "").strip()
+    if eff_backend in ("auto", "multica") and mc_url and mc_ws and mc_tok:
         issues = fetch_all_issues(mc_url, mc_tok, mc_ws)
         now = dt.datetime.now(dt.timezone.utc)
         stale_cutoff = now - dt.timedelta(minutes=max(1, int(getattr(cfg, "fixing_timeout_minutes", 30) or 30)))
@@ -666,6 +669,21 @@ def dispatch_fix_task(
             "identifier": ident, "mr_iid": str(number), "sha": sha[:8],
             "unresolved": len(unresolved), "cockpit_p1s": len(cockpit_p1s), "url": card_url,
         }
+
+    if eff_backend in ("github_workflow", "webhook") or (eff_backend == "auto" and wh_url):
+        spec = TaskSpec(
+            task_id=eff_marker, kind=f"fix_{eff_mode}", repo=eff_project_id, ref=src_br,
+            title=title, description=_mk_desc(), agent=agent_name,
+            priority="urgent" if eff_mode == "conflict" else "high",
+            metadata={"pr_number": str(number), "head_branch": src_br, "target_branch": tgt_br, "sha": sha[:12], "mode": eff_mode, "forge": eff_forge},
+        )
+        res = build_dispatcher(cfg, backend=eff_backend, env=src).submit(spec)
+        if res.ok:
+            if gh is not None:
+                _swap_github_trigger_label(gh, number, item_labels, trigger_label)
+            else:
+                _swap_gitlab_trigger_label(gl_api, gl_tok, eff_project_id, number, item_labels, trigger_label)
+        return {"ok": res.ok, "action": f"dispatched_{res.backend}" if res.ok else "dispatch_failed", "backend": res.backend, "agent": agent_name, "sha": sha[:8], "detail": res.detail, "status": res.status}
 
     if eff_forge == "github" and gh is not None:
         issue = gh.create_or_find_issue(title=title, body=_mk_desc(), labels=["agent-ready", trigger_label], dedup_marker=eff_marker)
