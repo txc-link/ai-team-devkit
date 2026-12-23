@@ -259,6 +259,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         fix_marker_prefix=str(rv.get("fix_marker_prefix") or "ai-devkit-fix-review").strip(),
         review_artifact_path=str(rv.get("artifact_path") or "artifacts/mr-review.json").strip(),
         review_fix_agent=str(rv.get("fix_agent") or "").strip(),
+        review_skip_paths=_tup(rv.get("skip_paths"), ()),
         review_domain_contracts=_list_of_dicts(rv.get("domain_contracts")),
         review_author_family_overrides={
             str(k).strip().lower(): str(v).strip().lower()

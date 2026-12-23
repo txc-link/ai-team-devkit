@@ -65,6 +65,7 @@ from .mr_review_render import (
     _file_priority,
     _should_skip_review,
     _write_review_artifact,
+    build_skip_review_fn,
     chunk_diff_by_file,
     group_changes,
     render_review_cockpit,
@@ -140,7 +141,8 @@ def run_mr_review(
     author_model = m_model.group(1) if m_model else "unknown"
     work_item = m_work.group(1) if m_work else "ADHOC"
 
-    logic, mechanical, area_counts = group_changes(numstat.splitlines())
+    skip_fn = build_skip_review_fn(cfg)
+    logic, mechanical, area_counts = group_changes(numstat.splitlines(), skip_fn=skip_fn)
     all_files = [x["path"] for x in logic + mechanical]
     tier, tier_reasons = explain_mr_tier({"labels": pr_labels, "description": pr_body}, all_files, cfg)
     api_base, api_key, reviewer_model, family_note = select_reviewer_backend(cfg, author_model, env=src)
@@ -164,6 +166,7 @@ def run_mr_review(
     status = "completed"
 
     omitted_count = 0
+    skipped_count = 0
     reused: dict[str, Any] | None = None
     if eff_forge == "github" and gh_client is not None:
         src_br = str(src.get("GITHUB_HEAD_REF") or "")
@@ -176,7 +179,7 @@ def run_mr_review(
         if mr_iid:
             overlaps = detect_active_pr_overlaps_github(
                 gh_client, mr_iid, all_files,
-                current_target_branch=tgt_br, current_source_branch=src_br, skip_fn=_should_skip_review,
+                current_target_branch=tgt_br, current_source_branch=src_br, skip_fn=skip_fn,
             )
     else:
         gl_api, gl_proj, gl_tok = cfg.resolve_gitlab_auth(src)
@@ -191,7 +194,7 @@ def run_mr_review(
                 gl_api, gl_proj, mr_iid, gl_tok, all_files,
                 current_target_branch=str(src.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME") or ""),
                 current_source_branch=str(src.get("CI_MERGE_REQUEST_SOURCE_BRANCH_NAME") or ""),
-                skip_fn=_should_skip_review,
+                skip_fn=skip_fn,
             )
 
     if reused is not None:
@@ -213,10 +216,11 @@ def run_mr_review(
             f"FAIL-CLOSED: author model ({author_model}) shares vendor family with primary reviewer ({reviewer_model}); configure AI_REVIEW_ALT_* credentials."
         ]
     elif api_base and api_key and raw_diff.strip():
-        chunk_chars, max_chunks = resolve_review_budgets(reviewer_model)
+        chunk_chars, max_chunks = resolve_review_budgets(reviewer_model, cfg=cfg, env=src)
         file_diffs = split_diff_by_file(raw_diff)
+        skipped_count = sum(1 for rel, _ in file_diffs if skip_fn(rel))
         inventory = build_stage1_risk_inventory(
-            file_diffs, priority_fn=lambda p: _file_priority(cfg, p), skip_fn=_should_skip_review
+            file_diffs, priority_fn=lambda p: _file_priority(cfg, p), skip_fn=skip_fn
         )
         preferred, cross_file_risks = triage_large_mr_files(
             api_base, api_key, reviewer_model, tier, inventory, project_name=cfg.project_name
@@ -225,7 +229,7 @@ def run_mr_review(
             file_diffs,
             chunk_limit=chunk_chars,
             max_chunks=max_chunks,
-            skip_fn=_should_skip_review,
+            skip_fn=skip_fn,
             repo_root=cfg.repo_root,
             preferred_order=preferred,
             weight_fn=lambda p: 2 if _file_priority(cfg, p) <= 1 else 1,
@@ -333,7 +337,9 @@ def run_mr_review(
                 f"`{rel}` (exceeded {max_chunks}-chunk review budget — manual spot-check recommended)"
                 for rel in omitted
             ]
-        coverage = f"{len(packed)} chunk(s), {omitted_count} omitted"
+        coverage = f"{len(packed)} chunk(s), {omitted_count} omitted" + (
+            f", {skipped_count} skipped" if skipped_count else ""
+        )
 
     total_add = sum(x["added"] for x in logic + mechanical)
     total_del = sum(x["deleted"] for x in logic + mechanical)
@@ -358,7 +364,7 @@ def run_mr_review(
         "forge": eff_forge, "tier": tier, "tier_reasons": tier_reasons, "work_item": work_item,
         "author_model": author_model, "reviewer_model": reviewer_model, "family_note": family_note,
         "commit_sha": commit_sha, "patch_id": patch_id, "p1_count": len(p1_findings),
-        "omitted_files_count": omitted_count,
+        "omitted_files_count": omitted_count, "skipped_files_count": skipped_count,
         "status": status, "coverage": coverage, "reused": reused is not None,
         "reused_from": str(reused.get("reused_from") or "") if reused else "", "overlaps": overlaps,
     }
