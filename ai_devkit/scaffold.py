@@ -103,6 +103,7 @@ def _resolve_profile_flags(profile: str, *, l3: bool, with_loader: bool) -> tupl
             "require_allowed_paths": True,
             "with_loader": True,
             "two_team_workflow": True,
+            "kb_sync_workflow": True,
         }
     if eff == "l3-full":
         return eff, {
@@ -114,6 +115,7 @@ def _resolve_profile_flags(profile: str, *, l3: bool, with_loader: bool) -> tupl
             "require_allowed_paths": False,
             "with_loader": True,
             "two_team_workflow": True,
+            "kb_sync_workflow": False,
         }
     if eff == "l3-lite":
         return eff, {
@@ -125,6 +127,7 @@ def _resolve_profile_flags(profile: str, *, l3: bool, with_loader: bool) -> tupl
             "require_allowed_paths": False,
             "with_loader": True,
             "two_team_workflow": False,
+            "kb_sync_workflow": False,
         }
     return eff or "l2", {
         "require_two_team_review": False,
@@ -135,6 +138,7 @@ def _resolve_profile_flags(profile: str, *, l3: bool, with_loader: bool) -> tupl
         "require_allowed_paths": False,
         "with_loader": bool(with_loader),
         "two_team_workflow": False,
+        "kb_sync_workflow": False,
     }
 
 
@@ -301,6 +305,7 @@ def init_repository(
     runner_tags: list[str] | None = None,
     with_ci: bool = True,
     with_loader: bool = False,
+    with_kb_sync: bool = False,
     l3: bool = False,
     profile: str = "",
     stacks: list[str] | None = None,
@@ -431,6 +436,8 @@ def init_repository(
             ]
             if pflags["two_team_workflow"]:
                 wf_specs.append(("github_two_team_review.yml.tmpl", ".github/workflows/two-team-review.yml"))
+            if with_kb_sync or pflags["kb_sync_workflow"]:
+                wf_specs.append(("github_multica_kb_sync.yml.tmpl", ".github/workflows/multica-kb-sync.yml"))
             for src_name, dst_rel in wf_specs:
                 tmpl = (TEMPLATES_DIR / src_name).read_text(encoding="utf-8")
                 rendered = tmpl.format(

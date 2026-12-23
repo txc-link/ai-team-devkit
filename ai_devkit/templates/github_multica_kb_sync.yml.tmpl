@@ -1,0 +1,71 @@
+name: Multica KB Sync & Weekly Report
+
+on:
+  push:
+    branches: ["{default_branch}"]
+    paths: ["AGENTS.md", "README.md", "docs/**", ".ai-devkit.yml"]
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      publish_report:
+        description: "Publish weekly Northstar & evolution report to Multica Docs"
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+  issues: read
+
+jobs:
+  kb-sync-and-report:
+    runs-on: ${{{{ vars.AI_DEVKIT_CI_RUNNER || '{github_runner}' }}}}
+    env:
+      GITHUB_TOKEN: ${{{{ secrets.GITHUB_TOKEN }}}}
+      MULTICA_URL: ${{{{ vars.MULTICA_URL || '' }}}}
+      MULTICA_WORKSPACE_ID: ${{{{ vars.MULTICA_WORKSPACE_ID || '' }}}}
+      MULTICA_TOKEN: ${{{{ secrets.MULTICA_TOKEN }}}}
+      MULTICA_KB_REPORT_FOLDER_ID: ${{{{ vars.MULTICA_KB_REPORT_FOLDER_ID || '' }}}}
+      LANGFUSE_OTEL_HOST: ${{{{ vars.LANGFUSE_OTEL_HOST || '' }}}}
+      LANGFUSE_PUBLIC_KEY: ${{{{ secrets.LANGFUSE_PUBLIC_KEY }}}}
+      LANGFUSE_SECRET_KEY: ${{{{ secrets.LANGFUSE_SECRET_KEY }}}}
+      AI_DEVKIT_OBSERVABILITY_URL: ${{{{ vars.AI_DEVKIT_OBSERVABILITY_URL || '' }}}}
+      AI_DEVKIT_OBSERVABILITY_TOKEN: ${{{{ secrets.AI_DEVKIT_OBSERVABILITY_TOKEN }}}}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{{{ github.event_name == 'push' && 1 || 0 }}}}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Ensure pinned ai-team-devkit (fail-closed loader)
+        env:
+          AI_DEVKIT_REPO_TOKEN: ${{{{ secrets.AI_DEVKIT_REPO_TOKEN }}}}
+          AI_DEVKIT_REPO_URL: ${{{{ vars.AI_DEVKIT_REPO_URL || '' }}}}
+          AI_DEVKIT_SHARED_CACHE_DIR: ${{{{ vars.AI_DEVKIT_SHARED_CACHE_DIR || '' }}}}
+        run: |
+          set -euo pipefail
+          case "$(printf '%s' "${{AI_DEVKIT_ALLOW_DEV_VERSION:-}}" | tr '[:upper:]' '[:lower:]')" in
+            1|true|yes|on) echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2; exit 1 ;;
+          esac
+          if [ -f tools/ci/_devkit_loader.py ]; then
+            DK_PATH="$(python tools/ci/_devkit_loader.py --ensure --print-path)"
+            echo "PYTHONPATH=${{DK_PATH}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          elif [ -f ai_devkit/__init__.py ] && [ -f pyproject.toml ] && grep -q 'name = "ai-team-devkit"' pyproject.toml; then
+            echo "PYTHONPATH=${{PWD}}${{PYTHONPATH:+:${{PYTHONPATH}}}}" >> "$GITHUB_ENV"
+          else
+            python -c "import ai_devkit"
+          fi
+      - name: One-way mirror anchor-safe docs to Multica KB
+        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        run: |
+          if [ -z "${{MULTICA_URL:-}}" ] || [ -z "${{MULTICA_WORKSPACE_ID:-}}" ] || [ -z "${{MULTICA_TOKEN:-}}" ]; then echo "[kb-sync] SKIP: Multica credentials unset"; exit 0; fi
+          python -m ai_devkit kb-sync sync-git
+      - name: Generate Northstar & evolution digest and publish to Multica
+        if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.publish_report != false)
+        run: |
+          python -m ai_devkit ci northstar --days 7 --forge github --output-md artifacts/northstar-weekly.md
+          if [ -z "${{MULTICA_URL:-}}" ] || [ -z "${{MULTICA_WORKSPACE_ID:-}}" ] || [ -z "${{MULTICA_TOKEN:-}}" ]; then echo "[kb-sync] SKIP: Multica credentials unset"; exit 0; fi
+          python -m ai_devkit kb-sync publish-report --title "Northstar Weekly Report ($(date -u +%Y-%m-%d))" --file artifacts/northstar-weekly.md --folder-id "${{MULTICA_KB_REPORT_FOLDER_ID:-}}"

@@ -4,12 +4,30 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import math
 import os
+from pathlib import Path
+import re
 import time
 from typing import Any, Mapping
+import urllib.error
+import urllib.parse
 import urllib.request
 
 DEFAULT_SERVICE_NAME = "ai-team-devkit"
+_MAX_OBS_BYTES = 262144
+_MAX_OBS_INT = 10**15
+_MAX_OBS_NUM = 1e15
+_MODEL_CLEAN_RE = re.compile(r"[^A-Za-z0-9._:/+@ -]+")
+
+
+class _SameOriginRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        a = urllib.parse.urlsplit(req.full_url)
+        b = urllib.parse.urlsplit(urllib.parse.urljoin(req.full_url, newurl))
+        if (a.scheme, a.netloc) != (b.scheme, b.netloc):
+            raise urllib.error.HTTPError(req.full_url, code, "cross-origin redirect blocked", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _get_env(keys: tuple[str, ...], env: Mapping[str, str] | None = None) -> str:
@@ -321,3 +339,120 @@ def backfill_two_team_metrics(
         "sent": sent,
         "failed": failed,
     }
+
+
+def _nonneg_float(val: Any) -> float | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return round(num, 6) if math.isfinite(num) and 0.0 <= num <= _MAX_OBS_NUM else None
+
+
+def _nonneg_int(val: Any) -> int | None:
+    if isinstance(val, bool) or val is None:
+        return None
+    if isinstance(val, int):
+        return val if 0 <= val <= _MAX_OBS_INT else None
+    if isinstance(val, float):
+        return int(val) if math.isfinite(val) and 0.0 <= val <= _MAX_OBS_NUM and val.is_integer() else None
+    s = val.strip() if isinstance(val, str) else ""
+    return int(s) if s.isascii() and s.isdigit() and len(s) <= 16 and int(s) <= _MAX_OBS_INT else None
+
+
+def _safe_model_name(raw: Any) -> str:
+    return _MODEL_CLEAN_RE.sub("_", re.sub(r"\s+", " ", str(raw or ""))).strip()[:80]
+
+
+def _empty_obs(status: str, source: str) -> dict[str, Any]:
+    return {"available": False, "status": status, "source": source, "total_cost_usd": None, "total_tokens": None, "models": [], "ci_duration_median_s": None, "ci_duration_p95_s": None, "ci_retry_rate_pct": None, "escape_rate_7d_pct": None}
+
+
+def _pick(m: Mapping[str, Any], *keys: str) -> Any: return next((m[k] for k in keys if m.get(k) is not None), None)
+def _safe_tag(raw: Any, fallback: str) -> str: return re.sub(r"[^A-Za-z0-9._:() -]+", "_", re.sub(r"\s+", " ", str(raw or ""))).strip()[:60] or fallback
+def normalize_observability_summary(raw: Any, source: str) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        return _empty_obs("invalid_payload", _safe_tag(source, "unknown"))
+    eff_src = _safe_tag(raw.get("source") or source, source)
+    if raw.get("available") is False:
+        return _empty_obs(_safe_tag(raw.get("status"), "unavailable"), eff_src)
+    agg: dict[str, dict[str, Any]] = {}
+
+    def _add(mname: Any, runs: Any = None, tokens: Any = None, cost: Any = None) -> None:
+        if not (name := _safe_model_name(mname)):
+            return
+        b = agg.setdefault(name, {"model": name, "runs": 0, "tokens": 0, "cost_usd": 0.0})
+        b["runs"] += _nonneg_int(runs) or 0
+        b["tokens"] += _nonneg_int(tokens) or 0
+        b["cost_usd"] = round(b["cost_usd"] + (_nonneg_float(cost) or 0.0), 6)
+
+    raw_models = _pick(raw, "models", "model_costs")
+    if isinstance(raw_models, list):
+        for e in raw_models:
+            if isinstance(e, Mapping):
+                _add(_pick(e, "model", "name"), _pick(e, "runs", "count"), _pick(e, "tokens", "total_tokens"), _pick(e, "cost_usd", "cost"))
+    elif isinstance(raw_models, Mapping):
+        for mname, val in raw_models.items():
+            _add(mname, _pick(val, "runs", "count"), _pick(val, "tokens", "total_tokens"), _pick(val, "cost_usd", "cost")) if isinstance(val, Mapping) else _add(mname, cost=val)
+    models = sorted(agg.values(), key=lambda x: (-x["cost_usd"], -x["tokens"], -x["runs"], x["model"]))
+    total_cost = _nonneg_float(_pick(raw, "total_cost_usd", "cost_usd"))
+    total_cost = (round(sum(m["cost_usd"] for m in models), 6) if models else None) if total_cost is None else total_cost
+    total_tok = _nonneg_int(_pick(raw, "total_tokens", "tokens"))
+    total_tok = (sum(m["tokens"] for m in models) if models else None) if total_tok is None else total_tok
+    dk = "cost_usd" if (total_cost or 0.0) > 0 else ("tokens" if (total_tok or 0) > 0 else "runs")
+    denom = float(sum(m[dk] for m in models)) if models else 0.0
+    for m in models:
+        m["share_pct"] = round((float(m[dk]) / denom) * 100.0, 1) if denom > 0 else 0.0
+    ci_sec = raw.get("ci") if isinstance(raw.get("ci"), Mapping) else {}
+    return {
+        "available": True, "status": "ok", "source": eff_src,
+        "total_cost_usd": total_cost, "total_tokens": total_tok, "models": models,
+        "ci_duration_median_s": _nonneg_float(_pick(raw, "ci_duration_median_s") if _pick(raw, "ci_duration_median_s") is not None else ci_sec.get("duration_median_s")),
+        "ci_duration_p95_s": _nonneg_float(_pick(raw, "ci_duration_p95_s") if _pick(raw, "ci_duration_p95_s") is not None else ci_sec.get("duration_p95_s")),
+        "ci_retry_rate_pct": _nonneg_float(_pick(raw, "ci_retry_rate_pct") if _pick(raw, "ci_retry_rate_pct") is not None else ci_sec.get("retry_rate_pct")),
+        "escape_rate_7d_pct": _nonneg_float(_pick(raw, "escape_rate_7d_pct", "escape_rate_pct")),
+    }
+
+
+def load_observability_summary(
+    cfg: Any = None, *, offline: bool = False, stats_json: str = "", stats_file: str = "",
+    endpoint_url: str = "", env: Mapping[str, str] | None = None, timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Load read-only observability stats from inline JSON, file, or GET endpoint (fail-open)."""
+    if inline := str(stats_json or _get_env(("AI_DEVKIT_OBSERVABILITY_JSON",), env)).strip():
+        try:
+            return normalize_observability_summary(json.loads(inline), "env_json")
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            return _empty_obs("invalid_json", "env_json")
+    if fpath := str(stats_file or _get_env(("AI_DEVKIT_OBSERVABILITY_FILE",), env)).strip():
+        p = Path(fpath)
+        if not p.is_file() or p.stat().st_size > _MAX_OBS_BYTES:
+            return _empty_obs("invalid_file", "file")
+        try:
+            return normalize_observability_summary(json.loads(p.read_text(encoding="utf-8")), "file")
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            return _empty_obs("invalid_file", "file")
+    url = str(endpoint_url or _get_env(("AI_DEVKIT_OBSERVABILITY_URL",), env)).strip()
+    if not url:
+        return _empty_obs("not_configured", "none")
+    if offline:
+        return _empty_obs("offline-skipped", "endpoint")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme not in ("http", "https") or not parts.netloc:
+        return _empty_obs("invalid_url", "endpoint")
+    headers = {"Accept": "application/json"}
+    if obs_tok := _get_env(("AI_DEVKIT_OBSERVABILITY_TOKEN",), env):
+        headers["Authorization"] = f"Bearer {obs_tok}"
+    else:
+        lf_host, lf_pk, lf_sk = resolve_langfuse_config(cfg, env)
+        if lf_host and urllib.parse.urlsplit(lf_host).netloc == parts.netloc and lf_host.startswith(f"{parts.scheme}://"):
+            headers["Authorization"] = _basic_auth_header(lf_pk, lf_sk)
+    try:
+        req = urllib.request.Request(url, method="GET", headers=headers)
+        with urllib.request.build_opener(_SameOriginRedirect()).open(req, timeout=timeout) as resp:
+            blob = resp.read(_MAX_OBS_BYTES + 1)
+        return _empty_obs("payload_too_large", "endpoint") if len(blob) > _MAX_OBS_BYTES else normalize_observability_summary(json.loads(blob.decode("utf-8")), "endpoint")
+    except Exception as exc:
+        return _empty_obs(f"unreachable ({type(exc).__name__})", "endpoint")
