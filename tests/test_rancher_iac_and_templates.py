@@ -182,7 +182,7 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
             REPO_ROOT / "deploy" / "rancher" / "multica" / "github-pr-radar.example.yaml"
         ).read_text(encoding="utf-8")
         self.assertIn('command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon"]', radar_yaml)
-        self.assertIn("multica-agent-runtime:devkit2.8.1", radar_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.8.2", radar_yaml)
         self.assertNotIn("configMap", radar_yaml)
         self.assertNotIn("radar-loop.py", radar_yaml)
         self.assertNotIn("git clone", radar_yaml)
@@ -190,22 +190,22 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         agent_df = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "Dockerfile.agent-runtime"
         ).read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.8.1", agent_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.8.2", agent_df)
         self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", agent_df)
         self.assertIn("radar-daemon --help", agent_df)
 
         arc_df = (REPO_ROOT / "deploy" / "rancher" / "arc" / "Dockerfile.arc-runner").read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.8.1", arc_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.8.2", arc_df)
 
         runner_vals = (
             REPO_ROOT / "deploy" / "rancher" / "arc" / "values-runner.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("arc-runner:2.339.1-devkit2.8.1", runner_vals)
+        self.assertIn("arc-runner:2.339.1-devkit2.8.2", runner_vals)
 
         runtime_yaml = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "multica-agent-runtime.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("multica-agent-runtime:devkit2.8.1", runtime_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.8.2", runtime_yaml)
 
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
         for needle in (
@@ -342,19 +342,19 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
     def test_v28_gitlab_rancher_templates_and_build_workflow_parity(self):
         gl_dir = REPO_ROOT / "deploy" / "rancher" / "gitlab"
         gl_df = (gl_dir / "Dockerfile.gitlab-ci").read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.8.1", gl_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.8.2", gl_df)
         self.assertIn("gitleaks version", gl_df)
         self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", gl_df)
         self.assertIn("radar-daemon --help", gl_df)
 
         gl_runner = (gl_dir / "values-gitlab-runner.example.yaml").read_text(encoding="utf-8")
-        self.assertIn("gitlab-python-devkit:2.8.1", gl_runner)
+        self.assertIn("gitlab-python-devkit:2.8.2", gl_runner)
         self.assertIn("secret: gitlab-runner-token", gl_runner)
         self.assertIn("serviceAccount:", gl_runner)
 
         gl_radar = (gl_dir / "gitlab-mr-radar.example.yaml").read_text(encoding="utf-8")
         self.assertIn('command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon", "--forge", "gitlab"]', gl_radar)
-        self.assertIn("multica-agent-runtime:devkit2.8.1", gl_radar)
+        self.assertIn("multica-agent-runtime:devkit2.8.2", gl_radar)
         self.assertIn("RADAR_GITLAB_TOKEN_FILE", gl_radar)
         self.assertIn("/tmp/radar/heartbeat", gl_radar)
 
