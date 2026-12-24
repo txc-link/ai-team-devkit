@@ -12,6 +12,14 @@ import urllib.request
 from ..config import DevKitConfig
 from ..multica import find_sandbox_agent_id, multica_request
 from .contracts import DispatchResult, TaskSpec, sign_hmac_sha256
+from .multica_properties import (
+    build_issue_properties,
+    build_workflow_handoff,
+    is_typed_properties_enabled,
+    merge_issue_properties,
+    read_issue_properties,
+    send_issue_with_property_fallback,
+)
 
 
 class OrchestrationAdapter(Protocol):
@@ -46,7 +54,20 @@ class MulticaAdapter:
             if agent_id:
                 payload["assignee_id"] = agent_id
                 payload["assignee_type"] = "agent"
-        created = multica_request(self.url, self.token, self.workspace_id, "POST", "/api/issues", payload)
+        props = (
+            build_issue_properties(
+                risk_tier=task.metadata.get("risk_tier", ""),
+                mr_iid=task.metadata.get("mr_iid") or task.metadata.get("pr_number"),
+                work_item=task.metadata.get("work_item", ""),
+                allowed_paths=task.allowed_paths,
+                ci_status=task.metadata.get("ci_status", ""),
+            )
+            if is_typed_properties_enabled()
+            else {}
+        )
+        created = send_issue_with_property_fallback(
+            multica_request, self.url, self.token, self.workspace_id, "POST", "/api/issues", payload, properties=props
+        )
         ident = str((created or {}).get("identifier") or (created or {}).get("id") or "")
         card_url = f"{self.url}/{self.workspace_slug}/issues/{ident}" if (self.workspace_slug and ident) else ""
         return DispatchResult(True, self.backend_name, "submitted", external_id=ident, status="todo", url=card_url)
@@ -55,6 +76,39 @@ class MulticaAdapter:
         issue = multica_request(self.url, self.token, self.workspace_id, "GET", f"/api/issues/{external_id}")
         status = str((issue or {}).get("status") or "")
         return DispatchResult(True, self.backend_name, "observed", external_id=external_id, status=status)
+
+    def observe_issue(self, external_id: str, *, work_item_prefix: str = "") -> dict[str, Any]:
+        """Observe issue along with Multica 0.17.3 structured properties (with Markdown fallback)."""
+        issue = multica_request(self.url, self.token, self.workspace_id, "GET", f"/api/issues/{external_id}") or {}
+        return {
+            "issue": issue,
+            "status": str(issue.get("status") or ""),
+            "properties": read_issue_properties(issue, work_item_prefix=work_item_prefix),
+        }
+
+    def transition_workflow(
+        self,
+        external_id: str,
+        target_status: str,
+        *,
+        properties: Mapping[str, Any] | None = None,
+        ci_status: str = "",
+        risk_tier: str = "",
+    ) -> DispatchResult:
+        """Apply a Multica 0.17.3 typed workflow handoff & property merge (respecting terminal `done`)."""
+        issue = multica_request(self.url, self.token, self.workspace_id, "GET", f"/api/issues/{external_id}") or {}
+        handoff = build_workflow_handoff(str(issue.get("status") or ""), target_status, ci_status=ci_status, risk_tier=risk_tier)
+        if handoff["blocked_by_terminal"]:
+            return DispatchResult(True, self.backend_name, "skipped_terminal_done", external_id=external_id, status="done")
+        merged_props = merge_issue_properties(issue, properties or {}) if is_typed_properties_enabled() else {}
+        body: dict[str, Any] = {"status": handoff["status"]}
+        if issue.get("title"):
+            body["title"] = issue["title"]
+        send_issue_with_property_fallback(
+            multica_request, self.url, self.token, self.workspace_id, "PUT", f"/api/issues/{external_id}",
+            body, properties=merged_props or None, workflow=handoff["workflow"],
+        )
+        return DispatchResult(True, self.backend_name, "transitioned", external_id=external_id, status=handoff["status"])
 
     def steer(self, external_id: str, note: str) -> DispatchResult:
         multica_request(self.url, self.token, self.workspace_id, "POST", f"/api/issues/{external_id}/comments", {"content": note})

@@ -23,6 +23,7 @@ import urllib.request
 
 from ..config import DevKitConfig
 from ..forge.gitlab import gitlab_request
+from ..gates.scope_guard import resolve_allowed_paths
 from ..multica import (
     BRANCH_MARKER_PREFIX,
     MR_MARKER_PREFIX,
@@ -34,6 +35,15 @@ from ..multica import (
     resolve_multica_project_id,
     upsert_t3_context_anchor,
 )
+from ..orchestration.multica_properties import (
+    build_issue_properties,
+    build_workflow_handoff,
+    is_typed_properties_enabled,
+    merge_issue_properties,
+    read_issue_properties,
+    send_issue_with_property_fallback,
+)
+from ..tier_policy import classify_mr_tier
 from .multica_reconcile import reconcile_multica_board_impl
 
 CI_SYNC_START = "<!-- gitlab-ci-sync:start -->"
@@ -557,6 +567,13 @@ def sync_ci_event_to_multica(
         matched_project = str(mp["name"]).strip() if mp else ""
         project_id = resolve_multica_project_id(cfg, labels=eff_labels, paths=eff_paths, projects=() if dry_run else None, env=src)
 
+    eff_tier = classify_mr_tier({"labels": eff_labels, "description": pr_body or mr_desc}, eff_paths, cfg) if (eff_labels or eff_paths or pr_body or mr_desc) else ""
+    allowed_pats, _ = resolve_allowed_paths(cfg.repo_root, pr_body or mr_desc)
+    typed_props = build_issue_properties(
+        risk_tier=eff_tier, mr_iid=item_num, work_item=work_item or "", allowed_paths=allowed_pats, ci_status=eff_status
+    )
+    emit_typed_props = is_typed_properties_enabled(src)
+
     if dry_run:
         return {
             "dry_run": True,
@@ -568,6 +585,7 @@ def sync_ci_event_to_multica(
             "target_status": status,
             "mr_marker": mr_marker,
             "sync_summary": sync_summary,
+            **({"properties": typed_props} if typed_props else {}),
             **({"matched_project": matched_project} if matched_project else {}),
             **({"project_id": project_id} if project_id else {}),
             **({"t3_context": pr_ctx} if pr_ctx else {}),
@@ -590,6 +608,10 @@ def sync_ci_event_to_multica(
     target_issue: dict[str, Any] | None = None
     if work_item:
         target_issue = next((it for it in issues if str(it.get("identifier") or "").upper() == work_item), None)
+        if target_issue is None:
+            target_issue = next((it for it in issues if str(read_issue_properties(it, work_item_prefix=cfg.work_item_prefix).get("work_item") or "").upper() == work_item), None)
+    if target_issue is None and item_num is not None:
+        target_issue = next((it for it in issues if read_issue_properties(it).get("mr_iid") == item_num and not FIX_CARD_MARKER_RE.search(str(it.get("description") or ""))), None)
     if target_issue is None and mr_marker:
         target_issue = next((it for it in issues if mr_marker in str(it.get("description") or "")), None)
     if target_issue is None and not is_gh and item_num is not None:
@@ -603,7 +625,8 @@ def sync_ci_event_to_multica(
 
     cascaded: list[str] = []
     if target_issue is not None:
-        if str(target_issue.get("status") or "").lower() == "done" and status != "done":
+        handoff = build_workflow_handoff(str(target_issue.get("status") or ""), status, ci_status=eff_status, risk_tier=eff_tier)
+        if handoff["blocked_by_terminal"]:
             return {
                 "ok": True,
                 "forge": eff_forge,
@@ -611,19 +634,23 @@ def sync_ci_event_to_multica(
                 "identifier": target_issue.get("identifier"),
                 "status": "done",
             }
+        merged_props = merge_issue_properties(target_issue, typed_props) if (emit_typed_props and typed_props) else None
         card_ctx = parse_t3_context_anchor(str(target_issue.get("description") or ""))
         merged_ctx = merge_t3_context_anchors(card_ctx, pr_ctx, branch=eff_src_br, pr=item_num)
         if mode == "comment":
             multica_request(url, token, ws_id, "POST", f"/api/issues/{target_issue['id']}/comments", {"content": sync_summary})
             need_pid = bool(project_id and not target_issue.get("project_id"))
             ctx_changed = bool(merged_ctx and merged_ctx != card_ctx)
-            if status != str(target_issue.get("status") or "") or need_pid or ctx_changed:
-                put_body: dict[str, Any] = {"title": target_issue.get("title"), "status": status}
+            if status != str(target_issue.get("status") or "") or need_pid or ctx_changed or merged_props:
+                put_body: dict[str, Any] = {"title": target_issue.get("title"), "status": handoff["status"]}
                 if need_pid:
                     put_body["project_id"] = project_id
                 if ctx_changed and merged_ctx:
                     put_body["description"] = upsert_t3_context_anchor(str(target_issue.get("description") or ""), merged_ctx)
-                multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", put_body)
+                send_issue_with_property_fallback(
+                    multica_request, url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}",
+                    put_body, properties=merged_props, workflow=handoff["workflow"] if emit_typed_props else None,
+                )
         else:
             desc = str(target_issue.get("description") or "")
             if mr_marker and mr_marker not in desc:
@@ -636,10 +663,13 @@ def sync_ci_event_to_multica(
                 if (card_prefix and str(target_issue.get("title") or "").startswith("[WIP]"))
                 else target_issue.get("title")
             )
-            payload = {"title": new_title, "description": new_desc, "status": status}
+            payload = {"title": new_title, "description": new_desc, "status": handoff["status"]}
             if project_id and not target_issue.get("project_id"):
                 payload["project_id"] = project_id
-            multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", payload)
+            send_issue_with_property_fallback(
+                multica_request, url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}",
+                payload, properties=merged_props, workflow=handoff["workflow"] if emit_typed_props else None,
+            )
         if status in ("done", "cancelled") and item_num is not None:
             cascaded = _cascade_fix_subcards(
                 url, token, ws_id, issues,
@@ -676,7 +706,10 @@ def sync_ci_event_to_multica(
     create_payload: dict[str, Any] = {"title": f"{card_prefix} {eff_title or eff_src_br}"[:160], "description": desc, "status": status}
     if project_id:
         create_payload["project_id"] = project_id
-    created = multica_request(url, token, ws_id, "POST", "/api/issues", create_payload)
+    created = send_issue_with_property_fallback(
+        multica_request, url, token, ws_id, "POST", "/api/issues", create_payload,
+        properties=typed_props if (emit_typed_props and typed_props) else None,
+    )
     return {"ok": True, "forge": eff_forge, "action": "created", "identifier": created.get("identifier"), "status": status}
 
 
