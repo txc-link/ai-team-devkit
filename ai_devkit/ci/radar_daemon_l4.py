@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-import base64, dataclasses, datetime as dt, json, math, os, re, subprocess, tempfile, time
+import base64, dataclasses, datetime as dt, json, math, os, re, subprocess, tempfile, time, urllib.parse
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
@@ -16,7 +16,7 @@ from ..orchestration.policy import BotEntry, resolve_families
 from ..orchestration.review_loop import PrReviewContext, dispatch_review_loop_step, plan_review_action
 from ..orchestration.self_heal import MainRedFailure, triage_main_red
 from ..tier_policy import classify_files_tier
-from .mq_safety import create_revert_pr_github
+from .mq_safety import create_revert_pr, create_revert_pr_github
 
 _MAX_STATE_KEYS = 200
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
@@ -108,8 +108,13 @@ def _resolve_default_branch_sha(cfg: DevKitConfig, client: Any, raw_sha: str) ->
         if proc.returncode == 0 and _SHA_RE.match(proc.stdout.strip()): return proc.stdout.strip()
     if hasattr(client, "req") and getattr(client, "repo", ""):
         try:
-            data = client.req("GET", f"repos/{client.repo}/commits/{cfg.default_branch}")
-            if isinstance(data, Mapping) and _SHA_RE.match(str(data.get("sha") or "")): return str(data["sha"]).strip()
+            if getattr(client, "forge", "") == "gitlab" and hasattr(client, "_p"):
+                data = client.req("GET", client._p(f"repository/commits/{urllib.parse.quote(cfg.default_branch, safe='')}"))
+                cid = str((data or {}).get("id") or "") if isinstance(data, Mapping) else ""
+                if _SHA_RE.match(cid): return cid.strip()
+            else:
+                data = client.req("GET", f"repos/{client.repo}/commits/{cfg.default_branch}")
+                if isinstance(data, Mapping) and _SHA_RE.match(str(data.get("sha") or "")): return str(data["sha"]).strip()
         except Exception: pass
     return ""
 
@@ -215,13 +220,24 @@ def run_self_heal_tick(
     if seen.get("idempotency_key") == idemp_key: return {"main_red": True, "action": "dedup", "triage": triage.action, "idempotency_key": idemp_key}
     if daemon_cfg.dry_run: return {"main_red": True, "dry_run": True, "triage": dataclasses.asdict(triage), "idempotency_key": idemp_key}
     if triage.action == "open_draft_revert":
+        is_gitlab = getattr(client, "forge", "github") == "gitlab"
         raw_tok = getattr(client, "token", "")
-        tok = raw_tok.strip() if isinstance(raw_tok, str) and raw_tok.strip() else str((base_env or {}).get("GITHUB_TOKEN") or (base_env or {}).get("GH_TOKEN") or "").strip()
-        git_env = {k: v for k, v in (base_env if base_env is not None else os.environ).items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")} | {"GIT_TERMINAL_PROMPT": "0"}
-        if tok:
-            srv, b64 = str(getattr(daemon_cfg, "github_server_url", "") or "https://github.com").rstrip("/"), base64.b64encode(f"x-access-token:{tok}".encode("ascii")).decode("ascii")
-            git_env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{srv}/.extraheader", "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {b64}"})
-        rev = create_revert_pr_github(cfg, client, merge_commit_sha=commit_sha, original_pr_number=orig_pr, reason=red_detail, draft=True, add_revert_label=True, dry_run=False, git_env=git_env)
+        if is_gitlab:
+            tok = raw_tok.strip() if isinstance(raw_tok, str) and raw_tok.strip() else str((base_env or {}).get("AI_DEVKIT_GITLAB_TOKEN") or (base_env or {}).get("GITLAB_TOKEN") or "").strip()
+            git_env = {k: v for k, v in (base_env if base_env is not None else os.environ).items() if k not in ("GITLAB_TOKEN", "AI_DEVKIT_GITLAB_TOKEN", "CI_JOB_TOKEN")} | {"GIT_TERMINAL_PROMPT": "0"}
+            api_base = str(getattr(daemon_cfg, "gitlab_api_url", "") or getattr(client, "api_url", "") or "").rstrip("/")
+            srv = str(getattr(daemon_cfg, "gitlab_server_url", "") or re.sub(r"/api/v4/?$", "", api_base)).rstrip("/")
+            if tok and srv:
+                b64 = base64.b64encode(f"oauth2:{tok}".encode("ascii")).decode("ascii")
+                git_env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{srv}/.extraheader", "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {b64}"})
+        else:
+            tok = raw_tok.strip() if isinstance(raw_tok, str) and raw_tok.strip() else str((base_env or {}).get("GITHUB_TOKEN") or (base_env or {}).get("GH_TOKEN") or "").strip()
+            git_env = {k: v for k, v in (base_env if base_env is not None else os.environ).items() if k not in ("GH_TOKEN", "GITHUB_TOKEN")} | {"GIT_TERMINAL_PROMPT": "0"}
+            if tok:
+                srv, b64 = str(getattr(daemon_cfg, "github_server_url", "") or "https://github.com").rstrip("/"), base64.b64encode(f"x-access-token:{tok}".encode("ascii")).decode("ascii")
+                git_env.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"http.{srv}/.extraheader", "GIT_CONFIG_VALUE_0": f"AUTHORIZATION: basic {b64}"})
+        rev_fn = create_revert_pr if is_gitlab else create_revert_pr_github
+        rev = rev_fn(cfg, client, merge_commit_sha=commit_sha, original_pr_number=orig_pr, reason=red_detail, draft=True, add_revert_label=True, dry_run=False, git_env=git_env)
         if rev.get("ok"): seen_map[commit_sha] = {"idempotency_key": idemp_key, "rerun_count": rerun_cnt, "hotfix_round": hotfix_rnd, "action": triage.action, "updated_at": ts}
         return {"main_red": True, "ok": bool(rev.get("ok")), "triage": triage.action, "idempotency_key": idemp_key, "revert_pr": rev}
     if triage.action == "escalate_human":

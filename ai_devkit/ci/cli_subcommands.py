@@ -20,6 +20,7 @@ from . import (
     failure_diagnoser,
     frontend_smoke_qa,
     github_merge_queue,
+    gitlab_radar_daemon,
     health_radar,
     merge_queue,
     mr_review,
@@ -398,7 +399,30 @@ def register_ci_subcommands(
         return 0
 
     def _cmd_radar_daemon(args: argparse.Namespace) -> int:
+        eff_forge = (args.forge or os.environ.get("AI_DEVKIT_RADAR_FORGE") or os.environ.get("RADAR_FORGE") or "github").strip().lower()
         try:
+            if eff_forge == "gitlab":
+                gcfg = gitlab_radar_daemon.load_gitlab_daemon_config(
+                    repos=args.repos if args.repos != "" else None,
+                    api_url=args.api_url or None,
+                    work_dir=args.work_dir or None,
+                    poll_seconds=args.poll_seconds,
+                    reconcile_seconds=args.reconcile_seconds,
+                    default_branch=args.default_branch or None,
+                    gitlab_token_file=args.gitlab_token_file or None,
+                    multica_token_file=args.multica_token_file or None,
+                    dispatch_fixes=not args.no_dispatch_fixes,
+                    reconcile_board=not args.no_reconcile,
+                    run_merge_queue=not args.radar_only,
+                    auto_tier1=True if args.auto_tier1 else None,
+                    auto_tier2_two_team=True if args.auto_tier2_two_team else None,
+                    dry_run=args.dry_run,
+                )
+                if not gcfg.repos:
+                    print("[radar-daemon] ERROR: RADAR_REPOS or --repos is required", file=sys.stderr)
+                    return 2
+                gitlab_radar_daemon.run_gitlab_daemon(gcfg, once=args.once, emit_json=args.json)
+                return 0
             dcfg = radar_daemon.load_daemon_config(
                 repos=args.repos if args.repos != "" else None,
                 work_dir=args.work_dir or None,
@@ -635,8 +659,11 @@ def register_ci_subcommands(
     cns.add_argument("--post-issue", "--publish-github-issue", dest="post_issue", action="store_true")
     cns.set_defaults(func=_cmd_northstar)
 
-    crd = csub.add_parser("radar-daemon", help="Run persistent multi-repo GitHub PR Radar & Multica reconciler")
-    crd.add_argument("--repos", default="", help="Comma-separated owner/repo slugs (env: RADAR_REPOS)")
+    crd = csub.add_parser("radar-daemon", help="Run persistent multi-repo GitHub/GitLab PR/MR Radar & Multica reconciler")
+    crd.add_argument("--forge", choices=("", "github", "gitlab"), default="", help="Forge backend (env: AI_DEVKIT_RADAR_FORGE; default: github)")
+    crd.add_argument("--api-url", default="", help="GitLab API v4 base URL (env: AI_DEVKIT_GITLAB_API_URL)")
+    crd.add_argument("--gitlab-token-file", default="", help="GitLab token file path (env: RADAR_GITLAB_TOKEN_FILE)")
+    crd.add_argument("--repos", default="", help="Comma-separated owner/repo slugs or GitLab project IDs (env: RADAR_REPOS)")
     crd.add_argument("--work-dir", default="", help="Scratch clone & heartbeat dir (env: RADAR_WORK_DIR)")
     crd.add_argument("--poll-seconds", type=int, default=None, help="Polling interval >=15s (env: RADAR_POLL_SECONDS)")
     crd.add_argument("--reconcile-seconds", type=int, default=None, help="Board reconcile interval >=60s (env: RADAR_RECONCILE_SECONDS)")
@@ -647,6 +674,9 @@ def register_ci_subcommands(
     crd.add_argument("--no-local-fix-dispatch", action="store_true", help="Disable repo-local review_fix_dispatch.py hook")
     crd.add_argument("--no-dispatch-fixes", action="store_true", help="Disable automatic fix card dispatching")
     crd.add_argument("--no-reconcile", action="store_true", help="Disable Multica board reconciliation")
+    crd.add_argument("--radar-only", action="store_true", help="GitLab: run health radar without merging queued MRs")
+    crd.add_argument("--auto-tier1", action="store_true", help="GitLab: auto-merge eligible Tier-1 MRs")
+    crd.add_argument("--auto-tier2-two-team", action="store_true", help="GitLab: auto-merge Tier-2 MRs with verified SoD")
     crd.add_argument("--once", action="store_true", help="Run a single polling cycle and exit")
     crd.add_argument("--dry-run", action="store_true")
     crd.add_argument("--json", action="store_true")
