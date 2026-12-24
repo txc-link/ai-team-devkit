@@ -117,7 +117,7 @@ def _run_git(cwd: str, *args: str, env: Mapping[str, str] | None = None) -> subp
     return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=True, env=dict(env) if env is not None else None)
 
 
-def create_revert_pr_github(
+def create_revert_pr(
     cfg: DevKitConfig,
     client: Any,
     *,
@@ -129,15 +129,17 @@ def create_revert_pr_github(
     dry_run: bool = True,
     git_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Create a human-reviewed Draft revert PR for a merge commit that broke default branch CI."""
+    """Create a human-reviewed Draft revert PR/MR for a merge commit that broke default branch CI."""
     sha = str(merge_commit_sha or "").strip()
     if not _SHA_RE.match(sha):
         return {"ok": False, "error": "invalid merge_commit_sha"}
     sha8 = sha[:8].lower()
     branch = f"ai/revert-{sha8}"
-    title = f"revert: rollback {sha8} (PR #{original_pr_number})" if original_pr_number else f"revert: rollback {sha8}"
+    is_gitlab = getattr(client, "forge", "github") == "gitlab"
+    ref_tag = f"MR !{original_pr_number}" if is_gitlab else f"PR #{original_pr_number}"
+    title = f"revert: rollback {sha8} ({ref_tag})" if original_pr_number else f"revert: rollback {sha8}"
     body_lines = [
-        f"Automated rollback PR opened because `{cfg.default_branch}` CI turned red.",
+        f"Automated rollback {'MR' if is_gitlab else 'PR'} opened because `{cfg.default_branch}` CI turned red.",
         "",
         f"- **Target Commit**: `{sha}`",
         f"- **Reason**: {reason or 'default branch CI failure'}",
@@ -194,7 +196,7 @@ def create_revert_pr_github(
             client.set_pr_labels(pr_num, add="revert")
         except Exception:
             pass
-    return {
+    out = {
         "ok": True,
         "action": pr.get("action", "created"),
         "branch": branch,
@@ -205,6 +207,12 @@ def create_revert_pr_github(
         "pr_number": pr_num,
         "web_url": pr.get("web_url", ""),
     }
+    if is_gitlab:
+        out["mr_iid"] = pr_num
+    return out
+
+
+create_revert_pr_github = create_revert_pr
 
 
 def fetch_gitlab_mr_artifact_patch_id(
