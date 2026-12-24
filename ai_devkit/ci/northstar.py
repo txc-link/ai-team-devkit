@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import re
 import statistics
 from typing import Any, Mapping
@@ -18,7 +19,7 @@ from ..gates.two_team_sod import (
     clean_meta_value,
     is_placeholder,
 )
-from ..telemetry import backfill_review_scores, backfill_two_team_metrics
+from ..telemetry import backfill_review_scores, backfill_two_team_metrics, load_observability_summary, normalize_observability_summary, _safe_tag
 from .entropy_gc import count_baseline_items, summarize_debt_inventory
 from .northstar_escape import (
     compute_auto_merge_escape_metrics,
@@ -134,10 +135,60 @@ def _compute_wait_hours(items: list[dict[str, Any]], now: dt.datetime) -> float:
     return round(statistics.median(waits), 2) if waits else 0.0
 
 
-def count_ledger_incidents(cfg: DevKitConfig, *, days: int = 7) -> dict[str, int]:
+def _compute_ci_run_trends(
+    items: list[dict[str, Any]],
+    *,
+    sha_key: str,
+    start_keys: tuple[str, ...] = ("run_started_at", "created_at"),
+    end_keys: tuple[str, ...] = ("updated_at", "finished_at"),
+    duration_key: str = "duration",
+) -> dict[str, Any]:
+    """Compute CI duration median/P95 (seconds) and SHA retry rate from workflow/pipeline runs."""
+    durs: list[float] = []
+    sha_runs: dict[str, int] = {}
+    sha_retried: set[str] = set()
+    for it in items:
+        if not isinstance(it, Mapping):
+            continue
+        raw_dur = it.get(duration_key)
+        dur_f: float | None = None
+        if isinstance(raw_dur, (int, float)) and not isinstance(raw_dur, bool):
+            try:
+                dur_f = float(raw_dur) if math.isfinite(float(raw_dur)) and 0.0 <= float(raw_dur) <= 1e15 else None
+            except OverflowError:
+                dur_f = None
+        if dur_f is not None:
+            durs.append(dur_f)
+        else:
+            t0 = next((p for k in start_keys if (p := _parse_iso(it.get(k))) is not None), None)
+            t1 = next((p for k in end_keys if (p := _parse_iso(it.get(k))) is not None), None)
+            if t0 is not None and t1 is not None and t1 >= t0:
+                durs.append((t1 - t0).total_seconds())
+        sha = str(it.get(sha_key) or "").strip()
+        if sha:
+            sha_runs[sha] = sha_runs.get(sha, 0) + 1
+            att = it.get("run_attempt")
+            if isinstance(att, int) and not isinstance(att, bool) and att > 1:
+                sha_retried.add(sha)
+    s_durs = sorted(durs)
+    unique_shas = len(sha_runs)
+    retried_shas = len(sha_retried | {s for s, c in sha_runs.items() if c > 1})
+    retry_runs = sum(max(0, c - 1) for c in sha_runs.values())
+    return {
+        "duration_median_s": round(statistics.median(s_durs), 1) if s_durs else None,
+        "duration_p95_s": round(s_durs[max(0, math.ceil(0.95 * len(s_durs)) - 1)], 1) if s_durs else None,
+        "unique_shas": unique_shas,
+        "retried_shas": retried_shas,
+        "retry_runs": retry_runs,
+        "retry_rate_pct": round((retried_shas / unique_shas) * 100.0, 1) if unique_shas else None,
+    }
+
+
+def count_ledger_incidents(cfg: DevKitConfig, *, days: int = 7) -> dict[str, Any]:
     ledger = cfg.repo_root / cfg.ledger_path
     total = 0
     recent = 0
+    recent_rules: list[str] = []
     cutoff = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)
     if ledger.is_file():
         for raw in ledger.read_text(encoding="utf-8").splitlines():
@@ -151,7 +202,11 @@ def count_ledger_incidents(cfg: DevKitConfig, *, days: int = 7) -> dict[str, int
             ts = _parse_iso(str(entry.get("date") or entry.get("created_at") or ""))
             if ts is not None and ts >= cutoff:
                 recent += 1
-    return {"total_entries": total, "recent_entries": recent}
+                summary = re.sub(r"\s+", " ", str(entry.get("summary") or entry.get("defect_class") or "")).strip().lstrip("#-*` ")
+                eid = re.sub(r"\s+", " ", str(entry.get("id") or "EVO")).strip()
+                if summary:
+                    recent_rules.append(f"{eid}: {summary[:80]}")
+    return {"total_entries": total, "recent_entries": recent, "recent_rules": recent_rules[-5:]}
 
 
 def _parse_body_two_team(text: str) -> tuple[str, str]:
@@ -357,6 +412,7 @@ def build_weekly_digest(
     sync_telemetry: bool = True,
     two_team_records: list[dict[str, Any]] | None = None,
     merged_items: list[dict[str, Any]] | None = None,
+    observability: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     eff_forge = cfg.detect_forge(explicit="" if forge == "auto" else forge, env=env)
     now = dt.datetime.now(dt.timezone.utc)
@@ -377,6 +433,7 @@ def build_weekly_digest(
     }
     collected_two_team: list[dict[str, Any]] = []
     collected_merged: list[dict[str, Any]] = []
+    ci_trends: dict[str, Any] = _compute_ci_run_trends([], sha_key="sha")
     telemetry_repo = repo_slug or cfg.github_repo or cfg.project_name
 
     if not offline and eff_forge == "github":
@@ -409,6 +466,7 @@ def build_weekly_digest(
                     sha_key="head_sha",
                     status_fn=lambda r: str(r.get("conclusion") or "").lower() == "success",
                 )
+                ci_trends = _compute_ci_run_trends(recent_runs, sha_key="head_sha")
                 kpi3 = collect_ai_review_feedback_github(gh, recent_merged or recent_prs)
                 if two_team_records is None:
                     collected_two_team = collect_two_team_records_github(
@@ -447,6 +505,7 @@ def build_weekly_digest(
                     sha_key="sha",
                     status_fn=lambda p: str(p.get("status") or "").lower() == "success",
                 )
+                ci_trends = _compute_ci_run_trends(recent_pipes, sha_key="sha")
                 kpi3 = collect_ai_review_feedback(lambda path: _gitlab_get(eff_api, tok, path), eff_proj, recent_merged or recent_mrs)
                 if two_team_records is None:
                     collected_two_team = collect_two_team_records_gitlab(
@@ -462,6 +521,13 @@ def build_weekly_digest(
     debt = summarize_debt_inventory(cfg)
     baselines = _baseline_snapshot(cfg)
     incidents = count_ledger_incidents(cfg, days=days)
+    obs = normalize_observability_summary(observability, "injected") if observability is not None else load_observability_summary(cfg, offline=offline, env=env)
+    ci_trends = {
+        **ci_trends,
+        "duration_median_s": ci_trends["duration_median_s"] if ci_trends["duration_median_s"] is not None else obs.get("ci_duration_median_s"),
+        "duration_p95_s": ci_trends["duration_p95_s"] if ci_trends["duration_p95_s"] is not None else obs.get("ci_duration_p95_s"),
+        "retry_rate_pct": ci_trends["retry_rate_pct"] if ci_trends["retry_rate_pct"] is not None else obs.get("ci_retry_rate_pct"),
+    }
     eff_two_team_records = two_team_records if two_team_records is not None else collected_two_team
     two_team_metrics = compute_two_team_metrics(
         eff_two_team_records,
@@ -527,12 +593,20 @@ def build_weekly_digest(
             "queue_lead_time_median_hours": auto_merge_escape["queue_lead_time_median_hours"],
             "auto_merge_downgrade_recommended": auto_merge_escape["downgrade_recommended"],
             "median_review_wait_hours": median_wait_h,
+            "ci_duration_median_s": ci_trends["duration_median_s"],
+            "ci_duration_p95_s": ci_trends["duration_p95_s"],
+            "ci_retry_rate_pct": ci_trends["retry_rate_pct"],
+            "observability_total_cost_usd": obs.get("total_cost_usd"),
+            "observability_total_tokens": obs.get("total_tokens"),
             "escaped_incidents_recent": incidents["recent_entries"],
             "evolution_ledger_total": incidents["total_entries"],
             "remaining_debt_classes": len(debt),
             "baselines": baselines,
         },
         "baselines": baselines,
+        "ci_trends": ci_trends,
+        "observability": obs,
+        "recent_evolution_rules": incidents["recent_rules"],
         "review_feedback": kpi3,
         "two_team_metrics": two_team_metrics,
         "auto_merge_escape": auto_merge_escape,
@@ -590,18 +664,25 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
         "",
     ]
     if digest.get("forge_status") or digest.get("langfuse_status"):
+        obs = digest.get("observability") if isinstance(digest.get("observability"), Mapping) else {}
+        obs_part = f" | **Observability**：`{_safe_tag(obs.get('status'), 'not_configured')}`" if obs else ""
         lines.extend(
             [
-                f"- **Forge 采集（`{digest.get('forge', 'auto')}`）**：`{digest.get('forge_status', 'n/a')}` | **Langfuse**：`{digest.get('langfuse_status', 'n/a')}`",
+                f"- **Forge 采集（`{digest.get('forge', 'auto')}`）**：`{digest.get('forge_status', 'n/a')}` | **Langfuse**：`{digest.get('langfuse_status', 'n/a')}`{obs_part}",
                 "",
             ]
         )
+    d_med, d_p95, retry_pct = k.get("ci_duration_median_s"), k.get("ci_duration_p95_s"), k.get("ci_retry_rate_pct")
+    dur_cell = f"**{d_med:.1f} s / {d_p95:.1f} s**" if isinstance(d_med, (int, float)) and isinstance(d_p95, (int, float)) else (f"**{d_med:.1f} s / N/A**" if isinstance(d_med, (int, float)) else "N/A")
+    retry_cell = f"**{retry_pct:.1f}%**" if isinstance(retry_pct, (int, float)) else "N/A"
     lines.extend(
         [
             "| 北极星指标 | 数值 |",
             "| :--- | :--- |",
             f"| 已合并 PR/MR 数 | {mr_cell} |",
             f"| CI 流水线一次通过率 | **{rate}** ({k.get('ci_pipeline_total', 0)} 次) / 首跑率 **{fp_rate}** (n={fp_samples}) |",
+            f"| CI 耗时中位 / P95 | {dur_cell} |",
+            f"| CI 重试率 | {retry_cell} |",
             f"| AI 评审有效采纳率（KPI #3） | **{adopt}** |",
             f"| AI 评审误报率 FPR（Tricorder <=15%） | **{fpr}**{fpr_badge} (TP={k.get('ai_review_tp', 0)} / FP={k.get('ai_review_fp', 0)} / Pending={k.get('ai_review_pending', 0)}) |",
             f"| Review 排队中位耗时（KPI #4） | {wait_cell} |",
@@ -626,6 +707,24 @@ def render_weekly_markdown(digest: dict[str, Any]) -> str:
         lines += ["", "## 历史棘轮基线水位"]
         for bname, bval in sorted(baselines.items()):
             lines.append(f"- `{bname}`: **{bval}**")
+    obs = digest.get("observability") if isinstance(digest.get("observability"), Mapping) else {}
+    if obs.get("available"):
+        tc, tt_tok = obs.get("total_cost_usd"), obs.get("total_tokens")
+        tc_s = f"${tc:.4f}" if isinstance(tc, (int, float)) else "N/A"
+        tt_s = f"{int(tt_tok)}" if isinstance(tt_tok, (int, float)) else "N/A"
+        lines += ["", "## 可观测摘要与模型成本分布", f"- **总成本**：`{tc_s}` | **总 Tokens**：`{tt_s}` | **来源**：`{_safe_tag(obs.get('source'), 'n/a')}`"]
+        if isinstance(obs.get("escape_rate_7d_pct"), (int, float)):
+            lines.append(f"- **7 日自动合入逃逸率（观测）**：**{obs['escape_rate_7d_pct']:.1f}%**")
+        models = [m for m in (obs.get("models") if isinstance(obs.get("models"), list) else ()) if isinstance(m, Mapping)]
+        if models:
+            lines += ["", "| 模型 | 调用次数 | Tokens | 成本 (USD) | 占比 |", "| :--- | :--- | :--- | :--- | :--- |"]
+            for m in models:
+                m_safe = re.sub(r"[^A-Za-z0-9._:/+@ -]+", "_", re.sub(r"\s+", " ", str(m.get("model") or ""))).strip()[:80]
+                lines.append(f"| `{m_safe}` | {m.get('runs', 0)} | {m.get('tokens', 0)} | ${float(m.get('cost_usd') or 0.0):.4f} | {float(m.get('share_pct') or 0.0):.1f}% |")
+    rules = digest.get("recent_evolution_rules") or []
+    if rules:
+        ws_re = re.compile(r"\s+")
+        lines += ["", "## 近期演进账本摘要", *["- " + ws_re.sub(" ", str(r)).strip() for r in rules]]
     debt = digest.get("debt_inventory") or []
     if debt:
         lines += ["", "## 下周 Entropy GC 推荐单债务目标"]

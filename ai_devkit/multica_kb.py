@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 from typing import Any, Mapping
 import urllib.error
+import urllib.parse
 
 from .config import DevKitConfig
 from .multica import multica_request
@@ -15,6 +16,12 @@ MIRROR_MARKER_PREFIX = "ai-devkit-kb-mirror"
 def mirror_marker(project_slug: str, rel_path: str) -> str:
     digest = hashlib.sha1(f"{project_slug}:{rel_path}".encode("utf-8")).hexdigest()[:12]
     return f"<!-- {MIRROR_MARKER_PREFIX}:{digest}:{rel_path} -->"
+
+
+def is_mirror_document(content: str, *, marker: str = "") -> bool:
+    """Return True only when content carries the exact mirror anchor (or any mirror prefix)."""
+    text = str(content or "")
+    return (marker in text) if marker else (f"<!-- {MIRROR_MARKER_PREFIX}:" in text)
 
 
 def _expand_mirror_paths(repo_root: Path, patterns: list[str]) -> list[Path]:
@@ -110,16 +117,17 @@ def _patch_doc_with_retry(
     }
     if folder_id:
         body["folder_id"] = folder_id
+    qdoc = urllib.parse.quote(doc_id, safe="")
     try:
-        res = multica_request(base_url, token, ws_id, "PATCH", f"/api/docs/{doc_id}", body)
+        res = multica_request(base_url, token, ws_id, "PATCH", f"/api/docs/{qdoc}", body)
         return res if isinstance(res, dict) else {}
     except urllib.error.HTTPError as exc:
         if exc.code != 409:
             raise
-        refreshed = multica_request(base_url, token, ws_id, "GET", f"/api/docs/{doc_id}")
+        refreshed = multica_request(base_url, token, ws_id, "GET", f"/api/docs/{qdoc}")
         rev = int((refreshed or {}).get("revision") or base_revision) if isinstance(refreshed, dict) else base_revision
         body["base_revision"] = rev
-        res = multica_request(base_url, token, ws_id, "PATCH", f"/api/docs/{doc_id}", body)
+        res = multica_request(base_url, token, ws_id, "PATCH", f"/api/docs/{qdoc}", body)
         return res if isinstance(res, dict) else {}
 
 
@@ -165,6 +173,7 @@ def sync_git_docs_to_multica(
                 synced.append({"path": rel, "folder_id": folder_id, "action": "would_sync"})
                 continue
             hit: dict[str, Any] | None = None
+            title_collision = False
             ordered = sorted(folder_docs, key=lambda d: (0 if d.get("title") == title else 1))
             for meta in ordered:
                 did = str(meta.get("id") or "")
@@ -175,12 +184,16 @@ def sync_git_docs_to_multica(
                 elif did in doc_cache:
                     full = doc_cache[did]
                 else:
-                    raw = multica_request(url, tok, ws_id, "GET", f"/api/docs/{did}")
+                    qdid = urllib.parse.quote(did, safe="")
+                    raw = multica_request(url, tok, ws_id, "GET", f"/api/docs/{qdid}")
                     full = raw if isinstance(raw, dict) else {}
                     doc_cache[did] = full
-                if marker in str(full.get("content") or full.get("body") or "") or full.get("title") == title:
+                doc_text = str(full.get("content") or full.get("body") or "")
+                if is_mirror_document(doc_text, marker=marker):
                     hit = full
                     break
+                if str(full.get("title") or "") == title:
+                    title_collision = True
             if hit:
                 cur_text = str(hit.get("content") or hit.get("body") or "").strip()
                 if cur_text == body.strip():
@@ -195,6 +208,12 @@ def sync_git_docs_to_multica(
                     if updated:
                         doc_cache[str(hit["id"])] = updated
                     synced.append({"path": rel, "action": "updated"})
+            elif title_collision:
+                synced.append({
+                    "path": rel,
+                    "action": "skipped_live_doc",
+                    "reason": f"existing doc {title!r} lacks mirror anchor",
+                })
             else:
                 payload: dict[str, Any] = {"title": title, "content": body, "visibility": "workspace"}
                 if folder_id:

@@ -69,6 +69,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         runner_tags=tags,
         with_ci=not args.no_ci,
         with_loader=args.with_loader,
+        with_kb_sync=args.with_kb_sync,
         l3=args.l3,
         profile=args.profile,
         stacks=raw_stacks or None,
@@ -273,6 +274,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--runner-tags", default="docker,linux")
     p_init.add_argument("--no-ci", action="store_true")
     p_init.add_argument("--with-loader", action="store_true", help="Also scaffold tools/ci/_devkit_loader.py with CI hard-lock")
+    p_init.add_argument("--with-kb-sync", action="store_true", help="Scaffold .github/workflows/multica-kb-sync.yml for Multica KB sync & weekly report")
     p_init.add_argument("--l3", action="store_true", help="Alias for --profile l3-full")
     p_init.add_argument("--profile", choices=("", "l2", "l3-lite", "l3-full", "l4-multica"), default="", help="Onboarding profile tier")
     p_init.add_argument("--stack", action="append", default=[], help="Primary language stack(s): python,node,typescript,go,rust,java (repeatable or comma-separated)")
