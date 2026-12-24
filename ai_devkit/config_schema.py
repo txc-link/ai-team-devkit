@@ -74,6 +74,7 @@ class DevKitConfig:
     tier3_patterns: tuple[str, ...] = DEFAULT_TIER3_PATTERNS
     tier3_lockfiles: tuple[str, ...] = DEFAULT_TIER3_LOCKFILES
     tier3_auth_paths: tuple[str, ...] = ()
+    tier3_auth_segment_excludes: dict[str, tuple[str, ...]] = field(default_factory=dict)
     tier3_text_keywords: tuple[str, ...] = DEFAULT_TIER3_TEXT_KEYWORDS
     tier2_prefixes: tuple[str, ...] = DEFAULT_TIER2_PREFIXES
 

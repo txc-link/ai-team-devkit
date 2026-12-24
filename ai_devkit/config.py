@@ -199,6 +199,20 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         if isinstance(v, list)
     }
 
+    auth_seg_excl_raw = (
+        rt.get("tier3_auth_segment_excludes")
+        if isinstance(rt.get("tier3_auth_segment_excludes"), dict)
+        else {}
+    )
+    tier3_auth_segment_excludes: dict[str, tuple[str, ...]] = {}
+    for raw_seg, raw_paths in auth_seg_excl_raw.items():
+        seg = str(raw_seg or "").strip().lower()
+        if not seg or not isinstance(raw_paths, (list, tuple)):
+            continue
+        paths = tuple(str(p).strip() for p in raw_paths if str(p or "").strip())
+        if paths:
+            tier3_auth_segment_excludes[seg] = tier3_auth_segment_excludes.get(seg, ()) + paths
+
     raw_gate_opts = gt.get("options") if isinstance(gt.get("options"), dict) else gt.get("gate_options")
     gate_options: dict[str, dict[str, Any]] = {}
     if isinstance(raw_gate_opts, dict):
@@ -314,6 +328,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         tier3_patterns=_tup(rt.get("tier3_patterns"), DEFAULT_TIER3_PATTERNS),
         tier3_lockfiles=_tup(rt.get("tier3_lockfiles"), DEFAULT_TIER3_LOCKFILES),
         tier3_auth_paths=_tup(rt.get("tier3_auth_paths"), ()),
+        tier3_auth_segment_excludes=tier3_auth_segment_excludes,
         tier3_text_keywords=_tup(rt.get("tier3_text_keywords"), DEFAULT_TIER3_TEXT_KEYWORDS),
         tier2_prefixes=_tup(rt.get("tier2_prefixes"), DEFAULT_TIER2_PREFIXES),
         enabled_gates=_tup(gt.get("enabled"), DEFAULT_GATES),
