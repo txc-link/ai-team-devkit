@@ -51,6 +51,7 @@ class DevKitConfig:
     multica_ignore_work_items: tuple[str, ...] = ()
     multica_kb_root_folder_id: str = ""
     multica_kb_mirrors: list[dict[str, Any]] = field(default_factory=list)
+    multica_agent_profiles: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     metamcp_url: str = ""
     metamcp_default_namespace: str = "default-readonly"

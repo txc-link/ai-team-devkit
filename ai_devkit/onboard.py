@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 
 from .config import DevKitConfig
+from .multica import multica_request
 
 PRIVATE_PATH_MARKERS = ("~/.gemini/", "~/.agents/", "~/.claude/")
 
@@ -466,6 +467,218 @@ def sync_skills_to_multica(
             elif exc.code != 409:
                 return [_result("sync_multica_skills", "FAIL", f"HTTP {exc.code} pushing {name}")]
     return [_result("sync_multica_skills", "PASS", f"synced {pushed}/{len(skills)} skills (fp={fingerprint}) to Multica workspace {ws_id}")]
+
+
+_ENV_PLACEHOLDER_RE = re.compile(r"^\$(?:\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
+_FULL_AUTH_PLACEHOLDER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,20}\s+\$(?:\{(?:env:)?[A-Za-z_][A-Za-z0-9_]*\}|[A-Za-z_][A-Za-z0-9_]*)$")
+_HEADER_AUTH_RE = re.compile(r"(?i)^(?:authorization\s*[:=]\s*)?(Bearer|Basic)\s+(\S+)$")
+_INLINE_AUTH_RE = re.compile(
+    r"(?i)\b(?:authorization\s*[:=]\s*(Bearer|Basic)\s+(\S+)|(Bearer|Basic)\s+((?=[A-Za-z0-9._~+/=-]*[0-9._~+/=-])[A-Za-z0-9._~+/=-]{12,}|[A-Za-z0-9._~+/=-]{20,})(?=\s|$|[\"']))"
+)
+_URL_CRED_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^/\s:@]*:([^/\s@]+)@")
+_SECRET_VALUE_PATTERNS = (
+    ("sk- token", re.compile(r"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9._-]{4,}")),
+    ("GitHub token", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{4,}|github_pat_[A-Za-z0-9_]{4,})")),
+    ("GitLab token", re.compile(r"(?<![A-Za-z0-9_-])glpat-[A-Za-z0-9._-]{4,}")),
+    ("service token", re.compile(r"(?<![A-Za-z0-9_-])(?:xox[baprs]-[A-Za-z0-9-]{6,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{20,})")),
+    ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----")),
+)
+_SENSITIVE_KEY_RE = re.compile(
+    r"(?:^|_)(?:api_?keys?|secrets?|tokens?|passwords?|passwd|pwd|pass|private_?keys?|authorizations?|auth_?tokens?|access_?keys?|bearers?|credentials?|auth)(?:$|_)"
+    r"|(?:password|passwd|secret|token|credential|api_?key)s?$"
+)
+_NON_SECRET_KEY_SUFFIX_RE = re.compile(
+    r"(?:_env(?:_var)?|_var|_name|_header|_type|_scheme|_mode|_file|_path|_url|_uri|_endpoint|_format|_length|_ttl|_seconds|_ms|_timeout|_enabled)$"
+)
+
+
+def _is_sensitive_key(key_name: str) -> bool:
+    norm = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", key_name).replace("-", "_").lower()
+    return bool(norm and not _NON_SECRET_KEY_SUFFIX_RE.search(norm) and _SENSITIVE_KEY_RE.search(norm))
+
+
+def find_mcp_config_secret_violations(mcp_config: Any, *, prefix: str = "mcp_config") -> list[str]:
+    """Recursively reject suspected plaintext credentials inside `mcp_config` without echoing secrets."""
+    violations: list[str] = []
+
+    def _walk(node: Any, path: str, in_sensitive: bool) -> None:
+        if isinstance(node, Mapping):
+            for k, v in node.items():
+                _walk(v, f"{path}.{k}", in_sensitive or _is_sensitive_key(str(k)))
+        elif isinstance(node, (list, tuple)):
+            for idx, item in enumerate(node):
+                _walk(item, f"{path}[{idx}]", in_sensitive)
+        elif isinstance(node, str) and node.strip():
+            val = node.strip()
+            hm = _HEADER_AUTH_RE.fullmatch(val)
+            if hm and not _ENV_PLACEHOLDER_RE.fullmatch(hm.group(2)):
+                return violations.append(f"{path}: plaintext {hm.group(1)} credential (use env var placeholder)")
+            for im in _INLINE_AUTH_RE.finditer(val):
+                scheme, tok = (im.group(1), im.group(2)) if im.group(1) else (im.group(3), im.group(4))
+                if im.group(1) is None and re.fullmatch(r"[a-z]+(?:-[a-z]+)+", tok):
+                    continue
+                if not _ENV_PLACEHOLDER_RE.fullmatch(tok):
+                    return violations.append(f"{path}: plaintext {scheme} credential (use env var placeholder)")
+            um = _URL_CRED_RE.search(val)
+            if um and not _ENV_PLACEHOLDER_RE.fullmatch(um.group(1)):
+                return violations.append(f"{path}: embedded URL credential")
+            for label, pat in _SECRET_VALUE_PATTERNS:
+                if pat.search(val):
+                    return violations.append(f"{path}: suspected plaintext {label}")
+            if in_sensitive and not (_ENV_PLACEHOLDER_RE.fullmatch(val) or _FULL_AUTH_PLACEHOLDER_RE.fullmatch(val)):
+                violations.append(f"{path}: sensitive field must use env var placeholder")
+        elif node is not None and in_sensitive:
+            violations.append(f"{path}: sensitive field must use env var placeholder")
+
+    _walk(mcp_config, prefix, False)
+    return violations
+
+
+def _index_multica_named(raw: Any, wrapper_key: str) -> tuple[dict[str, dict[str, Any]], set[str]]:
+    items = raw.get(wrapper_key, []) if isinstance(raw, dict) else raw
+    by_name: dict[str, dict[str, Any]] = {}
+    dups: set[str] = set()
+    for item in items if isinstance(items, list) else ():
+        key = str(item.get("name") or "").strip().lower() if isinstance(item, dict) else ""
+        if key:
+            (dups.add(key) if key in by_name else by_name.__setitem__(key, item))
+    return by_name, dups
+
+
+def _extract_remote_skill_ids(agent: Mapping[str, Any], skill_name_to_id: Mapping[str, str]) -> list[str]:
+    raw_ids = agent.get("skill_ids")
+    raw_skills = agent.get("skills")
+    if isinstance(raw_ids, list) and (raw_ids or not (isinstance(raw_skills, list) and raw_skills)):
+        return sorted({str(x).strip() for x in raw_ids if str(x).strip()})
+    if not isinstance(raw_skills, list):
+        return []
+    ids: set[str] = set()
+    for item in raw_skills:
+        if isinstance(item, Mapping):
+            sid = str(item.get("id") or item.get("skill_id") or "").strip()
+            if not sid and item.get("name"):
+                sid = skill_name_to_id.get(str(item["name"]).strip().lower(), "")
+        elif isinstance(item, str):
+            sid = skill_name_to_id.get(item.strip().lower(), item.strip())
+        else:
+            continue
+        if sid:
+            ids.add(sid)
+    return sorted(ids)
+
+
+def _normalize_remote_mcp_config(raw: Any) -> dict[str, Any] | None:
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        try:
+            loaded = json.loads(raw)
+            return loaded if isinstance(loaded, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _validate_agent_profiles(profiles: Any) -> list[dict[str, str]]:
+    if not isinstance(profiles, Mapping):
+        return [_result("sync_multica_agents", "FAIL", "multica.agent_profiles must be a mapping (fail-closed)")]
+    if any(isinstance(v, dict) and "_invalid_root" in v for v in profiles.values()):
+        return [_result("sync_multica_agents", "FAIL", "multica.agent_profiles must be a mapping (fail-closed)")]
+    errs: list[dict[str, str]] = []
+    seen_keys: dict[str, str] = {}
+    for agent_name, prof in profiles.items():
+        chk = f"sync_multica_agent:{agent_name}"
+        if not isinstance(prof, dict) or "_invalid" in prof:
+            errs.append(_result(chk, "FAIL", "profile must be a mapping with a non-empty name (fail-closed)"))
+            continue
+        if "_duplicate_of" in prof:
+            errs.append(_result(chk, "FAIL", f"duplicate agent profile name {prof.get('_name', agent_name)!r} conflicts with {prof['_duplicate_of']!r} (fail-closed)"))
+            continue
+        norm = str(agent_name).strip().lower()
+        if norm in seen_keys:
+            errs.append(_result(chk, "FAIL", f"duplicate agent profile name {agent_name!r} conflicts with {seen_keys[norm]!r} (fail-closed)"))
+            continue
+        seen_keys[norm] = str(agent_name)
+        for field_name in ("skills", "disabled_runtime_skills"):
+            val = prof.get(field_name)
+            if not isinstance(val, list) or not all(isinstance(x, str) and x.strip() for x in val):
+                errs.append(_result(chk, "FAIL", f"{field_name} must be a list of non-empty strings (fail-closed)"))
+        mcp_cfg = prof.get("mcp_config")
+        if mcp_cfg is not None and not isinstance(mcp_cfg, dict):
+            errs.append(_result(chk, "FAIL", "mcp_config must be a mapping or null (fail-closed)"))
+        elif isinstance(mcp_cfg, dict):
+            sec_errs = find_mcp_config_secret_violations(mcp_cfg)
+            if sec_errs:
+                errs.append(_result(chk, "FAIL", f"secret policy violation: {'; '.join(sec_errs[:3])}"))
+    return errs
+
+
+def sync_agent_profiles_to_multica(
+    cfg: DevKitConfig, *, dry_run: bool = False, env: Mapping[str, str] | None = None
+) -> list[dict[str, str]]:
+    """Idempotently align `multica.agent_profiles` (`skills`/`disabled_runtime_skills` declarative, `mcp_config: null` leaves remote untouched)."""
+    profiles = getattr(cfg, "multica_agent_profiles", None)
+    if profiles is None or (isinstance(profiles, Mapping) and not profiles):
+        return [_result("sync_multica_agents", "WARN", "no multica.agent_profiles configured in .ai-devkit.yml (skipped)")]
+    val_errs = _validate_agent_profiles(profiles)
+    if val_errs:
+        return val_errs
+    url, ws_id, token = cfg.resolve_multica_auth(env)
+    if not (url and ws_id and token):
+        return [_result("sync_multica_agents", "WARN", f"{'dry-run: ' if dry_run else ''}MULTICA_URL / WORKSPACE_ID / TOKEN not configured (skipped)")]
+    try:
+        agents_by_name, dup_agents = _index_multica_named(multica_request(url, token, ws_id, "GET", "/api/agents"), "agents")
+        skills_by_name, dup_skills = _index_multica_named(multica_request(url, token, ws_id, "GET", "/api/skills"), "skills")
+    except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError) as exc:
+        return [_result("sync_multica_agents", "FAIL", f"failed to query Multica agents/skills: {type(exc).__name__}: {exc}")]
+    skill_name_to_id = {k: str(v.get("id") or "").strip() for k, v in skills_by_name.items() if str(v.get("id") or "").strip()}
+    results: list[dict[str, str]] = []
+    for agent_name, prof in profiles.items():
+        chk, akey = f"sync_multica_agent:{agent_name}", str(agent_name).strip().lower()
+        remote = agents_by_name.get(akey)
+        agent_id = str(remote.get("id") or "").strip() if remote else ""
+        if akey in dup_agents or not remote or not agent_id:
+            reason = f"ambiguous duplicate Multica agent name {agent_name!r}" if akey in dup_agents else f"unknown Multica agent {agent_name!r}"
+            results.append(_result(chk, "FAIL", f"{reason} (fail-closed)"))
+            continue
+        missing = [s for s in prof["skills"] if s.strip().lower() not in dup_skills and s.strip().lower() not in skill_name_to_id]
+        dups = [s for s in prof["skills"] if s.strip().lower() in dup_skills]
+        if missing or dups:
+            parts = ([f"unknown Multica skill(s): {', '.join(missing)}"] if missing else []) + ([f"ambiguous Multica skill(s): {', '.join(dups)}"] if dups else [])
+            results.append(_result(chk, "FAIL", f"{'; '.join(parts)} (fail-closed)"))
+            continue
+        desired_sids = sorted({skill_name_to_id[s.strip().lower()] for s in prof["skills"]})
+        remote_sids = _extract_remote_skill_ids(remote, skill_name_to_id)
+        desired_dis = sorted({s.strip() for s in prof["disabled_runtime_skills"] if s.strip()})
+        raw_dis = remote.get("disabled_runtime_skills")
+        remote_dis = sorted({str(x).strip() for x in raw_dis if str(x).strip()}) if isinstance(raw_dis, list) else []
+        desired_mcp = prof.get("mcp_config")
+        drifted = [
+            name for name, changed in (
+                ("skills", desired_sids != remote_sids),
+                ("disabled_runtime_skills", desired_dis != remote_dis),
+                ("mcp_config", desired_mcp is not None and desired_mcp != _normalize_remote_mcp_config(remote.get("mcp_config"))),
+            ) if changed
+        ]
+        if not drifted:
+            results.append(_result(chk, "PASS", f"{'dry-run: ' if dry_run else ''}in-sync (skipped)"))
+            continue
+        if dry_run:
+            results.append(_result(chk, "WARN", f"dry-run: drift detected ({', '.join(drifted)}) — would update"))
+            continue
+        qid = urllib.parse.quote(agent_id, safe="")
+        try:
+            if "skills" in drifted:
+                multica_request(url, token, ws_id, "PUT", f"/api/agents/{qid}/skills", {"skill_ids": desired_sids})
+            patch = {k: v for k, v in (("disabled_runtime_skills", desired_dis), ("mcp_config", desired_mcp)) if k in drifted}
+            if patch:
+                multica_request(url, token, ws_id, "PUT", f"/api/agents/{qid}", patch)
+            results.append(_result(chk, "PASS", f"updated ({', '.join(drifted)})"))
+        except (urllib.error.HTTPError, urllib.error.URLError, OSError, ValueError, TypeError) as exc:
+            results.append(_result(chk, "FAIL", f"failed updating {agent_name!r}: {type(exc).__name__}: {exc}"))
+    return results
 
 
 def probe_endpoint(name: str, url: str, timeout: float = 3.0) -> dict[str, str]:

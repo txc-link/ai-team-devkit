@@ -84,6 +84,49 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             return []
         return [dict(item) for item in val if isinstance(item, dict)]
 
+    def _dedup_str_list(val: Any) -> Any:
+        if val is None:
+            return []
+        if isinstance(val, (list, tuple)):
+            if all(isinstance(x, str) and x.strip() for x in val):
+                seen_vals: set[str] = set()
+                out: list[str] = []
+                for x in val:
+                    s = x.strip()
+                    low = s.lower()
+                    if low not in seen_vals:
+                        seen_vals.add(low)
+                        out.append(s)
+                return out
+            return list(val)
+        return val
+
+    raw_profiles = mc.get("agent_profiles")
+    agent_profiles: dict[str, dict[str, Any]] = {}
+    if raw_profiles is not None and not isinstance(raw_profiles, dict):
+        agent_profiles["<agent_profiles>"] = {"_invalid_root": raw_profiles}
+    elif isinstance(raw_profiles, dict):
+        seen_norm: dict[str, str] = {}
+        for raw_name, raw_prof in raw_profiles.items():
+            name = str(raw_name).strip()
+            if not name:
+                agent_profiles[f"__empty__:{len(agent_profiles)}"] = {"_invalid": raw_prof}
+                continue
+            low = name.lower()
+            if low in seen_norm:
+                agent_profiles[f"__dup__:{len(agent_profiles)}:{name}"] = {"_duplicate_of": seen_norm[low], "_name": name}
+                continue
+            seen_norm[low] = name
+            if isinstance(raw_prof, dict):
+                raw_mcp = raw_prof.get("mcp_config")
+                agent_profiles[name] = {
+                    "skills": _dedup_str_list(raw_prof.get("skills")),
+                    "disabled_runtime_skills": _dedup_str_list(raw_prof.get("disabled_runtime_skills")),
+                    "mcp_config": dict(raw_mcp) if isinstance(raw_mcp, dict) else raw_mcp,
+                }
+            else:
+                agent_profiles[name] = {"_invalid": raw_prof}
+
     proj_name = str(proj.get("name") or root.name).strip()
     env_prefix = str(proj.get("env_prefix") or "AI_DEVKIT").strip().upper()
     forge_provider = str(fg.get("provider") or "auto").strip().lower()
@@ -199,6 +242,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         multica_ignore_work_items=_tup(mc.get("ignore_work_items"), ()),
         multica_kb_root_folder_id=str(mc.get("kb_root_folder_id") or "").strip(),
         multica_kb_mirrors=_list_of_dicts(mc.get("kb_mirrors")),
+        multica_agent_profiles=agent_profiles,
         metamcp_url=str(mm.get("url") or "").strip().rstrip("/"),
         metamcp_default_namespace=str(mm.get("default_namespace") or f"{proj_name}-readonly").strip(),
         metamcp_server_name=str(mm.get("server_name") or f"{proj_name}-mcp").strip(),
