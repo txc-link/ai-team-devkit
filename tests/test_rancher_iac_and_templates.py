@@ -339,6 +339,45 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
             has_top_when = bool(re.search(r"(?m)^  when:\s*\S+", blk))
             self.assertFalse(has_rules and has_top_when, f"Job mixes top-level when: with rules:\n{blk[:200]}")
 
+    def test_v28_gitlab_rancher_templates_and_build_workflow_parity(self):
+        gl_dir = REPO_ROOT / "deploy" / "rancher" / "gitlab"
+        gl_df = (gl_dir / "Dockerfile.gitlab-ci").read_text(encoding="utf-8")
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.7.0", gl_df)
+        self.assertIn("gitleaks version", gl_df)
+        self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", gl_df)
+        self.assertIn("radar-daemon --help", gl_df)
+
+        gl_runner = (gl_dir / "values-gitlab-runner.example.yaml").read_text(encoding="utf-8")
+        self.assertIn("gitlab-python-devkit:2.7.0", gl_runner)
+        self.assertIn("secret: gitlab-runner-token", gl_runner)
+        self.assertIn("serviceAccount:", gl_runner)
+
+        gl_radar = (gl_dir / "gitlab-mr-radar.example.yaml").read_text(encoding="utf-8")
+        self.assertIn('command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon", "--forge", "gitlab"]', gl_radar)
+        self.assertIn("multica-agent-runtime:devkit2.7.0", gl_radar)
+        self.assertIn("RADAR_GITLAB_TOKEN_FILE", gl_radar)
+        self.assertIn("/tmp/radar/heartbeat", gl_radar)
+
+        gl_readme = (gl_dir / "README.md").read_text(encoding="utf-8")
+        self.assertIn("submit-bot-review --forge gitlab", gl_readme)
+        self.assertIn("Push Mirroring", gl_readme)
+
+        agent_df = (REPO_ROOT / "deploy" / "rancher" / "multica" / "Dockerfile.agent-runtime").read_text(encoding="utf-8")
+        self.assertIn("GLAB_TARBALL_URL", agent_df)
+        self.assertIn("GLAB_SHA256", agent_df)
+        self.assertIn("sha256sum -c -", agent_df)
+
+        build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
+        for needle in (
+            "build_gitlab_ci_image:",
+            "BUILD_GITLAB_CI_IMAGE",
+            "GITLAB_CI_BUILD_CONTEXT_DIR",
+            "deploy/rancher/gitlab/Dockerfile.gitlab-ci",
+            "/gitlab-python-devkit:",
+        ):
+            self.assertIn(needle, build_wf)
+        self.assertIsNone(re.search(r"run:.*\$\{\{\s*inputs\.", build_wf, re.S))
+
 
 if __name__ == "__main__":
     unittest.main()

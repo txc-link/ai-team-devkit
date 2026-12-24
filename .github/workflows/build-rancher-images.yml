@@ -27,6 +27,11 @@ on:
         required: false
         default: true
         type: boolean
+      build_gitlab_ci_image:
+        description: "Build gitlab-python-devkit CI image"
+        required: false
+        default: false
+        type: boolean
       push_images:
         description: "Push built images to configured registry"
         required: false
@@ -52,13 +57,16 @@ jobs:
       AGENT_TAG: ${{ inputs.agent_tag }}
       BUILD_ARC_RUNNER: ${{ inputs.build_arc_runner }}
       BUILD_AGENT_RUNTIME: ${{ inputs.build_agent_runtime }}
+      BUILD_GITLAB_CI_IMAGE: ${{ inputs.build_gitlab_ci_image }}
       PUSH_IMAGES: ${{ inputs.push_images }}
       OPEN_GITOPS_BUMP_PR: ${{ inputs.open_gitops_bump_pr }}
       HARBOR_REGISTRY: ${{ vars.AI_DEVKIT_HARBOR_REGISTRY }}
       PIP_INDEX_URL: ${{ vars.AI_DEVKIT_PIP_INDEX_URL }}
       ARC_BUILD_CONTEXT_DIR: ${{ vars.AI_DEVKIT_BUILD_CONTEXT_DIR || '/opt/arc-config/build' }}
       AGENT_BUILD_CONTEXT_DIR: ${{ vars.AI_DEVKIT_AGENT_BUILD_CONTEXT_DIR || '/opt/multica-agent/build' }}
+      GITLAB_CI_BUILD_CONTEXT_DIR: ${{ vars.AI_DEVKIT_GITLAB_CI_BUILD_CONTEXT_DIR || '/opt/gitlab-runner/build' }}
       AGENT_BASE_IMAGE: ${{ vars.AI_DEVKIT_AGENT_BASE_IMAGE }}
+      GITLAB_CI_BASE_IMAGE: ${{ vars.AI_DEVKIT_GITLAB_CI_BASE_IMAGE }}
       GITOPS_REPO: ${{ vars.AI_DEVKIT_GITOPS_REPO }}
       GITOPS_BASE_BRANCH: ${{ vars.AI_DEVKIT_GITOPS_BASE_BRANCH || 'main' }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -90,8 +98,8 @@ jobs:
             echo "[build-images] ERROR: vars.AI_DEVKIT_HARBOR_REGISTRY is required" >&2
             exit 1
           fi
-          if [ "${BUILD_ARC_RUNNER}" != "true" ] && [ "${BUILD_AGENT_RUNTIME}" != "true" ]; then
-            echo "[build-images] ERROR: at least one of build_arc_runner or build_agent_runtime must be true" >&2
+          if [ "${BUILD_ARC_RUNNER}" != "true" ] && [ "${BUILD_AGENT_RUNTIME}" != "true" ] && [ "${BUILD_GITLAB_CI_IMAGE}" != "true" ]; then
+            echo "[build-images] ERROR: at least one of build_arc_runner, build_agent_runtime, or build_gitlab_ci_image must be true" >&2
             exit 1
           fi
           if [ "${BUILD_ARC_RUNNER}" = "true" ] && [ ! -d "${ARC_BUILD_CONTEXT_DIR}" ]; then
@@ -105,6 +113,16 @@ jobs:
             fi
             if [ ! -f deploy/rancher/multica/Dockerfile.agent-runtime ]; then
               echo "[build-images] ERROR: deploy/rancher/multica/Dockerfile.agent-runtime not found" >&2
+              exit 1
+            fi
+          fi
+          if [ "${BUILD_GITLAB_CI_IMAGE}" = "true" ]; then
+            if [ ! -d "${GITLAB_CI_BUILD_CONTEXT_DIR}" ]; then
+              echo "[build-images] ERROR: GITLAB_CI_BUILD_CONTEXT_DIR '${GITLAB_CI_BUILD_CONTEXT_DIR}' not found" >&2
+              exit 1
+            fi
+            if [ ! -f deploy/rancher/gitlab/Dockerfile.gitlab-ci ]; then
+              echo "[build-images] ERROR: deploy/rancher/gitlab/Dockerfile.gitlab-ci not found" >&2
               exit 1
             fi
           fi
@@ -155,6 +173,15 @@ jobs:
             chmod u+w "${AGENT_STAGE}"
             cp -f "${WHEEL_DIR}/${WHL_NAME}" "${AGENT_STAGE}/${WHL_NAME}"
           fi
+          GITLAB_CI_STAGE="${RUNNER_TEMP:-/tmp}/gitlab-ci-build-ctx"
+          GITLAB_CI_IMAGE="${HARBOR_REGISTRY}/ci/gitlab-python-devkit:${DEVKIT_VER}"
+          if [ "${BUILD_GITLAB_CI_IMAGE}" = "true" ]; then
+            rm -rf "${GITLAB_CI_STAGE}"
+            mkdir -p "${GITLAB_CI_STAGE}"
+            cp -a "${GITLAB_CI_BUILD_CONTEXT_DIR}/." "${GITLAB_CI_STAGE}/"
+            chmod u+w "${GITLAB_CI_STAGE}"
+            cp -f "${WHEEL_DIR}/${WHL_NAME}" "${GITLAB_CI_STAGE}/${WHL_NAME}"
+          fi
           {
             echo "arc_stage=${ARC_STAGE}"
             echo "arc_tag=${ARC_TAG}"
@@ -162,6 +189,8 @@ jobs:
             echo "agent_stage=${AGENT_STAGE}"
             echo "agent_tag=${EFF_AGENT_TAG}"
             echo "agent_image=${AGENT_IMAGE}"
+            echo "gitlab_ci_stage=${GITLAB_CI_STAGE}"
+            echo "gitlab_ci_image=${GITLAB_CI_IMAGE}"
           } >> "$GITHUB_OUTPUT"
       - name: Build and smoke-test arc-runner image
         if: env.BUILD_ARC_RUNNER == 'true'
@@ -200,11 +229,33 @@ jobs:
             "${STAGE}"
           docker run --rm -e "EXPECTED_VER=${DEVKIT_VER}" "${IMAGE_TAG}" \
             bash -c 'set -euo pipefail; py="$(echo /opt/hostedtoolcache/Python/3.12.*/x64/bin/python3)"; if [ -x "$py" ]; then LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]" && LD_LIBRARY_PATH="$(dirname "$py")/../lib" "$py" -m ai_devkit ci radar-daemon --help >/dev/null; else python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]" && python3 -m ai_devkit ci radar-daemon --help >/dev/null; fi'
+      - name: Build and smoke-test gitlab-python-devkit image
+        if: env.BUILD_GITLAB_CI_IMAGE == 'true'
+        env:
+          STAGE: ${{ steps.prep.outputs.gitlab_ci_stage }}
+          IMAGE_TAG: ${{ steps.prep.outputs.gitlab_ci_image }}
+        run: |
+          set -euo pipefail
+          build_args=(
+            --build-arg "AI_DEVKIT_VERSION=${DEVKIT_VER}"
+            --build-arg "PIP_INDEX_URL=${PIP_INDEX_URL}"
+          )
+          if [ -n "${GITLAB_CI_BASE_IMAGE}" ]; then
+            build_args+=(--build-arg "BASE_PYTHON_IMAGE=${GITLAB_CI_BASE_IMAGE}")
+          fi
+          docker build \
+            "${build_args[@]}" \
+            -f deploy/rancher/gitlab/Dockerfile.gitlab-ci \
+            -t "${IMAGE_TAG}" \
+            "${STAGE}"
+          docker run --rm -e "EXPECTED_VER=${DEVKIT_VER}" "${IMAGE_TAG}" \
+            sh -c 'gitleaks version && python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ[\"EXPECTED_VER\"]" && python3 -m ai_devkit ci radar-daemon --help >/dev/null'
       - name: Push images and record digests
         if: env.PUSH_IMAGES == 'true'
         env:
           ARC_IMAGE: ${{ steps.prep.outputs.arc_image }}
           AGENT_IMAGE: ${{ steps.prep.outputs.agent_image }}
+          GITLAB_CI_IMAGE: ${{ steps.prep.outputs.gitlab_ci_image }}
           HARBOR_USERNAME: ${{ secrets.AI_DEVKIT_HARBOR_USERNAME }}
           HARBOR_PASSWORD: ${{ secrets.AI_DEVKIT_HARBOR_PASSWORD }}
         run: |
@@ -224,6 +275,11 @@ jobs:
             docker push "${AGENT_IMAGE}"
             AGENT_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${AGENT_IMAGE}")"
             echo "- \`${AGENT_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "${BUILD_GITLAB_CI_IMAGE}" = "true" ]; then
+            docker push "${GITLAB_CI_IMAGE}"
+            GITLAB_CI_DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${GITLAB_CI_IMAGE}")"
+            echo "- \`${GITLAB_CI_DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Logout from registry
         if: always() && env.PUSH_IMAGES == 'true' && env.HARBOR_REGISTRY != ''
@@ -263,6 +319,11 @@ jobs:
               updates.append((
                   re.compile(r"(/multica-agent-runtime:)([A-Za-z0-9._-]+(?:@sha256:[a-f0-9]+)?)"),
                   os.environ["AGENT_TAG_EFF"],
+              ))
+          if os.environ.get("BUILD_GITLAB_CI_IMAGE") == "true":
+              updates.append((
+                  re.compile(r"(/gitlab-python-devkit:)([A-Za-z0-9._-]+(?:@sha256:[a-f0-9]+)?)"),
+                  os.environ["DEVKIT_VER"],
               ))
           changed = []
           for fp in sorted(root.rglob("*")):
@@ -307,6 +368,9 @@ jobs:
           fi
           if [ "${BUILD_AGENT_RUNTIME}" = "true" ]; then
             TAGS_MD="${TAGS_MD}- \`multica-agent-runtime\`: \`${AGENT_TAG_EFF}\`\n"
+          fi
+          if [ "${BUILD_GITLAB_CI_IMAGE}" = "true" ]; then
+            TAGS_MD="${TAGS_MD}- \`gitlab-python-devkit\`: \`${DEVKIT_VER}\`\n"
           fi
           PR_BODY="$(printf '自动更新 `ai-team-devkit` 相关镜像标签至 `%s`（不自动合并）。\n\n%b\nAI-Author-Model: automation\nWork-Item: DEVKIT-BUMP-%s\n' "${DEVKIT_VER}" "${TAGS_MD}" "${DEVKIT_VER}")"
           EXISTING_PR="$(gh pr list --repo "${GITOPS_REPO}" --head "${BRANCH}" --state open --json number --jq '.[0].number // ""')"

@@ -1,0 +1,30 @@
+ARG BASE_PYTHON_IMAGE=python:3.12-slim
+FROM ${BASE_PYTHON_IMAGE}
+
+ARG AI_DEVKIT_VERSION=2.7.0
+ARG PIP_INDEX_URL=""
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AI_DEVKIT_VERSION=${AI_DEVKIT_VERSION}
+
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+      git curl ca-certificates ripgrep jq openssh-client && \
+    rm -rf /var/lib/apt/lists/*
+
+# Pre-stage gitleaks binary and ai-team-devkit wheel matching AI_DEVKIT_VERSION in build context:
+COPY gitleaks /usr/local/bin/gitleaks
+COPY ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl /tmp/
+
+RUN set -eu && \
+    chmod +x /usr/local/bin/gitleaks && \
+    if [ -n "${PIP_INDEX_URL}" ]; then \
+      pip install --no-cache-dir --index-url "${PIP_INDEX_URL}" --no-deps "/tmp/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl"; \
+    else \
+      pip install --no-cache-dir --no-deps "/tmp/ai_team_devkit-${AI_DEVKIT_VERSION}-py3-none-any.whl"; \
+    fi && \
+    rm -f /tmp/ai_team_devkit-*.whl && \
+    gitleaks version && \
+    python3 -c "import os, ai_devkit; assert ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']" && \
+    python3 -m ai_devkit ci radar-daemon --help >/dev/null
