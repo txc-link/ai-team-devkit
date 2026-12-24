@@ -18,9 +18,9 @@ def _git(cwd: Path, *args: str) -> None:
 
 class RadarGithubOpsAndKbTests(unittest.TestCase):
     def test_version_is_2_2_2_and_cli_exposes_new_commands(self):
-        self.assertEqual(__version__, "2.8.1")
+        self.assertEqual(__version__, "2.8.2")
         pyproject = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
-        self.assertIn('version = "2.8.1"', pyproject)
+        self.assertIn('version = "2.8.2"', pyproject)
         with self.assertRaises(SystemExit) as ctx:
             cli_main(["--version"])
         self.assertEqual(ctx.exception.code, 0)

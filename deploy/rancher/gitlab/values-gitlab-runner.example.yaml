@@ -40,7 +40,7 @@ runners:
     [[runners]]
       [runners.kubernetes]
         namespace = "{{.Release.Namespace}}"
-        image = "<REGISTRY>/ci/gitlab-python-devkit:2.8.1"
+        image = "<REGISTRY>/ci/gitlab-python-devkit:2.8.2"
         helper_image = "<REGISTRY>/ci/gitlab-runner-helper:<HELPER_IMAGE_TAG>"
         pull_policy = ["if-not-present"]
         poll_interval = 3
