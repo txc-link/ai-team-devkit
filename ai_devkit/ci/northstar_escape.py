@@ -8,6 +8,7 @@ from typing import Any, Mapping
 
 from ..config import DevKitConfig
 from ..forge.github import GitHubClient
+from ..forge.gitlab_client import GitLabClient
 from ..gates.two_team_sod import TRAILER_REVIEWER_RE, TRAILER_VERDICT_RE, clean_meta_value, is_placeholder
 
 _REVERT_HOTFIX_TITLE_RE = re.compile(r"^(?:revert(?:\s+|\(|:)|hotfix(?:\s+|\(|:))", re.I)
@@ -209,3 +210,75 @@ def post_risk_advisory_github_issue(
     title = f"[Northstar Advisory] {cfg.project_name} 建议暂停自动合入并复盘门禁（{week_key}）"
     res = client.create_or_find_issue(title=title, body=body, labels=["northstar-report"], dedup_marker=marker)
     return {"posted": True, **res}
+
+
+def _resolve_gitlab_issue_client(
+    cfg: DevKitConfig,
+    *,
+    env: Mapping[str, str] | None = None,
+    gitlab_client: GitLabClient | None = None,
+    api_url: str = "",
+    project_id: str = "",
+) -> tuple[GitLabClient | None, str]:
+    if gitlab_client is not None:
+        return gitlab_client, ""
+    cfg_api, cfg_proj, tok = cfg.resolve_gitlab_auth(env)
+    eff_api = (api_url or cfg_api).rstrip("/")
+    eff_proj = (project_id or cfg_proj).strip("/")
+    if not (eff_api and eff_proj and tok):
+        return None, "Missing GitLab api_url, project_id, or token"
+    return GitLabClient(eff_proj, tok, api_url=eff_api), ""
+
+
+def post_northstar_gitlab_issue(
+    cfg: DevKitConfig,
+    digest: Mapping[str, Any],
+    *,
+    markdown: str,
+    env: Mapping[str, str] | None = None,
+    gitlab_client: GitLabClient | None = None,
+    api_url: str = "",
+    project_id: str = "",
+) -> dict[str, Any]:
+    """Open a deduplicated weekly Northstar digest issue on GitLab."""
+    client, err = _resolve_gitlab_issue_client(cfg, env=env, gitlab_client=gitlab_client, api_url=api_url, project_id=project_id)
+    if client is None:
+        return {"posted": False, "forge": "gitlab", "reason": err}
+    week_key = str(digest.get("generated_at") or "")[:10]
+    marker = f"<!-- ai-devkit-northstar:{week_key} -->"
+    body = f"{marker}\n{markdown}"
+    title = f"[Northstar] {cfg.project_name} AI 工程效能周报（{week_key}）"
+    res = client.create_or_find_issue(title=title, body=body, labels=["northstar-report"], dedup_marker=marker)
+    return {"posted": True, "forge": "gitlab", **res}
+
+
+def post_risk_advisory_gitlab_issue(
+    cfg: DevKitConfig,
+    digest: Mapping[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    gitlab_client: GitLabClient | None = None,
+    api_url: str = "",
+    project_id: str = "",
+) -> dict[str, Any]:
+    """Open a deduplicated GitLab advisory issue when weekly 3-signal downgrade is triggered."""
+    escape = digest.get("auto_merge_escape") if isinstance(digest.get("auto_merge_escape"), Mapping) else {}
+    if not escape.get("downgrade_recommended"):
+        return {"posted": False, "forge": "gitlab", "reason": "downgrade_not_recommended"}
+    client, err = _resolve_gitlab_issue_client(cfg, env=env, gitlab_client=gitlab_client, api_url=api_url, project_id=project_id)
+    if client is None:
+        return {"posted": False, "forge": "gitlab", "reason": err}
+    week_key = str(digest.get("generated_at") or "")[:10]
+    marker = f"<!-- ai-devkit-northstar-downgrade:{week_key} -->"
+    body = "\n".join(
+        [
+            marker,
+            f"### {cfg.project_name} 自动合入风险降级建议（{week_key}）",
+            *render_escape_markdown_section(escape),
+            "",
+            "_由 `ai-devkit ci northstar` 自动生成 — 不会自动修改仓库配置。_",
+        ]
+    )
+    title = f"[Northstar Advisory] {cfg.project_name} 建议暂停自动合入并复盘门禁（{week_key}）"
+    res = client.create_or_find_issue(title=title, body=body, labels=["northstar-report"], dedup_marker=marker)
+    return {"posted": True, "forge": "gitlab", **res}

@@ -395,6 +395,14 @@ def register_ci_subcommands(
                 digest["posted_issue"] = northstar.post_northstar_github_issue(cfg, digest)
                 if (digest.get("auto_merge_escape") or {}).get("downgrade_recommended"):
                     digest["risk_advisory_issue"] = northstar.post_risk_advisory_github_issue(cfg, digest)
+        elif digest.get("forge") == "gitlab" and args.post_issue and not args.offline:
+            digest["posted_issue"] = northstar.post_northstar_gitlab_issue(
+                cfg, digest, api_url=args.api_url, project_id=args.project_id
+            )
+            if (digest.get("auto_merge_escape") or {}).get("downgrade_recommended"):
+                digest["risk_advisory_issue"] = northstar.post_risk_advisory_gitlab_issue(
+                    cfg, digest, api_url=args.api_url, project_id=args.project_id
+                )
         print(json.dumps(digest, indent=2, ensure_ascii=False) if args.json else md)
         return 0
 
