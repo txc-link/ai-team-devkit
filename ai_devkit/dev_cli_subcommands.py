@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
-from . import evolution, github_ops, multica_kb, radar, radar_cache, worktree_gc
+from . import evolution, github_ops, multica_kb, radar, radar_cache, rsi_advisor, worktree_gc
 from .forge.github import GitHubClient
 from .forge.github_app import (
     APP_PERMISSION_SCOPES,
@@ -211,6 +211,28 @@ def register_dev_subcommands(
         print(json.dumps(evolution.list_evolution_entries(cfg), indent=2, ensure_ascii=False))
         return 0
 
+    def _cmd_evolution_advise(args: argparse.Namespace) -> int:
+        try:
+            cfg = load_cfg_fn(args)
+            cur = rsi_advisor.load_northstar_snapshot(Path(args.current)) if args.current else None
+            prev = rsi_advisor.load_northstar_snapshot(Path(args.previous)) if args.previous else None
+            ledger_p = Path(args.ledger) if args.ledger else None
+            if ledger_p is not None and not ledger_p.is_file():
+                raise ValueError(f"Ledger file not found: {ledger_p}")
+            report = rsi_advisor.build_rsi_advisory(
+                cfg, current_snapshot=cur, previous_snapshot=prev,
+                ledger_path=ledger_p, min_count=args.min_count, top_n=args.top_n,
+            )
+            out = json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) if args.format == "json" else rsi_advisor.render_rsi_advisory_markdown(report)
+        except (OSError, ValueError, TypeError) as exc:
+            if args.format == "json":
+                print(json.dumps({"ok": False, "error": str(exc)}, indent=2, ensure_ascii=False))
+            else:
+                print(f"[ai-devkit] ERROR: {exc}", file=sys.stderr)
+            return 2
+        print(out, end="" if out.endswith("\n") else "\n")
+        return 0
+
     p_rad = sub.add_parser("radar", help="Local Flight Radar across PRs/MRs and linked worktrees")
     rsub = p_rad.add_subparsers(dest="radar_cmd", required=True)
     rs = rsub.add_parser("status", help="Show 4-section PR/MR & worktree status")
@@ -309,3 +331,11 @@ def register_dev_subcommands(
     er.set_defaults(func=_cmd_evolution_record)
     el = esub.add_parser("list", help="List entries stored in tools/evolution/ledger.jsonl")
     el.set_defaults(func=_cmd_evolution_list)
+    ea = esub.add_parser("advise", help="Read-only RSI period delta & recurring defect proposal generator")
+    ea.add_argument("--current", default="", help="Current-period Northstar snapshot JSON path")
+    ea.add_argument("--previous", default="", help="Previous-period Northstar snapshot JSON path")
+    ea.add_argument("--ledger", default="", help="Override ledger.jsonl path")
+    ea.add_argument("--min-count", type=int, default=2, help="Minimum defect occurrences to propose changes")
+    ea.add_argument("--top-n", type=int, default=5, help="Maximum top defect classes to report")
+    ea.add_argument("--format", choices=("md", "json"), default="md")
+    ea.set_defaults(func=_cmd_evolution_advise)
