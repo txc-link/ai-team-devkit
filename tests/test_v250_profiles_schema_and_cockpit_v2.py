@@ -124,7 +124,7 @@ class ProfilesSchemaAndCockpitV2Tests(unittest.TestCase):
             self.assertIn('echo "AI_DEVKIT_PATH=', text)
             self.assertIn('echo "PYTHONPATH=', text)
         self.assertEqual(tmpl.format(default_branch="main", github_runner="ubuntu-latest"), live)
-        self.assertEqual(__version__, "2.7.0")
+        self.assertEqual(__version__, "2.8.0")
 
 
 if __name__ == "__main__":

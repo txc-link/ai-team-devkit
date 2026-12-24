@@ -9,6 +9,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from ai_devkit import __version__
 from ai_devkit.cli import main
 from ai_devkit.release_train import (
     check_release_train,
@@ -97,7 +98,7 @@ class TestReleaseTrain(unittest.TestCase):
 
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
-                rc_ok = main(["release-check", "--target-version", "2.7.0", "--gitops-path", str(go_dir), "--format", "json"])
+                rc_ok = main(["release-check", "--target-version", __version__, "--gitops-path", str(go_dir), "--format", "json"])
             self.assertEqual(rc_ok, 0)
             self.assertTrue(json.loads(buf.getvalue())["ok"])
 
