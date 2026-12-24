@@ -43,6 +43,11 @@ spec:
               value: "60"
             - name: RADAR_RECONCILE_SECONDS
               value: "300"
+            # Optional GitLab 19.0+ Standard Webhooks HMAC-SHA256 sub-second wakeup (set e.g. "0.0.0.0:8088" + mount signing token; poll auto-defaults to 300s when RADAR_POLL_SECONDS is omitted).
+            - name: RADAR_WEBHOOK_LISTEN
+              value: ""
+            - name: RADAR_WEBHOOK_SIGNING_TOKEN_FILE
+              value: "/run/secrets/agent/gitlab_webhook_signing_token"
             - name: RADAR_WORK_DIR
               value: "/tmp/radar"
             - name: RADAR_AUTO_TIER1

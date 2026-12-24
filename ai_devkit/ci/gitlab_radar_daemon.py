@@ -10,15 +10,17 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable, Mapping
 import urllib.parse
 
 from ..config import DevKitConfig, load_config
 from ..forge.gitlab_client import GitLabClient
-from . import health_radar, merge_queue, multica_notify, radar_daemon, radar_daemon_l4
+from . import gitlab_webhook, health_radar, merge_queue, multica_notify, radar_daemon, radar_daemon_l4
 
 DEFAULT_GITLAB_TOKEN_FILE = Path("/run/secrets/agent/gitlab_token")
+DEFAULT_WEBHOOK_SIGNING_TOKEN_FILE = Path("/run/secrets/agent/gitlab_webhook_signing_token")
 _GL_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
@@ -63,6 +65,21 @@ def read_gitlab_token(token_file: Path = DEFAULT_GITLAB_TOKEN_FILE, env: Mapping
     return ""
 
 
+def read_webhook_signing_token(
+    token_file: Path = DEFAULT_WEBHOOK_SIGNING_TOKEN_FILE, env: Mapping[str, str] | None = None
+) -> str:
+    """Read GitLab Standard Webhooks `signing_token` (`whsec_*`) from secret file first, then env."""
+    file_tok = radar_daemon.read_secret_file(token_file)
+    if file_tok:
+        return file_tok
+    src = env if env is not None else os.environ
+    for key in ("RADAR_WEBHOOK_SIGNING_TOKEN", "AI_DEVKIT_GITLAB_WEBHOOK_SIGNING_TOKEN", "GITLAB_WEBHOOK_SIGNING_TOKEN"):
+        val = str(src.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 @dataclass(frozen=True)
 class GitLabRadarDaemonConfig:
     """Runtime settings for the multi-repo GitLab MR Radar + L4 daemon."""
@@ -90,6 +107,10 @@ class GitLabRadarDaemonConfig:
     entropy_interval_seconds: int = 3600
     entropy_weekly_quota: int = 2
     entropy_tier1_auto_enqueue: bool = False
+    webhook_listen: str = ""
+    webhook_path: str = gitlab_webhook.DEFAULT_WEBHOOK_PATH
+    webhook_signing_token_file: Path = DEFAULT_WEBHOOK_SIGNING_TOKEN_FILE
+    webhook_max_skew_seconds: int = gitlab_webhook.DEFAULT_WEBHOOK_MAX_SKEW_SECONDS
 
 
 def load_gitlab_daemon_config(
@@ -109,8 +130,12 @@ def load_gitlab_daemon_config(
     auto_tier1: bool | None = None,
     auto_tier2_two_team: bool | None = None,
     dry_run: bool = False,
+    webhook_listen: str | None = None,
+    webhook_path: str | None = None,
+    webhook_signing_token_file: str | Path | None = None,
+    webhook_max_skew_seconds: int | None = None,
 ) -> GitLabRadarDaemonConfig:
-    """Build `GitLabRadarDaemonConfig` from CLI args + env defaults (fail-closed on bad URL/L4 config)."""
+    """Build `GitLabRadarDaemonConfig` from CLI args + env defaults (fail-closed on bad URL/L4/webhook config)."""
     src = env if env is not None else os.environ
     raw_api = (api_url or src.get("AI_DEVKIT_GITLAB_API_URL") or src.get("GITLAB_API_URL") or src.get("CI_API_V4_URL") or "").strip().rstrip("/")
     if not raw_api:
@@ -120,12 +145,18 @@ def load_gitlab_daemon_config(
     if raw_bots:
         radar_daemon_l4.parse_review_bots(raw_bots)
     preauth = radar_daemon_l4.parse_preauthorized_paths(src.get("RADAR_SELF_HEAL_PREAUTHORIZED_PATHS") or "")
+    eff_wh_listen = str(webhook_listen if webhook_listen is not None else src.get("RADAR_WEBHOOK_LISTEN", "")).strip()
+    if eff_wh_listen:
+        gitlab_webhook.parse_listen_address(eff_wh_listen)
+    eff_wh_path = str(webhook_path or src.get("RADAR_WEBHOOK_PATH") or gitlab_webhook.DEFAULT_WEBHOOK_PATH).strip()
+    eff_wh_skew = radar_daemon._parse_clamped_int(webhook_max_skew_seconds if webhook_max_skew_seconds is not None else src.get("RADAR_WEBHOOK_MAX_SKEW_SECONDS"), default=gitlab_webhook.DEFAULT_WEBHOOK_MAX_SKEW_SECONDS, minimum=30)
+    default_poll = gitlab_webhook.DEFAULT_WEBHOOK_FALLBACK_POLL_SECONDS if eff_wh_listen else radar_daemon.DEFAULT_POLL_SECONDS
     return GitLabRadarDaemonConfig(
         repos=parse_gitlab_repos(repos if repos is not None else src.get("RADAR_REPOS", "")),
         gitlab_api_url=raw_api,
         gitlab_server_url=server_url,
         work_dir=Path(work_dir or src.get("RADAR_WORK_DIR") or radar_daemon.DEFAULT_WORK_DIR),
-        poll_seconds=radar_daemon._parse_clamped_int(poll_seconds if poll_seconds is not None else src.get("RADAR_POLL_SECONDS"), default=radar_daemon.DEFAULT_POLL_SECONDS, minimum=radar_daemon.MIN_POLL_SECONDS),
+        poll_seconds=radar_daemon._parse_clamped_int(poll_seconds if poll_seconds is not None else src.get("RADAR_POLL_SECONDS"), default=default_poll, minimum=radar_daemon.MIN_POLL_SECONDS),
         reconcile_seconds=radar_daemon._parse_clamped_int(reconcile_seconds if reconcile_seconds is not None else src.get("RADAR_RECONCILE_SECONDS"), default=radar_daemon.DEFAULT_RECONCILE_SECONDS, minimum=radar_daemon.MIN_RECONCILE_SECONDS),
         default_branch=(default_branch or src.get("RADAR_DEFAULT_BRANCH") or "main").strip() or "main",
         gitlab_token_file=Path(gitlab_token_file or src.get("RADAR_GITLAB_TOKEN_FILE") or DEFAULT_GITLAB_TOKEN_FILE),
@@ -144,6 +175,10 @@ def load_gitlab_daemon_config(
         entropy_interval_seconds=radar_daemon._parse_clamped_int(src.get("RADAR_ENTROPY_INTERVAL_SECONDS"), default=3600, minimum=60),
         entropy_weekly_quota=radar_daemon._parse_clamped_int(src.get("RADAR_ENTROPY_WEEKLY_QUOTA"), default=2, minimum=0),
         entropy_tier1_auto_enqueue=radar_daemon._is_truthy(src.get("RADAR_ENTROPY_TIER1_AUTO_ENQUEUE"), default=False),
+        webhook_listen=eff_wh_listen,
+        webhook_path=eff_wh_path,
+        webhook_signing_token_file=Path(webhook_signing_token_file or src.get("RADAR_WEBHOOK_SIGNING_TOKEN_FILE") or DEFAULT_WEBHOOK_SIGNING_TOKEN_FILE),
+        webhook_max_skew_seconds=eff_wh_skew,
     )
 
 
@@ -262,15 +297,33 @@ def run_gitlab_daemon(
     sleep_fn: Callable[[float], None] = time.sleep,
     now_fn: Callable[[], float] = time.time,
     emit_json: bool = False,
+    on_webhook_ready: Callable[[tuple[str, int]], None] | None = None,
     **cycle_kwargs: Any,
 ) -> list[dict[str, Any]]:
-    """Run persistent multi-repo GitLab MR Radar loop (or `--once`)."""
+    """Run persistent multi-repo GitLab MR Radar loop (with optional Standard Webhooks HMAC wakeup)."""
     daemon_cfg.work_dir.mkdir(parents=True, exist_ok=True)
     cycles: list[dict[str, Any]] = []
     last_reconcile = 0.0
     limit = 1 if once else max(0, int(max_cycles))
     radar_states: dict[str, health_radar.RadarState] = {}
     cycle_kwargs.setdefault("radar_states", radar_states)
+
+    wh_server: gitlab_webhook.GitLabWebhookServer | None = None
+    wakeup_ev = threading.Event()
+    if daemon_cfg.webhook_listen and not once:
+        signing_tok = read_webhook_signing_token(daemon_cfg.webhook_signing_token_file, env)
+        if not signing_tok:
+            raise ValueError("RADAR_WEBHOOK_LISTEN enabled without signing_token (set RADAR_WEBHOOK_SIGNING_TOKEN_FILE or RADAR_WEBHOOK_SIGNING_TOKEN)")
+        wh_server = gitlab_webhook.GitLabWebhookServer(
+            daemon_cfg.webhook_listen, signing_tok, path=daemon_cfg.webhook_path,
+            watched_repos=daemon_cfg.repos, wakeup_event=wakeup_ev, max_skew_seconds=daemon_cfg.webhook_max_skew_seconds,
+        )
+        wh_server.start()
+        if on_webhook_ready is not None:
+            on_webhook_ready(wh_server.bound_address)
+
+    next_trigger = "startup"
+    pending_events: list[dict[str, Any]] = []
     try:
         while True:
             cur_now = float(now_fn())
@@ -278,12 +331,25 @@ def run_gitlab_daemon(
             if do_reconcile:
                 last_reconcile = cur_now
             summary = run_gitlab_radar_cycle(daemon_cfg, do_reconcile=do_reconcile, base_env=env, now_fn=now_fn, **cycle_kwargs)
+            if wh_server is not None:
+                summary["trigger"] = next_trigger
+                if pending_events:
+                    summary["webhook_events"] = pending_events
             cycles.append(summary)
             if emit_json:
                 print(json.dumps(summary, indent=2, ensure_ascii=False), flush=True)
             if limit and len(cycles) >= limit:
                 break
-            sleep_fn(daemon_cfg.poll_seconds)
+            if wh_server is not None:
+                woke = wakeup_ev.wait(timeout=daemon_cfg.poll_seconds)
+                wakeup_ev.clear()
+                pending_events = wh_server.drain_events()
+                next_trigger = "webhook" if (woke or pending_events) else "poll"
+            else:
+                sleep_fn(daemon_cfg.poll_seconds)
     except KeyboardInterrupt:
         print("[gitlab-radar] stopped by signal", file=sys.stderr, flush=True)
+    finally:
+        if wh_server is not None:
+            wh_server.stop()
     return cycles
