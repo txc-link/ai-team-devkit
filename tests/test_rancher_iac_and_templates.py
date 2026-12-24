@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import subprocess
+import tempfile
 import unittest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -100,11 +102,71 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         self.assertEqual(relay_rendered, relay_wf)
         self.assertIn("permissions:\n  contents: read", relay_wf)
         self.assertIn("MULTICA_TRIAGE_WEBHOOK_URL", relay_wf)
+        self.assertIn("MULTICA_TRIAGE_WEBHOOK_SECRET", relay_wf)
+        self.assertIn("actions/setup-python@v5", relay_wf)
+        self.assertIn("tools/ci/_devkit_loader.py", relay_wf)
+        self.assertIn("python3 -m ai_devkit orchestration emit-event --help", relay_wf)
+        self.assertIn("persist-credentials: false", relay_wf)
+        self.assertGreater(
+            relay_wf.index("MULTICA_TRIAGE_WEBHOOK_SECRET"),
+            relay_wf.index("Forward filtered event"),
+        )
+        self.assertGreater(
+            relay_wf.index("MULTICA_TRIAGE_WEBHOOK_URL"),
+            relay_wf.index("Forward filtered event"),
+        )
         self.assertIn("github.event.workflow_run.event == 'push'", relay_wf)
         self.assertIn("github.event.workflow_run.head_repository.full_name == github.repository", relay_wf)
         self.assertIn("%{http_code}", relay_wf)
-        for run_block in re.findall(r"run:\s*\|?\n((?:[ ]{10,}.*\n)+)", relay_wf):
-            self.assertNotIn("${{ github.event.", run_block)
+        run_blocks = re.findall(r"run:\s*\|?\n((?:[ ]{10,}.*\n)+)", relay_wf)
+        self.assertEqual(len(run_blocks), 2)
+        for run_block in run_blocks:
+            self.assertNotIn("${{", run_block)
+            chk = subprocess.run(["bash", "-n"], input=run_block, text=True, capture_output=True)
+            self.assertEqual(chk.returncode, 0, chk.stderr)
+        fwd_script = "\n".join(line[10:] for line in run_blocks[1].splitlines())
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            stub_bin = tdir / "bin"
+            stub_bin.mkdir()
+            (stub_bin / "python3").write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            marker = tdir / "curl_args.txt"
+            (stub_bin / "curl").write_text(
+                f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{marker}'\n",
+                encoding="utf-8",
+            )
+            (stub_bin / "python3").chmod(0o755)
+            (stub_bin / "curl").chmod(0o755)
+            ev_file = tdir / "event.json"
+            ev_file.write_text("{}", encoding="utf-8")
+            base_env = {
+                "PATH": f"{stub_bin}:/bin:/usr/bin",
+                "MULTICA_TRIAGE_WEBHOOK_URL": "https://example.invalid/hook",
+                "GH_EVENT_NAME": "issues",
+                "GH_DELIVERY_ID": "1-1",
+                "GH_REPOSITORY": "acme/demo",
+                "GH_HEAD_SHA": "abc1234",
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_RUN_ID": "1",
+                "GITHUB_EVENT_PATH": str(ev_file),
+            }
+            fail_res = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", fwd_script],
+                env={**base_env, "MULTICA_TRIAGE_WEBHOOK_SECRET": "dummy-hmac-" + "val"},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(fail_res.returncode, 0)
+            self.assertIn("FAIL: MULTICA_TRIAGE_WEBHOOK_SECRET is set", fail_res.stderr)
+            self.assertFalse(marker.exists())
+            ok_res = subprocess.run(
+                ["bash", "-eo", "pipefail", "-c", fwd_script],
+                env={**base_env, "MULTICA_TRIAGE_WEBHOOK_SECRET": ""},
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(ok_res.returncode, 0, ok_res.stderr)
+            self.assertIn(f"@{ev_file}", marker.read_text(encoding="utf-8"))
 
         agents_tmpl = (REPO_ROOT / "ai_devkit" / "templates" / "AGENTS.md.tmpl").read_text(encoding="utf-8")
         autopilot_skill = (
@@ -120,7 +182,7 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
             REPO_ROOT / "deploy" / "rancher" / "multica" / "github-pr-radar.example.yaml"
         ).read_text(encoding="utf-8")
         self.assertIn('command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon"]', radar_yaml)
-        self.assertIn("multica-agent-runtime:devkit2.5.2", radar_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.7.0", radar_yaml)
         self.assertNotIn("configMap", radar_yaml)
         self.assertNotIn("radar-loop.py", radar_yaml)
         self.assertNotIn("git clone", radar_yaml)
@@ -128,22 +190,22 @@ class RancherIaCAndTemplatesTests(unittest.TestCase):
         agent_df = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "Dockerfile.agent-runtime"
         ).read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.5.2", agent_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.7.0", agent_df)
         self.assertIn("ai_devkit.__version__ == os.environ['AI_DEVKIT_VERSION']", agent_df)
         self.assertIn("radar-daemon --help", agent_df)
 
         arc_df = (REPO_ROOT / "deploy" / "rancher" / "arc" / "Dockerfile.arc-runner").read_text(encoding="utf-8")
-        self.assertIn("ARG AI_DEVKIT_VERSION=2.5.2", arc_df)
+        self.assertIn("ARG AI_DEVKIT_VERSION=2.7.0", arc_df)
 
         runner_vals = (
             REPO_ROOT / "deploy" / "rancher" / "arc" / "values-runner.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("arc-runner:2.339.1-devkit2.5.2", runner_vals)
+        self.assertIn("arc-runner:2.339.1-devkit2.7.0", runner_vals)
 
         runtime_yaml = (
             REPO_ROOT / "deploy" / "rancher" / "multica" / "multica-agent-runtime.example.yaml"
         ).read_text(encoding="utf-8")
-        self.assertIn("multica-agent-runtime:devkit2.5.2", runtime_yaml)
+        self.assertIn("multica-agent-runtime:devkit2.7.0", runtime_yaml)
 
         build_wf = (REPO_ROOT / ".github" / "workflows" / "build-rancher-images.yml").read_text(encoding="utf-8")
         for needle in (

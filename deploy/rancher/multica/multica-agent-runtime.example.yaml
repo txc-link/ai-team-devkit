@@ -21,7 +21,7 @@ spec:
         fsGroup: 1002
       containers:
         - name: magpie-hub
-          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.5.2
+          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.7.0
           imagePullPolicy: IfNotPresent
           command: ["bash", "/opt/scripts/start-magpie.sh"]
           ports:
@@ -44,7 +44,7 @@ spec:
               mountPath: /run/secrets/agent
               readOnly: true
         - name: multica-daemon
-          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.5.2
+          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.7.0
           imagePullPolicy: IfNotPresent
           command: ["bash", "/opt/scripts/start-daemon.sh"]
           env:
