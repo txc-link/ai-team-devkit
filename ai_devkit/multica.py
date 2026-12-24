@@ -22,6 +22,16 @@ import urllib.error
 import urllib.request
 
 from .config import DevKitConfig
+from .t3_context import (
+    T3_CONTEXT_MARKER_PREFIX,
+    T3_CONTEXT_URI_PREFIXES,
+    format_t3_context_anchor,
+    merge_t3_context_anchors,
+    parse_t3_context_anchor,
+    upsert_t3_context_anchor,
+    validate_t3_context,
+    validate_t3_context_uri,
+)
 
 BRANCH_MARKER_PREFIX = "gitlab-branch-mirror"
 GH_BRANCH_MARKER_PREFIX = "github-branch-mirror"
@@ -384,6 +394,7 @@ def build_local_wip_card_payload(
     ahead: int,
     dirty: int,
     harness: str = "t3-code",
+    t3_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build unassigned `in_progress` WIP card payload compatible with CI in-place MR promotion."""
     clean_subj = " ".join((subject or "").split())
@@ -411,6 +422,8 @@ def build_local_wip_card_payload(
             f"- **最近提交**：{clean_subj if ahead > 0 else '（尚无本地提交，正在编辑中）'}",
         ]
     )
+    if t3_context:
+        desc = upsert_t3_context_anchor(desc, t3_context)
     return {"title": title, "description": desc, "status": "in_progress", "priority": "medium"}
 
 
@@ -533,6 +546,8 @@ def upsert_branch_wip(
     wt_path: Path,
     dry_run: bool = False,
     allow_foreign_repo: bool = False,
+    thread_id: str = "",
+    context_uri: str = "",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     if not branch or branch in DEFAULT_SKIP_BRANCHES:
@@ -541,9 +556,25 @@ def upsert_branch_wip(
         ok, detail = verify_repo_project_identity(cfg)
         if not ok:
             return {"ok": False, "error": detail}
+    src = env if env is not None else os.environ
+    eff_tid = (thread_id or str(src.get("T3_THREAD_ID") or "")).strip()
+    eff_uri = (context_uri or str(src.get("T3_CONTEXT_URI") or "")).strip()
+    if eff_uri:
+        ok_u, u_err = validate_t3_context_uri(eff_uri)
+        if not ok_u:
+            return {"ok": False, "error": f"invalid T3_CONTEXT_URI: {u_err}"}
+    incoming_ctx: dict[str, Any] | None = None
+    if eff_tid or eff_uri:
+        raw_ctx = {"thread_id": eff_tid, "branch": branch, "context_uri": eff_uri}
+        ok_c, clean_c, c_err = validate_t3_context(raw_ctx)
+        if not ok_c:
+            return {"ok": False, "error": f"invalid t3-context: {c_err}"}
+        incoming_ctx = clean_c
 
     state = inspect_worktree_state(wt_path, branch, cfg.default_branch)
-    payload = build_local_wip_card_payload(cfg, **state)
+    payload = build_local_wip_card_payload(
+        cfg, **state, t3_context=merge_t3_context_anchors(None, incoming_ctx, branch=branch) if incoming_ctx else None
+    )
     url, ws_id, token = cfg.resolve_multica_auth(env)
     matched_proj_name = ""
     wip_pid: str | None = None
@@ -574,6 +605,10 @@ def upsert_branch_wip(
             "status": existing.get("status"),
         }
     if existing:
+        existing_ctx = parse_t3_context_anchor(str(existing.get("description") or ""))
+        merged_ctx = merge_t3_context_anchors(existing_ctx, incoming_ctx, branch=branch)
+        if merged_ctx:
+            payload["description"] = upsert_t3_context_anchor(payload["description"], merged_ctx)
         put_payload = {**payload, "project_id": wip_pid} if (wip_pid and not existing.get("project_id")) else payload
         updated = multica_request(url, token, ws_id, "PUT", f"/api/issues/{existing['id']}", put_payload)
         return {"ok": True, "action": "updated", "identifier": updated.get("identifier") or existing.get("identifier")}

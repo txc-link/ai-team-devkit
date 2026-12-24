@@ -6,7 +6,13 @@ import re
 from typing import Any, Callable, Mapping
 
 from ..config import DevKitConfig
-from ..multica import LOCAL_WORKTREE_MARKER, resolve_multica_project_id
+from ..multica import (
+    LOCAL_WORKTREE_MARKER,
+    merge_t3_context_anchors,
+    parse_t3_context_anchor,
+    resolve_multica_project_id,
+    upsert_t3_context_anchor,
+)
 
 GH_SYNC_START = "<!-- github-ci-sync:start -->"
 GH_SYNC_END = "<!-- github-ci-sync:end -->"
@@ -57,7 +63,7 @@ def _upsert_sync_block(existing_desc: str, sync_block: str) -> str:
     block = f"{GH_SYNC_START}\n{sync_block.strip()}\n{GH_SYNC_END}"
     pattern = re.compile(rf"{re.escape(GH_SYNC_START)}.*?{re.escape(GH_SYNC_END)}", flags=re.S)
     if pattern.search(existing_desc):
-        return pattern.sub(block, existing_desc).strip()
+        return pattern.sub(lambda _m: block, existing_desc).strip()
     return (existing_desc.rstrip() + "\n\n" + block).strip() if existing_desc.strip() else block
 
 
@@ -98,13 +104,19 @@ def reconcile_multica_board_impl(
         if warn_fn is not None:
             warn_fn(msg)
 
-    def _apply_update(it: dict[str, Any], pr_label: str, cur: str, target: str, summary: str, project_id: str | None = None) -> None:
+    def _apply_update(
+        it: dict[str, Any], pr_label: str, cur: str, target: str, summary: str,
+        project_id: str | None = None, *, t3_context: Mapping[str, Any] | None = None,
+    ) -> None:
+        new_desc = _upsert_sync_block(str(it.get("description") or ""), summary)
+        if t3_context:
+            new_desc = upsert_t3_context_anchor(new_desc, t3_context)
         if not dry_run:
-            new_desc = _upsert_sync_block(str(it.get("description") or ""), summary)
             body: dict[str, Any] = {"title": it.get("title"), "description": new_desc, "status": target}
             if project_id and not it.get("project_id"):
                 body["project_id"] = project_id
             request_fn(url, token, ws_id, "PUT", f"/api/issues/{it['id']}", body)
+            it["description"] = new_desc
         row = {"identifier": str(it.get("identifier") or ""), "pr": pr_label, "from": cur, "to": target}
         if project_id and not it.get("project_id"):
             row["project_id"] = project_id
@@ -113,6 +125,7 @@ def reconcile_multica_board_impl(
     # Pre-index active fix sub-cards per PR so superseded rounds can be cancelled cleanly.
     latest_fix_by_pr: dict[int, tuple[tuple[str, int], str]] = {}
     mirrored_prs: set[int] = set()
+    pr_mirror_cards: dict[int, dict[str, Any]] = {}
     wip_candidates: list[tuple[dict[str, Any], str]] = []
     pr_cards: list[tuple[dict[str, Any], int, bool, str]] = []
 
@@ -126,6 +139,7 @@ def reconcile_multica_board_impl(
         if m_pr and m_pr.group(1).lower() == repo.lower():
             pr_num = int(m_pr.group(2))
             mirrored_prs.add(pr_num)
+            pr_mirror_cards.setdefault(pr_num, it)
             pr_cards.append((it, pr_num, False, ""))
         elif m_fix and m_fix.group(1).lower() == repo.lower():
             pr_num = int(m_fix.group(2))
@@ -140,6 +154,7 @@ def reconcile_multica_board_impl(
             if m_url:
                 pr_num = int(m_url.group(1))
                 mirrored_prs.add(pr_num)
+                pr_mirror_cards.setdefault(pr_num, it)
                 pr_cards.append((it, pr_num, False, ""))
             else:
                 m_br = BRANCH_MIRROR_RE.search(desc)
@@ -213,8 +228,16 @@ def reconcile_multica_board_impl(
                         raw_f = ()
                 pr_files = [str(f) for f in raw_f] if isinstance(raw_f, (list, tuple)) else []
                 resolved_pid = resolve_multica_project_id(cfg, labels=sorted(labels_low), paths=pr_files, projects=remote_projects)
+        merged_ctx: dict[str, Any] | None = None
+        card_ctx: dict[str, Any] | None = None
+        if not is_fix:
+            card_ctx = parse_t3_context_anchor(str(it.get("description") or ""))
+            pr_ctx = parse_t3_context_anchor(str(pr.get("body") or ""))
+            merged_ctx = merge_t3_context_anchors(card_ctx, pr_ctx, branch=str(head_obj.get("ref") or ""), pr=pr_num)
         if target and target != cur:
-            _apply_update(it, str(pr_num), cur, target, f"- **看板对账同步**（`{now_iso}`）：{note}", project_id=resolved_pid)
+            _apply_update(it, str(pr_num), cur, target, f"- **看板对账同步**（`{now_iso}`）：{note}", project_id=resolved_pid, t3_context=merged_ctx)
+        elif not is_fix and state == "open" and merged_ctx and merged_ctx != card_ctx:
+            _apply_update(it, str(pr_num), cur, cur, f"- **T3 上下文锚点同步**（`{now_iso}`）：合并 PR `#{pr_num}` 上下文锚点", project_id=resolved_pid, t3_context=merged_ctx)
         elif resolved_pid:
             if not dry_run:
                 request_fn(url, token, ws_id, "PUT", f"/api/issues/{it['id']}", {"title": it.get("title"), "description": it.get("description"), "status": cur, "project_id": resolved_pid})
@@ -250,6 +273,13 @@ def reconcile_multica_board_impl(
                 elif open_pr is not None:
                     pnum_i = open_pr.get("number")
                     if isinstance(pnum_i, int) and pnum_i in mirrored_prs:
+                        wip_ctx = parse_t3_context_anchor(str(it.get("description") or ""))
+                        pr_card = pr_mirror_cards.get(pnum_i)
+                        if wip_ctx and pr_card is not None:
+                            pc_ctx = parse_t3_context_anchor(str(pr_card.get("description") or ""))
+                            m_ctx = merge_t3_context_anchors(pc_ctx, wip_ctx, branch=br, pr=pnum_i)
+                            if m_ctx and m_ctx != pc_ctx:
+                                _apply_update(pr_card, str(pnum_i), str(pr_card.get("status") or "").lower(), str(pr_card.get("status") or "").lower(), f"- **T3 上下文锚点继承**（`{now_iso}`）：自 `[WIP]` 分支 `{br}` 继承锚点", t3_context=m_ctx)
                         _apply_update(
                             it, str(pnum_i), cur, "cancelled",
                             f"- **看板对账同步**（`{now_iso}`）：分支 `{br}` 已有 `[PR #{pnum_i}]` 镜像卡，旧 `[WIP]` 卡收敛为 `cancelled`",
