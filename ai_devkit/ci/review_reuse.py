@@ -152,7 +152,7 @@ def try_reuse_completed_review(
             continue
         review_jobs = [
             j for j in jobs
-            if str(j.get("name") or "") in ("mr-ai-review", "pr-ai-review", "heterogeneous-ai-review")
+            if str(j.get("name") or "") in ("mr-ai-review", "pr-ai-review", "heterogeneous-ai-review", "two-team-independent-review")
             and str(j.get("status") or "") == "success"
         ]
         if not review_jobs:

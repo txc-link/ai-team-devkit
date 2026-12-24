@@ -233,7 +233,7 @@ def fetch_gitlab_mr_artifact_patch_id(
         rev_jobs = [
             j for j in (jobs if isinstance(jobs, list) else [])
             if isinstance(j, Mapping)
-            and str(j.get("name") or "") in ("mr-ai-review", "heterogeneous-ai-review")
+            and str(j.get("name") or "") in ("mr-ai-review", "heterogeneous-ai-review", "two-team-independent-review")
             and str(j.get("status") or "") == "success"
         ]
         if not rev_jobs:

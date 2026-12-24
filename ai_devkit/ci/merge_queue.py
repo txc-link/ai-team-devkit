@@ -161,7 +161,8 @@ def _fetch_mr_ai_p1(
             jobs = _fetch_paginated_client(client, f"projects/{project_id}/pipelines/{pipe_id}/jobs", max_pages=3)
             review_jobs = [
                 j for j in jobs
-                if str(j.get("name") or "") in ("mr-ai-review", "heterogeneous-ai-review") and j.get("status") == "success"
+                if str(j.get("name") or "") in ("mr-ai-review", "heterogeneous-ai-review", "two-team-independent-review")
+                and j.get("status") == "success"
             ]
             if review_jobs:
                 latest = max(review_jobs, key=lambda j: int(j.get("id") or 0))
