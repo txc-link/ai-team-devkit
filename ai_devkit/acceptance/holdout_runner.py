@@ -18,6 +18,7 @@ import urllib.parse
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
 _SCRUB_ENV = frozenset({"PYTHONPATH", "PYTHONSTARTUP", "PYTHONHOME", "PYTEST_PLUGINS", "PYTEST_ADDOPTS"})
 _VALID_RUNNERS = frozenset({"python", "unittest", "custom"})
+_MANAGED_SENTINEL = ".git/devkit-holdout-managed"
 
 
 @dataclass(frozen=True)
@@ -135,11 +136,16 @@ def checkout_holdout_repo(
     errors = validate_holdout_config(cfg, allow_local_repo=allow_local_repo)
     if errors:
         return False, repo_root / ".holdout", ",".join(errors)
+    if (repo_root.resolve() / cfg.mount_path).is_symlink():
+        return False, repo_root / cfg.mount_path, "mount_path_is_symlink"
     try:
         mount_dir = _resolve_mount_dir(repo_root, cfg.mount_path)
     except ValueError:
         return False, repo_root / ".holdout", "mount_path_escapes_repo_root"
     if mount_dir.exists():
+        is_empty_dir = mount_dir.is_dir() and not any(mount_dir.iterdir())
+        if not ((mount_dir / _MANAGED_SENTINEL).is_file() or is_empty_dir):
+            return False, mount_dir, "mount_path_not_empty_or_unmanaged"
         shutil.rmtree(mount_dir)
     mount_dir.mkdir(parents=True, exist_ok=True)
     remote = _remote_url(cfg.repo, git_host, allow_local_repo)
@@ -152,11 +158,13 @@ def checkout_holdout_repo(
         ["git", "-C", str(mount_dir), *auth_args, "fetch", "--depth", "1", remote, cfg.ref],
         ["git", "-C", str(mount_dir), "checkout", "--detach", "-q", "FETCH_HEAD"],
     )
-    for cmd in steps:
+    for idx, cmd in enumerate(steps):
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
         if proc.returncode != 0:
             err = _scrub((proc.stderr or proc.stdout).strip()[:400], token)
             return False, mount_dir, f"checkout_failed:{err}"
+        if idx == 0:
+            (mount_dir / _MANAGED_SENTINEL).write_text("1\n", encoding="utf-8")
     return True, mount_dir, ""
 
 

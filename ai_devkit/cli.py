@@ -13,6 +13,7 @@ from .blueprint import BLUEPRINTS, run_blueprint
 from .ci.cli_subcommands import register_ci_subcommands
 from .config import load_config
 from .dev_cli_subcommands import register_dev_subcommands
+from .orchestration.cli_subcommands import register_orchestration_subcommands
 from .gates.engine import format_gate_output, run_gates
 from .loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_bypass
 from .multica import (
@@ -341,6 +342,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     register_dev_subcommands(sub, _load)
     register_ci_subcommands(sub, _load)
+    register_orchestration_subcommands(sub, _load)
 
     return p
 
