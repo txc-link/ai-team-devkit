@@ -67,6 +67,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         work_item_prefix=args.prefix,
         forge=args.forge,
         gitlab_host=args.gitlab_host,
+        gitlab_scheme=args.gitlab_scheme,
         gitlab_project_id=args.gitlab_project_id,
         github_repo=args.github_repo,
         github_runner=args.github_runner,
@@ -319,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--prefix", default="TASK", help="Work item prefix, e.g. PROJ")
     p_init.add_argument("--forge", choices=("gitlab", "github", "dual"), default="gitlab")
     p_init.add_argument("--gitlab-host", default="")
+    p_init.add_argument("--gitlab-scheme", choices=("https", "http"), default="https")
     p_init.add_argument("--gitlab-project-id", default="")
     p_init.add_argument("--github-repo", default="")
     p_init.add_argument("--github-runner", default="ubuntu-latest")

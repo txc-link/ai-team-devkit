@@ -178,6 +178,7 @@ def _render_config_yaml(
     ci_python_image: str,
     runner_tags: list[str],
     required_skills: list[str],
+    gitlab_scheme: str = "https",
     project_profile: str = "",
     project_stacks: list[str] | None = None,
     ci_test_command: str = "",
@@ -202,7 +203,15 @@ def _render_config_yaml(
     req_ti_s = "true" if require_test_integrity else "false"
     req_ap_s = "true" if require_allowed_paths else "false"
     env_prefix = "".join(ch if ch.isalnum() else "_" for ch in project_name.upper()).strip("_") or "AI_DEVKIT"
-    api_url = f"https://{gitlab_host}/api/v4" if gitlab_host else ""
+    raw_gl_host = gitlab_host.strip().rstrip("/")
+    eff_scheme = gitlab_scheme.strip().lower() if str(gitlab_scheme or "").strip().lower() in ("http", "https") else "https"
+    if raw_gl_host.lower().startswith("http://"):
+        eff_scheme = "http"
+        raw_gl_host = raw_gl_host[7:].strip("/")
+    elif raw_gl_host.lower().startswith("https://"):
+        eff_scheme = "https"
+        raw_gl_host = raw_gl_host[8:].strip("/")
+    api_url = f"{eff_scheme}://{raw_gl_host}/api/v4" if raw_gl_host else ""
     forge_val = forge if forge in ("gitlab", "github", "dual") else "auto"
     return "\n".join(
         [
@@ -220,7 +229,7 @@ def _render_config_yaml(
             f'  provider: "{forge_val}"',
             "",
             "gitlab:",
-            f'  host: "{gitlab_host}"',
+            f'  host: "{raw_gl_host}"',
             f'  api_url: "{api_url}"',
             f'  project_id: "{gitlab_project_id}"',
             f'  ci_python_image: "{ci_python_image}"',
@@ -295,6 +304,7 @@ def init_repository(
     work_item_prefix: str = "TASK",
     forge: str = "gitlab",
     gitlab_host: str = "",
+    gitlab_scheme: str = "https",
     gitlab_project_id: str = "",
     github_repo: str = "",
     github_runner: str = "ubuntu-latest",
@@ -351,6 +361,7 @@ def init_repository(
         work_item_prefix=work_item_prefix.upper(),
         forge=eff_forge,
         gitlab_host=gitlab_host.strip(),
+        gitlab_scheme=gitlab_scheme,
         gitlab_project_id=gitlab_project_id.strip(),
         github_repo=github_repo.strip(),
         github_runner=github_runner.strip() or "ubuntu-latest",

@@ -127,6 +127,110 @@ class GitHubWorkflowAdapter:
         return DispatchResult(False, self.backend_name, "unsupported", external_id=external_id, detail="cancel_unsupported")
 
 
+class GitLabPipelineAdapter:
+    """Zero-external-platform GitLab pipeline/trigger orchestration fallback (parity with GitHubWorkflowAdapter)."""
+
+    backend_name = "gitlab_pipeline"
+
+    def __init__(
+        self,
+        project_id: str | int,
+        *,
+        api_url: str = "",
+        token: str = "",
+        trigger_token: str = "",
+        ref: str = "main",
+    ) -> None:
+        raw_proj = str(project_id or "").strip().strip("/")
+        self.project_id = raw_proj
+        self.encoded_project_id = urllib.parse.quote(raw_proj, safe="") if "/" in raw_proj else raw_proj
+        self.api_url = str(api_url or "").strip().rstrip("/")
+        self.token = str(token or "").strip()
+        self.trigger_token = str(trigger_token or "").strip()
+        self.ref = (ref or "main").strip()
+
+    def submit(self, task: TaskSpec) -> DispatchResult:
+        if not (self.encoded_project_id and self.api_url and (self.trigger_token or self.token)):
+            return DispatchResult(False, self.backend_name, "error", detail="gitlab_pipeline_unconfigured")
+        eff_ref = (task.ref or self.ref or "main").strip()
+        variables = {
+            "AI_DEVKIT_TASK_ID": task.task_id[:120],
+            "AI_DEVKIT_TASK_KIND": task.kind,
+            "AI_DEVKIT_MR_IID": str(task.metadata.get("mr_iid") or task.metadata.get("pr_number") or ""),
+            "AI_DEVKIT_HEAD_BRANCH": task.ref,
+            "AI_DEVKIT_AGENT": task.agent,
+        }
+        if self.trigger_token:
+            url = f"{self.api_url}/projects/{self.encoded_project_id}/trigger/pipeline"
+            form: list[tuple[str, str]] = [("token", self.trigger_token), ("ref", eff_ref)]
+            for k, v in variables.items():
+                if v:
+                    form.append((f"variables[{k}]", v))
+            req = urllib.request.Request(
+                url,
+                data=urllib.parse.urlencode(form).encode("utf-8"),
+                method="POST",
+                headers={"Content-Type": "application/x-www-form-urlencoded", "User-Agent": "ai-team-devkit/orchestration"},
+            )
+        else:
+            url = f"{self.api_url}/projects/{self.encoded_project_id}/pipeline"
+            body = json.dumps({
+                "ref": eff_ref,
+                "variables": [{"key": k, "value": v} for k, v in variables.items() if v],
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                url,
+                data=body,
+                method="POST",
+                headers={"PRIVATE-TOKEN": self.token, "Content-Type": "application/json", "User-Agent": "ai-team-devkit/orchestration"},
+            )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                pid = str(parsed.get("id") or "") if isinstance(parsed, dict) else ""
+                p_url = str(parsed.get("web_url") or "") if isinstance(parsed, dict) else ""
+                p_st = str(parsed.get("status") or resp.status) if isinstance(parsed, dict) else str(resp.status)
+                return DispatchResult(True, self.backend_name, "dispatched", external_id=pid, status=p_st, url=p_url)
+        except urllib.error.HTTPError as exc:
+            return DispatchResult(False, self.backend_name, "error", detail=f"http_{exc.code}")
+        except Exception as exc:
+            return DispatchResult(False, self.backend_name, "error", detail=type(exc).__name__)
+
+    def observe(self, external_id: str) -> DispatchResult:
+        if not (self.encoded_project_id and self.api_url and self.token and str(external_id or "").strip()):
+            return DispatchResult(False, self.backend_name, "unsupported", external_id=external_id, detail="observe_requires_api_token")
+        url = f"{self.api_url}/projects/{self.encoded_project_id}/pipelines/{urllib.parse.quote(str(external_id).strip(), safe='')}"
+        req = urllib.request.Request(url, method="GET", headers={"PRIVATE-TOKEN": self.token, "User-Agent": "ai-team-devkit/orchestration"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                st = str(parsed.get("status") or "") if isinstance(parsed, dict) else ""
+                p_url = str(parsed.get("web_url") or "") if isinstance(parsed, dict) else ""
+                return DispatchResult(True, self.backend_name, "observed", external_id=str(external_id), status=st, url=p_url)
+        except urllib.error.HTTPError as exc:
+            return DispatchResult(False, self.backend_name, "error", external_id=str(external_id), detail=f"http_{exc.code}")
+        except Exception as exc:
+            return DispatchResult(False, self.backend_name, "error", external_id=str(external_id), detail=type(exc).__name__)
+
+    def steer(self, external_id: str, note: str) -> DispatchResult:
+        return DispatchResult(False, self.backend_name, "unsupported", external_id=external_id, detail="steer_unsupported")
+
+    def cancel(self, external_id: str) -> DispatchResult:
+        if not (self.encoded_project_id and self.api_url and self.token and str(external_id or "").strip()):
+            return DispatchResult(False, self.backend_name, "unsupported", external_id=external_id, detail="cancel_requires_api_token")
+        url = f"{self.api_url}/projects/{self.encoded_project_id}/pipelines/{urllib.parse.quote(str(external_id).strip(), safe='')}/cancel"
+        req = urllib.request.Request(url, data=b"", method="POST", headers={"PRIVATE-TOKEN": self.token, "User-Agent": "ai-team-devkit/orchestration"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                parsed = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                st = str(parsed.get("status") or "canceled") if isinstance(parsed, dict) else "canceled"
+                return DispatchResult(True, self.backend_name, "cancelled", external_id=str(external_id), status=st)
+        except urllib.error.HTTPError as exc:
+            return DispatchResult(False, self.backend_name, "error", external_id=str(external_id), detail=f"http_{exc.code}")
+        except Exception as exc:
+            return DispatchResult(False, self.backend_name, "error", external_id=str(external_id), detail=type(exc).__name__)
+
+
 class WebhookAdapter:
     backend_name = "webhook"
 
@@ -173,6 +277,10 @@ def build_dispatcher(cfg: DevKitConfig, *, backend: str = "", env: Mapping[str, 
         gh_api, gh_repo, gh_tok = cfg.resolve_github_auth(src)
         wf = str(src.get("AI_DEVKIT_FIX_WORKFLOW") or cfg.review_fix_workflow or "agent-autofix.yml").strip()
         adapter = GitHubWorkflowAdapter(gh_repo, gh_tok, workflow=wf, ref=cfg.default_branch, api_url=gh_api)
+    elif choice == "gitlab_pipeline":
+        gl_api, gl_proj, gl_tok = cfg.resolve_gitlab_auth(src)
+        trig_tok = str(src.get("AI_DEVKIT_GITLAB_TRIGGER_TOKEN") or src.get("GITLAB_TRIGGER_TOKEN") or "").strip()
+        adapter = GitLabPipelineAdapter(gl_proj, api_url=gl_api, token=gl_tok, trigger_token=trig_tok, ref=cfg.default_branch)
     else:
         adapter = MulticaAdapter(mc_url, mc_tok, mc_ws, cfg.multica_workspace_slug)
     if getattr(cfg, "orchestration_budget", None):

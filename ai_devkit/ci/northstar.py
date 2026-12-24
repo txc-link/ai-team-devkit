@@ -25,7 +25,9 @@ from .northstar_escape import (
     compute_auto_merge_escape_metrics,
     is_auto_merged_candidate,
     is_revert_or_hotfix_pr,
+    post_northstar_gitlab_issue as _post_northstar_gitlab_issue,
     post_risk_advisory_github_issue,
+    post_risk_advisory_gitlab_issue,
     render_escape_markdown_section,
 )
 from .review_feedback import collect_ai_review_feedback, collect_ai_review_feedback_github
@@ -744,3 +746,18 @@ def post_northstar_github_issue(cfg: DevKitConfig, digest: dict[str, Any], *, en
     title = f"[Northstar] {cfg.project_name} AI 工程效能周报（{week_key}）"
     res = gh.create_or_find_issue(title=title, body=body, labels=["northstar-report"], dedup_marker=marker)
     return {"posted": True, **res}
+
+
+def post_northstar_gitlab_issue(
+    cfg: DevKitConfig,
+    digest: dict[str, Any],
+    *,
+    env: Mapping[str, str] | None = None,
+    gitlab_client: Any = None,
+    api_url: str = "",
+    project_id: str = "",
+) -> dict[str, Any]:
+    return _post_northstar_gitlab_issue(
+        cfg, digest, markdown=render_weekly_markdown(digest), env=env,
+        gitlab_client=gitlab_client, api_url=api_url, project_id=project_id,
+    )
