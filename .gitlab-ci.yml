@@ -1,0 +1,185 @@
+# Native parameterized GitLab CI/CD pipeline for ai-team-devkit (zero hardcoded hosts/orgs/secrets).
+# Requires group/project CI variable `AI_DEVKIT_CI_IMAGE` pointing to a pre-baked image built from
+# `deploy/rancher/gitlab/Dockerfile.gitlab-ci` (python3 >= 3.11, git, gitleaks, pinned ai_devkit).
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG'
+    - if: '$CI_PIPELINE_SOURCE == "web" || $CI_PIPELINE_SOURCE == "schedule"'
+
+default:
+  image: "${AI_DEVKIT_CI_IMAGE}"
+  tags:
+    - docker
+    - linux
+  interruptible: true
+
+variables:
+  PYTHONDONTWRITEBYTECODE: "1"
+  PYTHONUNBUFFERED: "1"
+  GIT_DEPTH: "0"
+  GET_SOURCES_ATTEMPTS: "3"
+
+stages:
+  - gates
+  - review
+  - notify
+
+conflict-fast-fail:
+  stage: gates
+  variables:
+    PYTHONSAFEPATH: "1"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - |
+      set -eu
+      unset AI_REVIEW_API_KEY AI_REVIEW_ALT_API_KEY AI_DEVKIT_REVIEWER_BOT_TOKEN AI_DEVKIT_REVIEW_HMAC_SECRET AI_DEVKIT_MULTICA_TOKEN MULTICA_TOKEN || true
+      command -v git >/dev/null 2>&1 || { echo "[devkit-ci] ERROR: git missing from AI_DEVKIT_CI_IMAGE" >&2; exit 1; }
+      python3 -P -c "import os, pathlib, ai_devkit; ws = pathlib.Path(os.environ.get('CI_PROJECT_DIR', os.getcwd())).resolve(); mod = pathlib.Path(ai_devkit.__file__).resolve(); assert ws not in mod.parents and mod != ws, f'refusing workspace ai_devkit: {mod}'"
+      if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then
+        git fetch --no-tags origin "+refs/heads/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" || true
+      fi
+      if [ -n "${CI_DEFAULT_BRANCH:-}" ] && [ "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" != "${CI_DEFAULT_BRANCH}" ]; then
+        git fetch --no-tags origin "+refs/heads/${CI_DEFAULT_BRANCH}:refs/remotes/origin/${CI_DEFAULT_BRANCH}" || true
+      fi
+      python3 -P -m ai_devkit ci conflict-fast-fail
+
+gates-and-tests:
+  stage: gates
+  variables:
+    PYTHONPATH: "."
+  script:
+    - |
+      set -eu
+      unset AI_REVIEW_API_KEY AI_REVIEW_ALT_API_KEY AI_DEVKIT_REVIEWER_BOT_TOKEN AI_DEVKIT_REVIEW_HMAC_SECRET AI_DEVKIT_MULTICA_TOKEN MULTICA_TOKEN || true
+      command -v git >/dev/null 2>&1 || { echo "[devkit-ci] ERROR: git missing from AI_DEVKIT_CI_IMAGE" >&2; exit 1; }
+      case "$(printf '%s' "${AI_DEVKIT_ALLOW_DEV_VERSION:-}" | tr '[:upper:]' '[:lower:]')" in
+        1|true|yes|on)
+          echo "[devkit-loader] ERROR: AI_DEVKIT_ALLOW_DEV_VERSION is forbidden in CI (fail-closed)" >&2
+          exit 1
+          ;;
+      esac
+      if [ -n "${CI_MERGE_REQUEST_IID:-}" ]; then
+        if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then
+          git fetch --no-tags origin "+refs/heads/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" || true
+        fi
+        if [ -n "${CI_DEFAULT_BRANCH:-}" ] && [ "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" != "${CI_DEFAULT_BRANCH}" ]; then
+          git fetch --no-tags origin "+refs/heads/${CI_DEFAULT_BRANCH}:refs/remotes/origin/${CI_DEFAULT_BRANCH}" || true
+        fi
+        if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] && ! git cat-file -e "${CI_MERGE_REQUEST_DIFF_BASE_SHA}^{commit}" 2>/dev/null; then
+          git fetch --no-tags origin "${CI_MERGE_REQUEST_DIFF_BASE_SHA}" || true
+        fi
+      fi
+    - python3 -m ai_devkit gates --format agent
+    - python3 -m ai_devkit onboard --skip-gates
+    - |
+      set -eu
+      if ! command -v gitleaks >/dev/null 2>&1; then
+        ARCH="$(uname -m)"
+        if [ "${ARCH}" != "x86_64" ] || ! command -v curl >/dev/null 2>&1 || ! command -v sha256sum >/dev/null 2>&1; then
+          echo "[gitleaks] ERROR: gitleaks binary missing from AI_DEVKIT_CI_IMAGE (fail-closed)" >&2
+          exit 1
+        fi
+        GITLEAKS_SHA256="fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e"
+        GL_DIR="${TMPDIR:-/tmp}/gitleaks-8.24.2"
+        TGZ="${TMPDIR:-/tmp}/gitleaks.tgz"
+        mkdir -p "${GL_DIR}"
+        curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v8.24.2/gitleaks_8.24.2_linux_x64.tar.gz" -o "${TGZ}"
+        printf '%s  %s\n' "${GITLEAKS_SHA256}" "${TGZ}" | sha256sum -c -
+        tar -xzf "${TGZ}" -C "${GL_DIR}" gitleaks
+        rm -f "${TGZ}"
+        chmod +x "${GL_DIR}/gitleaks"
+        export PATH="${GL_DIR}:$PATH"
+      fi
+      if [ -n "${CI_MERGE_REQUEST_IID:-}" ]; then
+        if [ -z "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] || ! git cat-file -e "${CI_MERGE_REQUEST_DIFF_BASE_SHA}^{commit}" 2>/dev/null; then
+          echo "[gitleaks] ERROR: CI_MERGE_REQUEST_DIFF_BASE_SHA missing or unreachable in MR pipeline (fail-closed)" >&2
+          exit 1
+        fi
+        gitleaks git --no-banner --redact --log-opts="${CI_MERGE_REQUEST_DIFF_BASE_SHA}..HEAD" .
+      else
+        gitleaks git --no-banner --redact --log-opts="-n 5" .
+      fi
+    - >
+      env -i
+      PATH="$PATH"
+      HOME="$HOME"
+      TMPDIR="${TMPDIR:-/tmp}"
+      LANG="${LANG:-C.UTF-8}"
+      PYTHONPATH="."
+      PYTHONDONTWRITEBYTECODE="1"
+      PYTHONUNBUFFERED="1"
+      python3 -m unittest discover -s tests -v
+
+two-team-independent-review:
+  stage: review
+  needs:
+    - job: conflict-fast-fail
+      artifacts: false
+    - job: gates-and-tests
+      artifacts: false
+  variables:
+    PYTHONSAFEPATH: "1"
+    AI_DEVKIT_GITLAB_SUGGESTIONS: "true"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_TITLE !~ /^(Draft:|WIP:|\[Draft\]|\[WIP\])/i'
+  script:
+    - |
+      set -eu
+      command -v git >/dev/null 2>&1 || { echo "[two-team-review] ERROR: git missing from AI_DEVKIT_CI_IMAGE" >&2; exit 1; }
+      # Never execute untrusted MR Python code with reviewer/HMAC secrets (fail-closed).
+      python3 -P -c "import os, pathlib, ai_devkit; ws = pathlib.Path(os.environ.get('CI_PROJECT_DIR', os.getcwd())).resolve(); mod = pathlib.Path(ai_devkit.__file__).resolve(); assert ws not in mod.parents and mod != ws, f'refusing workspace ai_devkit: {mod}'"
+      DEFAULT_BR="${CI_DEFAULT_BRANCH:-main}"
+      git fetch --no-tags origin "+refs/heads/${DEFAULT_BR}:refs/remotes/origin/${DEFAULT_BR}"
+      if [ -n "${CI_MERGE_REQUEST_DIFF_BASE_SHA:-}" ] && ! git cat-file -e "${CI_MERGE_REQUEST_DIFF_BASE_SHA}^{commit}" 2>/dev/null; then
+        git fetch --no-tags origin "${CI_MERGE_REQUEST_DIFF_BASE_SHA}"
+      fi
+      # Pin DevKit config in working tree to trusted default branch so MR cannot weaken review/tier rules.
+      TRUSTED_CFG="${TMPDIR:-/tmp}/trusted-ai-devkit.yml"
+      git show "origin/${DEFAULT_BR}:.ai-devkit.yml" > "${TRUSTED_CFG}"
+      rm -rf .ai-devkit.yml .ai-devkit.yaml .ai-devkit.json
+      cp "${TRUSTED_CFG}" .ai-devkit.yml
+      if [ -z "${GITLAB_REVIEW_TOKEN:-}" ] && [ -z "${AI_DEVKIT_GITLAB_TOKEN:-}" ] && [ -z "${GITLAB_TOKEN:-}" ] && [ -n "${AI_DEVKIT_REVIEWER_BOT_TOKEN:-}" ]; then
+        export GITLAB_REVIEW_TOKEN="${AI_DEVKIT_REVIEWER_BOT_TOKEN}"
+      fi
+      mkdir -p artifacts
+      python3 -P -m ai_devkit ci mr-review --forge gitlab --mr-iid "$CI_MERGE_REQUEST_IID" --post --output artifacts/mr-review.json
+      python3 -P -m ai_devkit ci overlap-notify --forge gitlab --review-json artifacts/mr-review.json || true
+      python3 -P -m ai_devkit ci submit-bot-review --forge gitlab --mr "$CI_MERGE_REQUEST_IID" --project-id "$CI_PROJECT_ID" --artifact artifacts/mr-review.json
+  artifacts:
+    when: always
+    expire_in: 7 days
+    paths:
+      - artifacts/mr-review.json
+
+multica-notify:
+  stage: notify
+  allow_failure: true
+  variables:
+    PYTHONSAFEPATH: "1"
+  rules:
+    - when: always
+  script:
+    - |
+      set -eu
+      python3 -P -c "import os, pathlib, ai_devkit; ws = pathlib.Path(os.environ.get('CI_PROJECT_DIR', os.getcwd())).resolve(); mod = pathlib.Path(ai_devkit.__file__).resolve(); assert ws not in mod.parents and mod != ws, f'refusing workspace ai_devkit: {mod}'"
+      if [ -z "${AI_DEVKIT_MULTICA_TOKEN:-${MULTICA_TOKEN:-}}" ]; then
+        echo "[multica-notify] SKIP: Multica token unset"
+        exit 0
+      fi
+      DEFAULT_BR="${CI_DEFAULT_BRANCH:-main}"
+      if git fetch --no-tags origin "+refs/heads/${DEFAULT_BR}:refs/remotes/origin/${DEFAULT_BR}" >/dev/null 2>&1; then
+        TRUSTED_CFG="${TMPDIR:-/tmp}/trusted-ai-devkit-notify.yml"
+        if git show "origin/${DEFAULT_BR}:.ai-devkit.yml" > "${TRUSTED_CFG}" 2>/dev/null; then
+          rm -rf .ai-devkit.yml .ai-devkit.yaml .ai-devkit.json
+          cp "${TRUSTED_CFG}" .ai-devkit.yml
+        fi
+      fi
+      if [ -z "${GITLAB_REVIEW_TOKEN:-}" ] && [ -z "${AI_DEVKIT_GITLAB_TOKEN:-}" ] && [ -z "${GITLAB_TOKEN:-}" ] && [ -n "${AI_DEVKIT_REVIEWER_BOT_TOKEN:-}" ]; then
+        export GITLAB_REVIEW_TOKEN="${AI_DEVKIT_REVIEWER_BOT_TOKEN}"
+      fi
+      python3 -P -m ai_devkit ci multica-notify --forge gitlab --pipeline-status auto
