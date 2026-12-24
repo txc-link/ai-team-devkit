@@ -4,7 +4,7 @@ Sanitized templates for running full L3/L4 AI engineering workflows against a se
 
 ## Components
 
-1. **`Dockerfile.gitlab-ci`**: Lightweight Python 3.12 CI base image pre-baking `ai-team-devkit` and `gitleaks` for offline/LAN GitLab Runner jobs (`<REGISTRY>/ci/gitlab-python-devkit:2.8.0`).
+1. **`Dockerfile.gitlab-ci`**: Lightweight Python 3.12 CI base image pre-baking `ai-team-devkit` and `gitleaks` for offline/LAN GitLab Runner jobs (`<REGISTRY>/ci/gitlab-python-devkit:2.8.1`).
 2. **`values-gitlab-runner.example.yaml`**: GitLab Runner Helm values (Kubernetes Executor) pinned to mirrored private registry images with per-job CPU/memory limits.
 3. **`gitlab-mr-radar.example.yaml`**: Persistent multi-repo GitLab MR Radar, serial Fast-Forward Merge Queue, Multica board reconciler, and opt-in L4 (`review_loop`, `self_heal` Draft Revert MR, `entropy_loop`) daemon running `python3 -m ai_devkit ci radar-daemon --forge gitlab`.
 
@@ -12,10 +12,10 @@ Sanitized templates for running full L3/L4 AI engineering workflows against a se
 
 1. Mirror `gitlab-runner` and its revision-matched `gitlab-runner-helper` into `<REGISTRY>/ci/`, and build/push `gitlab-python-devkit`:
    ```bash
-   docker build --build-arg AI_DEVKIT_VERSION=2.8.0 \
+   docker build --build-arg AI_DEVKIT_VERSION=2.8.1 \
      -f deploy/rancher/gitlab/Dockerfile.gitlab-ci \
-     -t <REGISTRY>/ci/gitlab-python-devkit:2.8.0 /opt/gitlab-runner/build
-   docker push <REGISTRY>/ci/gitlab-python-devkit:2.8.0
+     -t <REGISTRY>/ci/gitlab-python-devkit:2.8.1 /opt/gitlab-runner/build
+   docker push <REGISTRY>/ci/gitlab-python-devkit:2.8.1
    ```
 2. Create an instance runner (`glrt-...`) in GitLab Admin and store it in Kubernetes:
    ```bash
