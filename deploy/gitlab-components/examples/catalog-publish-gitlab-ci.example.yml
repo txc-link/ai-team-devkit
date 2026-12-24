@@ -1,0 +1,28 @@
+# Reference .gitlab-ci.yml for the self-hosted <GROUP>/devkit-ci-components CI/CD Catalog repo.
+# Mirrors deploy/gitlab-components/templates/* from ai-team-devkit releases in lockstep with semver tags.
+
+stages: [validate, release]
+
+validate-components:
+  stage: validate
+  image: "<REGISTRY>/ci/gitlab-python-devkit:<VERSION>"
+  script:
+    - |
+      set -eu
+      for comp in conflict-fast-fail mechanical-gates-and-secrets two-team-independent-review multica-notify; do
+        f="templates/${comp}.yml"
+        test -f "${f}" || { echo "missing ${f}" >&2; exit 1; }
+        grep -q '^spec:' "${f}" && grep -q '^---$' "${f}" || { echo "invalid component header in ${f}" >&2; exit 1; }
+      done
+      echo "[catalog] all 4 component specs verified"
+
+publish-catalog-release:
+  stage: release
+  image: "<REGISTRY>/ci/release-cli:latest"
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v?[0-9]+\.[0-9]+\.[0-9]+$/'
+  script:
+    - echo "Publishing GitLab CI/CD Catalog release ${CI_COMMIT_TAG}"
+  release:
+    tag_name: "$CI_COMMIT_TAG"
+    description: "ai-team-devkit GitLab CI/CD Components Catalog release ${CI_COMMIT_TAG}"
