@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Any
+from typing import Any, Mapping
 
 from ..config import DevKitConfig
 from ..tier_policy import classify_mr_tier as _classify_mr_tier_ssot
 
 BOT_USERNAME_RE = re.compile(r"^(?:project|group)_\d+_bot_", re.I)
+_TRUTHY_FLAGS = frozenset({"1", "true", "yes", "on"})
+_FALSY_FLAGS = frozenset({"0", "false", "no", "off"})
 
 
 def is_bot_user(user: dict[str, Any] | None) -> bool:
@@ -152,6 +154,83 @@ def verify_tier3_label_actor(
     )
 
 
+def is_blocking_discussions_check_enabled(
+    cfg: DevKitConfig | None = None,
+    *,
+    explicit: bool | None = None,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """Expand-Contract toggle for strict `blocking_discussions_resolved` gating (default: True)."""
+    if explicit is not None:
+        return bool(explicit)
+    src = env if env is not None else os.environ
+    p = (cfg.env_prefix if cfg is not None else "AI_DEVKIT").upper().strip("_")
+    keys = ["AI_DEVKIT_MQ_REQUIRE_DISCUSSIONS_RESOLVED", "MQ_REQUIRE_BLOCKING_DISCUSSIONS_RESOLVED"]
+    if p and p != "AI_DEVKIT":
+        keys.insert(0, f"{p}_MQ_REQUIRE_DISCUSSIONS_RESOLVED")
+    for key in keys:
+        raw = src.get(key)
+        if raw is None or not str(raw).strip():
+            continue
+        low = str(raw).strip().lower()
+        if low in _FALSY_FLAGS:
+            return False
+        if low in _TRUTHY_FLAGS:
+            return True
+    if cfg is not None:
+        opt = cfg.gate_option("merge_queue", "require_blocking_discussions_resolved", None)
+        if opt is not None:
+            return bool(opt)
+    return True
+
+
+def count_unresolved_resolvable_discussions(discussions: list[dict[str, Any]] | None) -> int:
+    """Count GitLab MR discussion threads containing at least one unresolved resolvable note."""
+    if not isinstance(discussions, list):
+        return 0
+    unresolved = 0
+    for disc in discussions:
+        if not isinstance(disc, Mapping):
+            continue
+        notes = disc.get("notes")
+        if not isinstance(notes, list):
+            continue
+        if any(
+            isinstance(n, Mapping) and n.get("resolvable") is True and n.get("resolved") is not True
+            for n in notes
+        ):
+            unresolved += 1
+    return unresolved
+
+
+def check_blocking_discussions_resolved(
+    mr: Mapping[str, Any],
+    *,
+    discussions: list[dict[str, Any]] | None = None,
+    unresolved_count: int | None = None,
+    require_resolved: bool = True,
+    strict_unknown: bool = False,
+) -> tuple[bool, str]:
+    """Verify MR has no unresolved blocking discussions (supports Expand-Contract opt-out)."""
+    if not require_resolved:
+        return True, ""
+    if mr.get("blocking_discussions_resolved") is False:
+        return False, "MR/PR has unresolved review/AI P1 discussion threads (blocking_discussions_resolved=false)"
+    dms = str(mr.get("detailed_merge_status") or "").strip().lower()
+    if dms == "discussions_not_resolved":
+        return False, "detailed_merge_status=discussions_not_resolved"
+    eff_unresolved = (
+        count_unresolved_resolvable_discussions(discussions)
+        if discussions is not None
+        else unresolved_count
+    )
+    if eff_unresolved is not None and eff_unresolved > 0:
+        return False, f"MR/PR has {eff_unresolved} unresolved resolvable discussion thread(s)"
+    if strict_unknown and mr.get("blocking_discussions_resolved") is None and eff_unresolved is None:
+        return False, "MR/PR blocking_discussions_resolved status unknown (fail-closed)"
+    return True, ""
+
+
 def evaluate_mr_candidate(
     cfg: DevKitConfig,
     mr: dict[str, Any],
@@ -169,6 +248,9 @@ def evaluate_mr_candidate(
     tier3_approved_verified: bool | None = None,
     upvote_verified: bool | None = None,
     require_ff_rebase: bool | None = None,
+    require_blocking_discussions_resolved: bool | None = None,
+    unresolved_discussions_count: int | None = None,
+    strict_discussions_unknown: bool = False,
 ) -> tuple[str, str]:
     """Return `(decision, reason)` where decision in `{merge, rebase, wait_ci, dequeue, skip}`."""
     if mr.get("draft") or mr.get("work_in_progress"):
@@ -209,8 +291,15 @@ def evaluate_mr_candidate(
         if not enrolled:
             return "skip", "Tier-3 MR has tier3:approved but awaits mq:ready or upvote"
 
-    if mr.get("blocking_discussions_resolved") is False:
-        return "dequeue", "MR/PR has unresolved review/AI P1 discussion threads"
+    req_disc = is_blocking_discussions_check_enabled(cfg, explicit=require_blocking_discussions_resolved)
+    disc_ok, disc_reason = check_blocking_discussions_resolved(
+        mr,
+        unresolved_count=unresolved_discussions_count,
+        require_resolved=req_disc,
+        strict_unknown=strict_discussions_unknown,
+    )
+    if not disc_ok:
+        return "dequeue", disc_reason
     if mr.get("has_conflicts"):
         return "dequeue", "MR/PR has merge conflicts with target branch"
     if mr.get("rebase_in_progress"):
@@ -226,7 +315,8 @@ def evaluate_mr_candidate(
         return "dequeue", f"AI review reported {ai_p1_count} P1 blocker(s)"
 
     dms = str(mr.get("detailed_merge_status") or "").strip().lower()
-    if dms in ("conflict", "discussions_not_resolved", "draft_status", "not_approved", "jira_association_missing"):
+    blocked_dms = ("conflict", "draft_status", "not_approved", "jira_association_missing")
+    if dms in blocked_dms or (req_disc and dms == "discussions_not_resolved"):
         return "dequeue", f"detailed_merge_status={dms}"
 
     ff_required = env_truthy("MQ_REQUIRE_FF_REBASE", default=True) if require_ff_rebase is None else bool(require_ff_rebase)

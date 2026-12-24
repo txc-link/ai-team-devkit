@@ -158,6 +158,17 @@ def _normalize_p1_finding(item: dict[str, Any]) -> dict[str, Any]:
     out["issue"] = issue
     out["title"] = title
     out["reason"] = reason
+    raw_sug = out.get("suggestion") or out.get("suggested_code") or out.get("replacement_code")
+    if isinstance(raw_sug, str) and raw_sug.strip():
+        out["suggestion"] = raw_sug
+    elif isinstance(raw_sug, dict) and str(raw_sug.get("code") or "").strip():
+        out["suggestion"] = raw_sug
+    for k in ("suggestion_lines_above", "suggestion_lines_below"):
+        if k in out and out[k] is not None and not isinstance(out[k], bool):
+            try:
+                out[k] = max(0, int(out[k]))
+            except (TypeError, ValueError):
+                out.pop(k, None)
     return out
 
 
@@ -174,7 +185,9 @@ def call_openai_compatible_reviewer(
     prompt = (
         "你是严格的高危缺陷评审官（仅报告可证明的 P1 阻断级漏洞/数据损坏/权限绕过/并发竞态，"
         "忽略代码风格吹毛求疵）。请只返回 JSON："
-        '{"p1_findings": [{"file": "...", "line": 1, "title": "...", "reason": "...", "fix": "..."}], '
+        '{"p1_findings": [{"file": "...", "line": 1, "title": "...", "reason": "...", "fix": "...", '
+        '"suggestion": "可选：确定性单行/局部修复时提供可直接替换的精确代码（不含反引号围栏）；跨文件或需设计权衡时省略", '
+        '"suggestion_lines_above": 0, "suggestion_lines_below": 0}], '
         '"spot_checks": ["..."], "reverse_questions": ["..."], "tier3_questions": ["..."], "summary": "一句中文结论"}。'
         "严禁对截断或未完整展示的文件报 P1，请放入 spot_checks。"
         "在声称任何符号未定义/NameError 前，必须先核对 [MODULE SYMBOL INDEX] 与 [FULL SOURCE CONTEXT]；不确定或位于不可见上下文中时必须放入 spot_checks 而非 p1_findings。"

@@ -27,22 +27,15 @@ from ..gates.two_team_sod import (
 from ..tier_policy import explain_mr_tier
 from .health_radar import RadarState, notify_skipped_upvote, run_health_radar_tick
 from .mq_policy import (
-    BOT_USERNAME_RE,
-    classify_mr_tier,
-    env_truthy,
-    evaluate_mr_candidate,
-    is_bot_user,
-    parse_ai_review_p1_count,
-    verify_human_label_actor,
-    verify_human_upvote,
-    verify_tier3_label_actor,
+    BOT_USERNAME_RE, check_blocking_discussions_resolved, classify_mr_tier,
+    count_unresolved_resolvable_discussions, env_truthy, evaluate_mr_candidate,
+    is_blocking_discussions_check_enabled, is_bot_user, parse_ai_review_p1_count,
+    verify_human_label_actor, verify_human_upvote, verify_tier3_label_actor,
 )
 from .mq_safety import (
-    check_gitlab_default_branch_ci,
-    fetch_gitlab_mr_artifact_patch_id,
-    is_freeze_on_main_red_enabled,
-    is_hotfix_bypass_pr,
-    is_merge_queue_paused,
+    check_gitlab_default_branch_ci, fetch_gitlab_mr_artifact_patch_id,
+    fetch_gitlab_unresolved_discussions_count, is_freeze_on_main_red_enabled,
+    is_hotfix_bypass_pr, is_merge_queue_paused,
 )
 
 
@@ -238,6 +231,7 @@ def process_gitlab_queue(
     radar_only: bool = False,
     dispatch_fixes: bool = True,
     dry_run: bool = False,
+    require_blocking_discussions_resolved: bool | None = None,
     client: GitLabMergeQueueClient | None = None,
     project_id: str = "",
     api_url: str = "",
@@ -266,6 +260,7 @@ def process_gitlab_queue(
     allow_maint_self = env_truthy("MQ_ALLOW_MAINTAINER_SELF_APPROVE", default=True)
     req_tiers = set(getattr(cfg, "mq_require_ai_zero_p1_tiers", ("Tier-1",)) or ("Tier-1",))
     eff_auto_t2 = is_auto_tier2_two_team_enabled(cfg, explicit=auto_tier2_two_team, env=env)
+    req_disc = is_blocking_discussions_check_enabled(cfg, explicit=require_blocking_discussions_resolved, env=env)
 
     enrolled: list[tuple[int, int, dict[str, Any], list[str], str]] = []
     if not (accept_upvotes or auto_tier1 or eff_auto_t2):
@@ -300,7 +295,7 @@ def process_gitlab_queue(
             if has_label:
                 enrolled.append((0, iid, raw, files, "label"))
                 continue
-            if raw.get("has_conflicts") or raw.get("blocking_discussions_resolved") is False:
+            if raw.get("has_conflicts") or (req_disc and raw.get("blocking_discussions_resolved") is False):
                 if has_upvote:
                     why = "MR 存在合并冲突，请先变基解决" if raw.get("has_conflicts") else "MR 存在未解决评审讨论线程"
                     notify_skipped_upvote(
@@ -390,12 +385,15 @@ def process_gitlab_queue(
             if (need_zero_p1 and (trigger != "auto_tier2_two_team" or sod_ok))
             else None
         )
+        unresolved_cnt = fetch_gitlab_unresolved_discussions_count(client, proj, iid) if (req_disc and mr.get("blocking_discussions_resolved") is None) else None
         decision, reason = evaluate_mr_candidate(
             cfg, mr, changed_files=files, ai_p1_count=ai_p1, require_ai_zero_p1=need_zero_p1,
             auto_tier1=auto_tier1, auto_tier2_two_team=eff_auto_t2, two_team_sod_verified=sod_ok,
             two_team_sod_reason=sod_reason, scope_violation=scope_viol, scope_violation_reason=scope_reason,
             accept_upvotes=accept_upvotes, tier3_approved_verified=t3_ok,
             upvote_verified=up_ok, require_ff_rebase=require_ff,
+            require_blocking_discussions_resolved=req_disc, unresolved_discussions_count=unresolved_cnt,
+            strict_discussions_unknown=req_disc,
         )
         if decision == "skip":
             continue

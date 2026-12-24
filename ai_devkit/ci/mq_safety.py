@@ -11,6 +11,7 @@ import urllib.parse
 
 from ..config import DevKitConfig
 from ..gates.two_team_sod import is_truthy_flag
+from .mq_policy import count_unresolved_resolvable_discussions
 
 HOTFIX_BYPASS_LABELS: frozenset[str] = frozenset({"ci:hotfix", "revert"})
 _SHA_RE = re.compile(r"^[0-9a-f]{7,40}$", re.I)
@@ -253,3 +254,30 @@ def fetch_gitlab_mr_artifact_patch_id(
     except Exception:
         pass
     return ""
+
+
+def fetch_gitlab_unresolved_discussions_count(
+    client: Any,
+    project_id: str,
+    mr_iid: int,
+    *,
+    max_pages: int = 10,
+) -> int | None:
+    """Fetch GitLab MR discussions and return unresolved resolvable thread count (None on API error)."""
+    if not (project_id and hasattr(client, "req")):
+        return None
+    items: list[dict[str, Any]] = []
+    try:
+        for page in range(1, max_pages + 1):
+            batch = client.req(
+                "GET",
+                f"projects/{project_id}/merge_requests/{int(mr_iid)}/discussions?per_page=100&page={page}",
+            )
+            if not isinstance(batch, list) or not batch:
+                break
+            items.extend(entry for entry in batch if isinstance(entry, dict))
+            if len(batch) < 100:
+                break
+    except Exception:
+        return None
+    return count_unresolved_resolvable_discussions(items)
