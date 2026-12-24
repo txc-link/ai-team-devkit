@@ -1,0 +1,48 @@
+spec:
+  inputs:
+    job_name:
+      type: string
+      default: "conflict-fast-fail"
+    stage:
+      type: string
+      default: "gates"
+    image:
+      type: string
+      default: "python:3.12-slim"
+    runner_tags:
+      type: array
+      default: ["docker", "linux"]
+    target_branch:
+      type: string
+      default: ""
+    git_depth:
+      type: number
+      default: 0
+    interruptible:
+      type: boolean
+      default: true
+---
+"$[[ inputs.job_name ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  tags: $[[ inputs.runner_tags ]]
+  interruptible: $[[ inputs.interruptible ]]
+  variables:
+    GIT_DEPTH: "$[[ inputs.git_depth ]]"
+    DEVKIT_CONFLICT_TARGET: "$[[ inputs.target_branch ]]"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+  script:
+    - |
+      set -eu
+      if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then
+        git fetch --no-tags origin "+refs/heads/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" || true
+      fi
+      if [ -n "${CI_DEFAULT_BRANCH:-}" ] && [ "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" != "${CI_DEFAULT_BRANCH}" ]; then
+        git fetch --no-tags origin "+refs/heads/${CI_DEFAULT_BRANCH}:refs/remotes/origin/${CI_DEFAULT_BRANCH}" || true
+      fi
+      if [ -n "${DEVKIT_CONFLICT_TARGET:-}" ]; then
+        python3 -m ai_devkit ci conflict-fast-fail --target "${DEVKIT_CONFLICT_TARGET}"
+      else
+        python3 -m ai_devkit ci conflict-fast-fail
+      fi

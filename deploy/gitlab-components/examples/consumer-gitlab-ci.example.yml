@@ -1,0 +1,33 @@
+# Thin consumer .gitlab-ci.yml using self-hosted GitLab CI/CD Components Catalog (~25 lines).
+# Replace <GROUP>, <REGISTRY>, and <VERSION> (e.g. 2.9.0) with your internal catalog coordinates.
+# Expand-Contract: existing copied 17.11/19.x .gitlab-ci.yml files continue working unchanged.
+
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS'
+      when: never
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH || $CI_COMMIT_TAG'
+
+stages: [gates, test, review, notify]
+
+include:
+  - component: $CI_SERVER_FQDN/<GROUP>/devkit-ci-components/conflict-fast-fail@<VERSION>
+    inputs:
+      image: "<REGISTRY>/ci/gitlab-python-devkit:<VERSION>"
+  - component: $CI_SERVER_FQDN/<GROUP>/devkit-ci-components/mechanical-gates-and-secrets@<VERSION>
+    inputs:
+      image: "<REGISTRY>/ci/gitlab-python-devkit:<VERSION>"
+  - component: $CI_SERVER_FQDN/<GROUP>/devkit-ci-components/two-team-independent-review@<VERSION>
+    inputs:
+      image: "<REGISTRY>/ci/gitlab-python-devkit:<VERSION>"
+  - component: $CI_SERVER_FQDN/<GROUP>/devkit-ci-components/multica-notify@<VERSION>
+    inputs:
+      image: "<REGISTRY>/ci/gitlab-python-devkit:<VERSION>"
+
+unit-tests:
+  stage: test
+  image: "<REGISTRY>/ci/gitlab-python-devkit:<VERSION>"
+  needs: [{ job: mechanical-gates-and-secrets, artifacts: true }]
+  script:
+    - python3 -m unittest discover -s tests -v

@@ -1,0 +1,48 @@
+spec:
+  inputs:
+    job_name:
+      type: string
+      default: "multica-notify"
+    stage:
+      type: string
+      default: "notify"
+    image:
+      type: string
+      default: "python:3.12-slim"
+    runner_tags:
+      type: array
+      default: ["docker", "linux"]
+    pipeline_status:
+      type: string
+      default: "auto"
+      description: "Pipeline status value passed to multica-notify (auto/success/failed/cancelled)"
+    mode:
+      type: string
+      default: "description"
+      options: ["description", "comment"]
+    allow_failure:
+      type: boolean
+      default: true
+    interruptible:
+      type: boolean
+      default: true
+---
+"$[[ inputs.job_name ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  tags: $[[ inputs.runner_tags ]]
+  interruptible: $[[ inputs.interruptible ]]
+  allow_failure: $[[ inputs.allow_failure ]]
+  variables:
+    DEVKIT_PIPELINE_STATUS: "$[[ inputs.pipeline_status ]]"
+    DEVKIT_NOTIFY_MODE: "$[[ inputs.mode ]]"
+  rules:
+    - when: always
+  script:
+    - |
+      set -eu
+      if [ -z "${AI_DEVKIT_MULTICA_TOKEN:-${MULTICA_TOKEN:-}}" ]; then
+        echo "[multica-notify] SKIP: Multica token unset"
+        exit 0
+      fi
+      python3 -m ai_devkit ci multica-notify --forge gitlab --pipeline-status "${DEVKIT_PIPELINE_STATUS}" --mode "${DEVKIT_NOTIFY_MODE}"
