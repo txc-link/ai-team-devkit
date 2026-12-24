@@ -22,6 +22,7 @@ from .multica import (
     format_agent_ready_description,
     install_wip_git_hooks,
     multica_request,
+    resolve_multica_project_id,
     sync_all_worktrees,
     upsert_branch_wip,
     verify_repo_project_identity,
@@ -36,6 +37,7 @@ from .onboard import (
     sync_agent_profiles_to_multica,
     sync_client_skills,
     sync_local_mcp_clients,
+    sync_projects_to_multica,
     sync_skills_to_multica,
 )
 from .scaffold import init_repository
@@ -130,6 +132,8 @@ def _cmd_sync(args: argparse.Namespace) -> int:
         results += sync_skills_to_multica(cfg, dry_run=args.dry_run, extra_skill_dirs=extra)
     if args.sync_multica_agents:
         results += sync_agent_profiles_to_multica(cfg, dry_run=args.dry_run)
+    if args.sync_multica_projects:
+        results += sync_projects_to_multica(cfg, dry_run=args.dry_run)
     failures = [r for r in results if r["status"] == "FAIL"]
     for r in results:
         print(f"[{r['status']}] {r['check']}: {r['detail']}")
@@ -175,6 +179,17 @@ def _cmd_dispatch_create(args: argparse.Namespace) -> int:
         blueprint=args.blueprint,
     )
     payload: dict[str, object] = {"title": args.title, "description": desc, "status": args.status}
+    if args.project or getattr(cfg, "multica_projects", None):
+        route_paths = list(args.path or ()) or [
+            tok for raw in str(args.scope or "").replace(",", " ").split()
+            for tok in (raw.strip("`'\";:,()[]"),) if tok
+        ]
+        pid = resolve_multica_project_id(
+            cfg, labels=args.label or (), paths=route_paths,
+            projects=() if args.dry_run else None, project_name=args.project,
+        )
+        if pid:
+            payload["project_id"] = pid
     if args.dry_run:
         print(json.dumps({"dry_run": True, "multica_url": url, "workspace_id": ws_id, "payload": payload}, indent=2, ensure_ascii=False))
         return 0
@@ -285,6 +300,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--team-registry-url", default="")
     p_sync.add_argument("--sync-multica", action="store_true")
     p_sync.add_argument("--sync-multica-agents", action="store_true")
+    p_sync.add_argument("--sync-multica-projects", action="store_true")
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.set_defaults(func=_cmd_sync)
 
@@ -311,6 +327,9 @@ def build_parser() -> argparse.ArgumentParser:
     dc.add_argument("--status", default="todo", choices=("backlog", "todo", "in_progress"))
     dc.add_argument("--assign-sandbox", action="store_true")
     dc.add_argument("--agent-name", default="")
+    dc.add_argument("--project", default="", help="Explicit Multica project name override")
+    dc.add_argument("--label", action="append", default=[], help="Label used for project routing (repeatable)")
+    dc.add_argument("--path", action="append", default=[], help="Path prefix used for project routing (repeatable)")
     dc.add_argument("--allow-foreign-repo", action="store_true")
     dc.add_argument("--dry-run", action="store_true")
     dc.set_defaults(func=_cmd_dispatch_create)

@@ -26,6 +26,7 @@ import urllib.request
 
 from .config import DevKitConfig
 from .multica import multica_request
+from .multica_workspace import sync_projects_to_multica
 
 PRIVATE_PATH_MARKERS = ("~/.gemini/", "~/.agents/", "~/.claude/")
 

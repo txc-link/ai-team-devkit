@@ -18,12 +18,19 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 import urllib.request
 
 from ..config import DevKitConfig
 from ..forge.gitlab import gitlab_request
-from ..multica import BRANCH_MARKER_PREFIX, MR_MARKER_PREFIX, fetch_all_issues, multica_request
+from ..multica import (
+    BRANCH_MARKER_PREFIX,
+    MR_MARKER_PREFIX,
+    fetch_all_issues,
+    match_multica_project,
+    multica_request,
+    resolve_multica_project_id,
+)
 from .multica_reconcile import reconcile_multica_board_impl
 
 CI_SYNC_START = "<!-- gitlab-ci-sync:start -->"
@@ -311,6 +318,8 @@ def sync_ci_event_to_multica(
     mode: str = "description",
     auto_mirror: bool = True,
     run_diagnostics: bool = True,
+    labels: Sequence[str] | None = None,
+    changed_paths: Sequence[str] | None = None,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
@@ -335,6 +344,8 @@ def sync_ci_event_to_multica(
     mr_desc = ""
     gl_api = gl_tok = gl_job_tok = ""
     sha_short = ""
+    eff_labels: list[str] = [str(lb).strip() for lb in labels if str(lb).strip()] if labels is not None else []
+    eff_paths: list[str] = [str(p).strip() for p in changed_paths if str(p).strip()] if changed_paths is not None else []
 
     if is_gh:
         if eff_status in ("auto", "completed", ""):
@@ -361,6 +372,11 @@ def sync_ci_event_to_multica(
         if pr_obj:
             pr_state = str(pr_obj.get("state") or "").lower()
             is_merged = bool(pr_obj.get("merged") or pr_obj.get("merged_at"))
+            if labels is None and isinstance(pr_obj.get("labels"), list):
+                eff_labels = [nm.strip() for lb in pr_obj["labels"] for nm in (lb.get("name") if isinstance(lb, Mapping) else lb,) if isinstance(nm, str) and nm.strip()]
+        if changed_paths is None and isinstance(ev.get("head_commit"), dict):
+            hc = ev["head_commit"]
+            eff_paths = [p.strip() for k in ("added", "modified", "removed") for p in (hc.get(k) if isinstance(hc.get(k), list) else ()) if isinstance(p, str) and p.strip()]
         if not eff_draft:
             eff_draft = bool(pr_obj.get("draft")) or eff_title.lower().startswith(("draft:", "wip:", "[draft]", "[wip]"))
         if not eff_default_merge and not pr_obj and eff_src_br == cfg.default_branch:
@@ -386,6 +402,8 @@ def sync_ci_event_to_multica(
         gl_job_tok = str(src.get("CI_JOB_TOKEN") or "").strip()
         pid = str(src.get("CI_PROJECT_ID") or cfg_proj or "repo").strip() or "repo"
         mr_desc = str(src.get("CI_MERGE_REQUEST_DESCRIPTION") or "")
+        if labels is None and src.get("CI_MERGE_REQUEST_LABELS"):
+            eff_labels = [x.strip() for x in str(src["CI_MERGE_REQUEST_LABELS"]).split(",") if x.strip()]
         if not eff_commit_msg:
             eff_commit_msg = str(src.get("CI_COMMIT_MESSAGE") or "") or _git_last_commit_message(cfg.repo_root)
         if not eff_title:
@@ -526,6 +544,13 @@ def sync_ci_event_to_multica(
         ]
     ) + diag_addon
 
+    matched_project = ""
+    project_id: str | None = None
+    if getattr(cfg, "multica_projects", None):
+        mp = match_multica_project(cfg, labels=eff_labels, paths=eff_paths)
+        matched_project = str(mp["name"]).strip() if mp else ""
+        project_id = resolve_multica_project_id(cfg, labels=eff_labels, paths=eff_paths, projects=() if dry_run else None, env=src)
+
     if dry_run:
         return {
             "dry_run": True,
@@ -537,6 +562,8 @@ def sync_ci_event_to_multica(
             "target_status": status,
             "mr_marker": mr_marker,
             "sync_summary": sync_summary,
+            **({"matched_project": matched_project} if matched_project else {}),
+            **({"project_id": project_id} if project_id else {}),
         }
     if not (url and ws_id and token):
         return {"skipped": True, "reason": "MULTICA_URL / MULTICA_WORKSPACE_ID / MULTICA_TOKEN not configured"}
@@ -568,11 +595,12 @@ def sync_ci_event_to_multica(
             }
         if mode == "comment":
             multica_request(url, token, ws_id, "POST", f"/api/issues/{target_issue['id']}/comments", {"content": sync_summary})
-            if status != str(target_issue.get("status") or ""):
-                multica_request(
-                    url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}",
-                    {"title": target_issue.get("title"), "status": status},
-                )
+            need_pid = bool(project_id and not target_issue.get("project_id"))
+            if status != str(target_issue.get("status") or "") or need_pid:
+                put_body: dict[str, Any] = {"title": target_issue.get("title"), "status": status}
+                if need_pid:
+                    put_body["project_id"] = project_id
+                multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", put_body)
         else:
             desc = str(target_issue.get("description") or "")
             if mr_marker and mr_marker not in desc:
@@ -584,6 +612,8 @@ def sync_ci_event_to_multica(
                 else target_issue.get("title")
             )
             payload = {"title": new_title, "description": new_desc, "status": status}
+            if project_id and not target_issue.get("project_id"):
+                payload["project_id"] = project_id
             multica_request(url, token, ws_id, "PUT", f"/api/issues/{target_issue['id']}", payload)
         if status in ("done", "cancelled") and item_num is not None:
             cascaded = _cascade_fix_subcards(
@@ -614,10 +644,10 @@ def sync_ci_event_to_multica(
 
     header_markers = "\n".join(x for x in (mr_marker, br_marker) if x)
     desc = upsert_ci_sync_block(f"{header_markers}\n{auto_label}", sync_summary, start_marker=sync_start, end_marker=sync_end)
-    created = multica_request(
-        url, token, ws_id, "POST", "/api/issues",
-        {"title": f"{card_prefix} {eff_title or eff_src_br}"[:160], "description": desc, "status": status},
-    )
+    create_payload: dict[str, Any] = {"title": f"{card_prefix} {eff_title or eff_src_br}"[:160], "description": desc, "status": status}
+    if project_id:
+        create_payload["project_id"] = project_id
+    created = multica_request(url, token, ws_id, "POST", "/api/issues", create_payload)
     return {"ok": True, "forge": eff_forge, "action": "created", "identifier": created.get("identifier"), "status": status}
 
 

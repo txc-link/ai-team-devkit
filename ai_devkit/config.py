@@ -127,6 +127,30 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
             else:
                 agent_profiles[name] = {"_invalid": raw_prof}
 
+    raw_projects = mc.get("projects")
+    multica_projects: list[dict[str, Any]] = []
+    if raw_projects is not None and not isinstance(raw_projects, list):
+        multica_projects.append({"_invalid_root": raw_projects})
+    elif isinstance(raw_projects, list):
+        for item in raw_projects:
+            if not isinstance(item, dict):
+                multica_projects.append({"_invalid": item})
+                continue
+            r_name = item.get("name")
+            r_desc = item.get("description")
+            r_def = item.get("default")
+            def_val: Any = False if r_def is None else r_def
+            entry: dict[str, Any] = {
+                "name": r_name.strip() if isinstance(r_name, str) else r_name,
+                "description": "" if r_desc is None else (r_desc.strip() if isinstance(r_desc, str) else r_desc),
+                "match_labels": _dedup_str_list(item.get("match_labels")),
+                "match_path_prefixes": _dedup_str_list(item.get("match_path_prefixes")),
+                "default": def_val,
+            }
+            if "id" in item and item["id"] is not None:
+                entry["id"] = item["id"].strip() if isinstance(item["id"], str) else item["id"]
+            multica_projects.append(entry)
+
     proj_name = str(proj.get("name") or root.name).strip()
     env_prefix = str(proj.get("env_prefix") or "AI_DEVKIT").strip().upper()
     forge_provider = str(fg.get("provider") or "auto").strip().lower()
@@ -243,6 +267,7 @@ def load_config(repo_root: Path | None = None, config_file: Path | None = None) 
         multica_kb_root_folder_id=str(mc.get("kb_root_folder_id") or "").strip(),
         multica_kb_mirrors=_list_of_dicts(mc.get("kb_mirrors")),
         multica_agent_profiles=agent_profiles,
+        multica_projects=multica_projects,
         metamcp_url=str(mm.get("url") or "").strip().rstrip("/"),
         metamcp_default_namespace=str(mm.get("default_namespace") or f"{proj_name}-readonly").strip(),
         metamcp_server_name=str(mm.get("server_name") or f"{proj_name}-mcp").strip(),
