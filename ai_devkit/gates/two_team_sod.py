@@ -553,6 +553,20 @@ def verify_reviewer_identity_evidence(
     return False, "strict_reviewer_identity: no independent non-author review/approval matching current HEAD SHA"
 
 
+def resolve_canonical_review_repo(cfg: DevKitConfig | None, repo: str = "") -> str:
+    """Resolve canonical repository identifier for cross-forge HMAC review attestation binding."""
+    explicit = str(repo or "").strip().strip("/")
+    if explicit:
+        return explicit
+    if cfg is None:
+        return ""
+    for cand in (cfg.github_repo, cfg.project_slug, cfg.gitlab_project_id):
+        cleaned = str(cand or "").strip().strip("/")
+        if cleaned:
+            return cleaned
+    return ""
+
+
 def verify_two_team_sod_for_mr(
     mr: Mapping[str, Any],
     *,
@@ -609,14 +623,15 @@ def verify_two_team_sod_for_mr(
         if errs:
             return False, "; ".join(errs[:4])
     if strict_id or eff_secret:
-        author = mr.get("author") if isinstance(mr.get("author"), Mapping) else {}
+        author = mr.get("author") if isinstance(mr.get("author"), Mapping) else mr.get("user")
+        author = author if isinstance(author, Mapping) else {}
         raw_aid = author.get("id")
         aid = raw_aid if isinstance(raw_aid, int) and not isinstance(raw_aid, bool) else None
         alogin = str(author.get("username") or author.get("login") or "").strip()
         actors = resolve_trusted_review_actors(cfg, extra=trusted_review_actors, env=env)
         rev_m = TRAILER_REVIEWER_RE.search(desc)
         exp_rev = clean_meta_value(rev_m.group(1)) if rev_m else ""
-        eff_repo = repo or (cfg.github_repo if cfg is not None else "")
+        eff_repo = resolve_canonical_review_repo(cfg, repo)
         eff_pr = pr_number if str(pr_number or "").strip() else (mr.get("number") or mr.get("iid") or "")
         id_ok, id_reason = verify_reviewer_identity_evidence(
             pr_author_login=alogin,

@@ -19,6 +19,7 @@ from ..forge.github_app import (
     sign_review_attestation,
 )
 from ..forge.gitlab import gitlab_get_paginated, gitlab_request
+from ..forge.gitlab_client import GitLabClient
 
 DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
 DEFAULT_SKIP_PREFIXES = ("docs/", ".gitlab/", ".github/issue_template/", ".agents/", "tools/gates/baselines/")
@@ -478,22 +479,61 @@ def sync_github_pr_review_labels(
         return {"updated": False, "error": str(exc)}
 
 
+def _resolve_bot_review_forge(
+    cfg: DevKitConfig,
+    forge: str,
+    *,
+    gh_client: Any,
+    gitlab_client: Any,
+    project_id: str,
+    repo_slug: str,
+) -> str:
+    exp = str(forge or "auto").strip().lower()
+    if exp in ("github", "gitlab"):
+        return exp
+    if gitlab_client is not None:
+        return "gitlab"
+    if gh_client is not None:
+        return "github"
+    if project_id and not repo_slug:
+        return "gitlab"
+    if (cfg.forge_provider or "").strip().lower() == "gitlab" or (cfg.gitlab_project_id and not cfg.github_repo):
+        return "gitlab"
+    return "github"
+
+
+def _resolve_gitlab_reviewer_bot_token(env_prefix: str, src: Mapping[str, str]) -> str:
+    """Resolve dedicated GitLab Reviewer Bot token without falling back to general GITLAB_TOKEN/CI_JOB_TOKEN."""
+    p_pfx = (env_prefix or "AI_DEVKIT").upper().strip("_")
+    keys = [f"{p_pfx}_REVIEWER_BOT_TOKEN", "AI_DEVKIT_REVIEWER_BOT_TOKEN", "GITLAB_REVIEWER_BOT_TOKEN"]
+    for key in keys:
+        val = str(src.get(key) or "").strip()
+        if val:
+            return val
+    return ""
+
+
 def submit_independent_bot_review(
     cfg: DevKitConfig,
     *,
     pr_number: int | str,
     artifact_path: str = "",
+    forge: str = "auto",
     repo_slug: str = "",
+    project_id: str = "",
     api_url: str = "",
     reviewer: str = "",
     head_sha: str = "",
     patch_id: str = "",
+    approve_mr: bool = False,
     dry_run: bool = False,
     env: Mapping[str, str] | None = None,
     gh_client: GitHubClient | None = None,
+    gitlab_client: Any = None,
 ) -> dict[str, Any]:
     """Submit a least-privilege independent bot APPROVED review (with optional HMAC attestation) from review artifact."""
     src = env if env is not None else os.environ
+    eff_num = str(pr_number).strip().lstrip("#!")
     art_p = Path(artifact_path) if artifact_path else (cfg.repo_root / cfg.review_artifact_path)
     if not art_p.is_absolute():
         art_p = cfg.repo_root / art_p
@@ -519,11 +559,23 @@ def submit_independent_bot_review(
     if not (eff_sha and eff_reviewer):
         return {"submitted": False, "reason": "commit_sha and reviewer_model are required in review artifact"}
 
-    cfg_api, cfg_repo = cfg._github_target(src)
-    eff_api = (api_url or cfg_api).rstrip("/")
-    eff_repo = (repo_slug or cfg_repo).strip("/")
-    if not eff_repo:
-        return {"submitted": False, "reason": "GitHub repository slug not configured"}
+    eff_forge = _resolve_bot_review_forge(
+        cfg, forge, gh_client=gh_client, gitlab_client=gitlab_client, project_id=project_id, repo_slug=repo_slug
+    )
+    eff_proj = ""
+    if eff_forge == "gitlab":
+        cfg_api, cfg_proj, _ = cfg.resolve_gitlab_auth(src)
+        eff_api = (api_url or cfg_api).rstrip("/")
+        eff_proj = (project_id or cfg_proj or str(getattr(gitlab_client, "project_id", "") or "")).strip("/")
+        if not eff_proj:
+            return {"submitted": False, "reason": "GitLab project ID not configured"}
+        eff_repo = (repo_slug or cfg.project_slug or eff_proj).strip("/")
+    else:
+        cfg_api, cfg_repo = cfg._github_target(src)
+        eff_api = (api_url or cfg_api).rstrip("/")
+        eff_repo = (repo_slug or cfg_repo).strip("/")
+        if not eff_repo:
+            return {"submitted": False, "reason": "GitHub repository slug not configured"}
 
     lines = [
         "### Independent Two-Team Review Attestation",
@@ -538,20 +590,44 @@ def submit_independent_bot_review(
     signed = False
     if hmac_secret:
         sig = sign_review_attestation(
-            hmac_secret, repo=eff_repo, pr_number=pr_number, head_sha=eff_sha,
+            hmac_secret, repo=eff_repo, pr_number=eff_num, head_sha=eff_sha,
             verdict="APPROVE", reviewer=eff_reviewer, patch_id=eff_pid,
         )
         lines.append(format_review_attestation_marker(sig))
         if eff_pid:
             pid_sig = sign_review_attestation(
-                hmac_secret, repo=eff_repo, pr_number=pr_number, head_sha="",
+                hmac_secret, repo=eff_repo, pr_number=eff_num, head_sha="",
                 verdict="APPROVE", reviewer=eff_reviewer, patch_id=eff_pid,
             )
             lines.append(format_review_patch_attestation_marker(pid_sig))
         signed = True
     body = "\n".join(lines) + "\n"
     if dry_run:
-        return {"submitted": False, "dry_run": True, "repo": eff_repo, "pr_number": str(pr_number), "head_sha": eff_sha, "signed": signed, "body": body}
+        out: dict[str, Any] = {
+            "submitted": False, "dry_run": True, "forge": eff_forge, "repo": eff_repo,
+            "pr_number": eff_num, "head_sha": eff_sha, "signed": signed, "body": body,
+        }
+        if eff_forge == "gitlab":
+            out["project_id"] = eff_proj
+            out["mr_iid"] = eff_num
+        return out
+
+    if eff_forge == "gitlab":
+        gl = gitlab_client
+        if gl is None:
+            if not eff_api:
+                return {"submitted": False, "reason": "GitLab API URL not configured"}
+            tok = _resolve_gitlab_reviewer_bot_token(cfg.env_prefix, src)
+            if not tok:
+                return {"submitted": False, "reason": "GitLab reviewer bot token not configured (AI_DEVKIT_REVIEWER_BOT_TOKEN or GITLAB_REVIEWER_BOT_TOKEN)"}
+            gl = GitLabClient(eff_proj, tok, api_url=eff_api)
+        resp = gl.submit_pr_review(eff_num, event="APPROVE", body=body, commit_id=eff_sha, approve_mr=approve_mr)
+        return {
+            "submitted": True, "forge": "gitlab", "repo": eff_repo, "project_id": eff_proj,
+            "pr_number": eff_num, "mr_iid": eff_num, "head_sha": eff_sha, "signed": signed,
+            "review_id": resp.get("id") if isinstance(resp, dict) else None,
+            "approved": bool(resp.get("approved")) if isinstance(resp, dict) else False,
+        }
 
     client = gh_client
     if client is None:
@@ -564,5 +640,5 @@ def submit_independent_bot_review(
             return {"submitted": False, "reason": "reviewer bot credentials not configured (AI_DEVKIT_REVIEWER_APP_* or AI_DEVKIT_REVIEWER_BOT_TOKEN)"}
         client = GitHubClient(eff_repo, tok, api_url=eff_api)
 
-    resp = client.submit_pr_review(pr_number, event="APPROVE", body=body, commit_id=eff_sha)
-    return {"submitted": True, "repo": eff_repo, "pr_number": str(pr_number), "head_sha": eff_sha, "signed": signed, "review_id": resp.get("id") if isinstance(resp, dict) else None}
+    resp = client.submit_pr_review(eff_num, event="APPROVE", body=body, commit_id=eff_sha)
+    return {"submitted": True, "forge": "github", "repo": eff_repo, "pr_number": eff_num, "head_sha": eff_sha, "signed": signed, "review_id": resp.get("id") if isinstance(resp, dict) else None}

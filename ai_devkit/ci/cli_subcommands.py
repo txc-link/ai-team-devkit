@@ -681,11 +681,14 @@ def register_ci_subcommands(
             cfg,
             pr_number=args.pr,
             artifact_path=args.artifact,
+            forge=args.forge,
             repo_slug=args.repo_slug,
+            project_id=args.project_id,
             api_url=args.api_url,
             reviewer=args.reviewer,
             head_sha=args.head_sha,
             patch_id=args.patch_id,
+            approve_mr=args.approve_mr,
             dry_run=args.dry_run,
         )
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -714,13 +717,16 @@ def register_ci_subcommands(
     cqa.set_defaults(func=_cmd_frontend_smoke_qa)
 
     csbr = csub.add_parser("submit-bot-review", help="Submit independent Reviewer Bot APPROVED review with optional HMAC attestation")
-    csbr.add_argument("--pr", required=True)
+    csbr.add_argument("--forge", choices=("auto", "github", "gitlab"), default="auto")
+    csbr.add_argument("--pr", "--mr", dest="pr", required=True)
     csbr.add_argument("--artifact", default="")
     csbr.add_argument("--repo-slug", "--repo", dest="repo_slug", default="")
+    csbr.add_argument("--project-id", default="")
     csbr.add_argument("--api-url", default="")
     csbr.add_argument("--reviewer", default="")
     csbr.add_argument("--head-sha", default="")
     csbr.add_argument("--patch-id", default="")
+    csbr.add_argument("--approve-mr", action="store_true")
     csbr.add_argument("--dry-run", action="store_true")
     csbr.set_defaults(func=_cmd_submit_bot_review)
 
