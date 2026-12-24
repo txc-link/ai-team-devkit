@@ -35,6 +35,7 @@ from .onboard import (
     format_mcp_client_guide,
     probe_endpoint,
     sync_agent_profiles_to_multica,
+    sync_autopilots_to_multica,
     sync_client_skills,
     sync_local_mcp_clients,
     sync_projects_to_multica,
@@ -129,12 +130,15 @@ def _cmd_sync(args: argparse.Namespace) -> int:
     results += sync_client_skills(cfg, dry_run=args.dry_run, extra_skill_dirs=extra)
     if args.sync_mcp:
         results += sync_local_mcp_clients(cfg, namespace=args.mcp_namespace, dry_run=args.dry_run)
-    if args.sync_multica:
+    sync_ws = bool(args.sync_multica_workspace)
+    if args.sync_multica or sync_ws:
         results += sync_skills_to_multica(cfg, dry_run=args.dry_run, extra_skill_dirs=extra)
-    if args.sync_multica_agents:
+    if args.sync_multica_agents or sync_ws:
         results += sync_agent_profiles_to_multica(cfg, dry_run=args.dry_run)
-    if args.sync_multica_projects:
+    if args.sync_multica_projects or sync_ws:
         results += sync_projects_to_multica(cfg, dry_run=args.dry_run)
+    if args.sync_multica_autopilots or sync_ws:
+        results += sync_autopilots_to_multica(cfg, dry_run=args.dry_run)
     failures = [r for r in results if r["status"] == "FAIL"]
     for r in results:
         print(f"[{r['status']}] {r['check']}: {r['detail']}")
@@ -303,6 +307,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--sync-multica", action="store_true")
     p_sync.add_argument("--sync-multica-agents", action="store_true")
     p_sync.add_argument("--sync-multica-projects", action="store_true")
+    p_sync.add_argument("--sync-multica-autopilots", action="store_true")
+    p_sync.add_argument("--sync-multica-workspace", action="store_true")
     p_sync.add_argument("--dry-run", action="store_true")
     p_sync.set_defaults(func=_cmd_sync)
 
