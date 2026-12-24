@@ -38,6 +38,8 @@ runners:
   secret: gitlab-runner-token
   config: |
     [[runners]]
+      # GitLab Runner 19.7: tune request_concurrency alongside global concurrent cap to prevent API polling bursts.
+      request_concurrency = 2
       [runners.kubernetes]
         namespace = "{{.Release.Namespace}}"
         image = "<REGISTRY>/ci/gitlab-python-devkit:2.8.2"

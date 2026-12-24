@@ -5,6 +5,8 @@ ARG AI_DEVKIT_VERSION=2.8.2
 ARG PIP_INDEX_URL=""
 ARG GLAB_TARBALL_URL=""
 ARG GLAB_SHA256=""
+ARG RTK_TARBALL_URL=""
+ARG RTK_SHA256=""
 ARG AGENT_UID=1002
 ARG AGENT_GID=1002
 
@@ -28,6 +30,19 @@ RUN set -euo pipefail && \
       install -m 0755 "$(find "${tmp_dir}" -type f -name glab | head -n 1)" /usr/local/bin/glab && \
       rm -rf "${tmp_dir}" && \
       glab --version; \
+    fi
+
+# Optional SHA256-verified rtk CLI install for air-gapped shell output compression (`magpie library rtk on`).
+# Strictly no-op unless both mirrored/pinned tarball URL and SHA256 are supplied (never unverified pipe-to-shell).
+RUN set -euo pipefail && \
+    if [ -n "${RTK_TARBALL_URL}" ] && [ -n "${RTK_SHA256}" ]; then \
+      tmp_dir="$(mktemp -d)" && \
+      curl -sSfL "${RTK_TARBALL_URL}" -o "${tmp_dir}/rtk.tar.gz" && \
+      printf '%s  %s\n' "${RTK_SHA256}" "${tmp_dir}/rtk.tar.gz" | sha256sum -c - && \
+      tar -xzf "${tmp_dir}/rtk.tar.gz" -C "${tmp_dir}" && \
+      install -m 0755 "$(find "${tmp_dir}" -type f -name rtk | head -n 1)" /usr/local/bin/rtk && \
+      rm -rf "${tmp_dir}" && \
+      rtk --version; \
     fi
 
 # Install gh CLI, Magpie CLI, Multica daemon, Claude Code, Codex CLI, and Pi CLI in your build layer.

@@ -71,3 +71,29 @@ ai-devkit ci frontend-smoke-qa --forge gitlab --frontend-dir frontend --routes /
   ```
 - **无 Multica 编排兜底与周报 Issue 回写**：设置 `AI_DEVKIT_FIX_BACKEND=gitlab_pipeline` 启用 GitLab Pipeline/Trigger 兜底派单；每周 `ai-devkit ci northstar --forge gitlab --post-issue` 自动发周报与 3-Signal 风险降级建议 Issue。
 - **无 TLS 内网初始化**：`ai-devkit init . --forge gitlab --gitlab-host <HOST>:<PORT> --gitlab-scheme http`。
+
+## 7. GitLab 19.7 EE Free + PostgreSQL 18.7 专项能力（Wave C / `v2.9.0`）
+
+- **CI/CD Components Catalog（`spec:inputs`）**：参考 `deploy/gitlab-components/README.md` 将 4 个标准组件发布到自托管 `<GROUP>/devkit-ci-components`，消费仓可将 ~150 行 `.gitlab-ci.yml` 收敛为 ~25 行 `include: component:` 薄壳（Expand-Contract：既有 `17.11`/`19.x` 复制式 `.gitlab-ci.yml` 保持完全兼容）。
+- **原生 `/api/v4/mcp` 与细粒度 PAT**：为 Agent 配置仅含 `mcp` scope（或最小权限 Fine-Grained PAT）的 Token 连接 `<GITLAB_URL>/api/v4/mcp`，优先调用 `validate_ci_file`、`apply_suggestion`、`save_merge_request_review` 与 Work Items 工具；配合 `ai-devkit ci mr-review` 输出的原生 ```` ```suggestion ```` 块与 `blocking_discussions_resolved` 合并队列门禁形成零粘贴闭环。
+- **Standard Webhooks HMAC-SHA256 秒级唤醒**：在 GitLab 19.0+ 项目/组 Webhook 中启用 `signing_token`（`whsec_<base64>`），于 `gitlab-mr-radar` 配置 `RADAR_WEBHOOK_LISTEN=0.0.0.0:8088` 与 `RADAR_WEBHOOK_SIGNING_TOKEN_FILE=/run/secrets/agent/gitlab_webhook_signing_token`，实现 MR/Pipeline/Review 事件秒级唤醒与 5 分钟（`300s`）自动轮询兜底（明文 `X-Gitlab-Token` 在启用签名监听时按 fail-closed 拒绝）。
+- **GitLab CI `id_tokens` OIDC → Magpie 短命 Key 配方（消除静态 LLM API Key）**：
+  1. 在 Magpie 网关登记自托管 GitLab OIDC Issuer：
+     ```bash
+     magpie gateway-key oidc add \
+       --issuer "<GITLAB_URL>" \
+       --aud "<MAGPIE_OIDC_AUD>" \
+       --namespace "<PROJECT_NAMESPACE>" \
+       --ttl 15m
+     ```
+  2. 在 CI Review Job 中声明 `id_tokens:` 并换取短命 Key（无需在 CI Variables 长期存放明文 `AI_REVIEW_API_KEY`）：
+     ```yaml
+     mr-ai-review:
+       id_tokens:
+         MAGPIE_OIDC_TOKEN:
+           aud: "<MAGPIE_OIDC_AUD>"
+       before_script:
+         - export AI_REVIEW_API_KEY="$(magpie gateway-key oidc exchange --jwt "$MAGPIE_OIDC_TOKEN" --url "$MAGPIE_URL")"
+     ```
+- **Multica `0.17.3` 结构化属性与 Workflow Handoff**：`MulticaAdapter` 与 `multica-notify` 默认以 Expand-Contract 方式同步 5 项强类型属性（`risk_tier`、`mr_iid`、`work_item`、`allowed_paths`、`ci_status`）及 `workflow` 状态交接，同时保留 Markdown 卡片解析兜底与 HTTP 400/422 自动降级（可通过 `AI_DEVKIT_MULTICA_TYPED_PROPERTIES=0` 显式关闭）。
+- **Omnibus `gitlab.rb` & PostgreSQL 18.7 基线**：升级至 GitLab 19.7 + PostgreSQL 18.7 时，将已废弃的 `nginx[*]` 键迁移至 `gitlab_rails['nginx'][*]`，并在 GitLab Runner 19.7 配置中结合 `concurrent` 调优 `request_concurrency`（参见 [deploy/rancher/gitlab/README.md](../deploy/rancher/gitlab/README.md)）。
