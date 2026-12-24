@@ -3,6 +3,8 @@ FROM ${BASE_NODE_IMAGE}
 
 ARG AI_DEVKIT_VERSION=2.7.0
 ARG PIP_INDEX_URL=""
+ARG GLAB_TARBALL_URL=""
+ARG GLAB_SHA256=""
 ARG AGENT_UID=1002
 ARG AGENT_GID=1002
 
@@ -15,6 +17,18 @@ RUN apt-get update && \
     apt-get install -y --no-install-recommends \
       git curl ca-certificates openssh-client jq ripgrep python3 python3-pip python3-venv && \
     rm -rf /var/lib/apt/lists/*
+
+# Optional SHA256-verified glab CLI install for self-hosted GitLab Agent workflows (no-op unless both args set).
+RUN set -euo pipefail && \
+    if [ -n "${GLAB_TARBALL_URL}" ] && [ -n "${GLAB_SHA256}" ]; then \
+      tmp_dir="$(mktemp -d)" && \
+      curl -sSfL "${GLAB_TARBALL_URL}" -o "${tmp_dir}/glab.tar.gz" && \
+      printf '%s  %s\n' "${GLAB_SHA256}" "${tmp_dir}/glab.tar.gz" | sha256sum -c - && \
+      tar -xzf "${tmp_dir}/glab.tar.gz" -C "${tmp_dir}" && \
+      install -m 0755 "$(find "${tmp_dir}" -type f -name glab | head -n 1)" /usr/local/bin/glab && \
+      rm -rf "${tmp_dir}" && \
+      glab --version; \
+    fi
 
 # Install gh CLI, Magpie CLI, Multica daemon, Claude Code, Codex CLI, and Pi CLI in your build layer.
 # Copy the pre-built ai-team-devkit wheel matching AI_DEVKIT_VERSION into the build context:

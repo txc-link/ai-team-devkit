@@ -58,3 +58,16 @@ ai-devkit ci parallel-pytest tests/unit --workers 4 -- -k smoke
 ```bash
 ai-devkit ci frontend-smoke-qa --forge gitlab --frontend-dir frontend --routes /,/health
 ```
+
+## 6. 企业级自托管 GitLab L3-Full / L4 自治闭环
+
+- **独立 Reviewer Bot 签名签核（最小权限 SoD）**：为评审机器人创建仅含 `Reporter` + `api` 权限的 Project/Group Access Token（写入 `AI_DEVKIT_REVIEWER_BOT_TOKEN` 或 `GITLAB_REVIEWER_BOT_TOKEN`，绝不复用普通 `GITLAB_TOKEN`），配合 `AI_DEVKIT_REVIEW_HMAC_SECRET` 与 `merge_queue.trusted_review_actors` 提交密码学签核：
+  ```bash
+  ai-devkit ci submit-bot-review --forge gitlab --mr "$CI_MERGE_REQUEST_IID" --project-id "$CI_PROJECT_ID"
+  ```
+- **多仓常驻 GitLab MR Radar + L4 子循环**：参考 [deploy/rancher/gitlab/gitlab-mr-radar.example.yaml](../deploy/rancher/gitlab/gitlab-mr-radar.example.yaml)，一条命令统一运行多项目合并队列、Multica 看板对账、异构派审、主干红灯 Draft Revert MR 与 Entropy GC：
+  ```bash
+  ai-devkit ci radar-daemon --forge gitlab --api-url https://<GITLAB_HOST>/api/v4 --repos "<GROUP>/<REPO_A>,<GROUP>/<REPO_B>"
+  ```
+- **无 Multica 编排兜底与周报 Issue 回写**：设置 `AI_DEVKIT_FIX_BACKEND=gitlab_pipeline` 启用 GitLab Pipeline/Trigger 兜底派单；每周 `ai-devkit ci northstar --forge gitlab --post-issue` 自动发周报与 3-Signal 风险降级建议 Issue。
+- **无 TLS 内网初始化**：`ai-devkit init . --forge gitlab --gitlab-host <HOST>:<PORT> --gitlab-scheme http`。

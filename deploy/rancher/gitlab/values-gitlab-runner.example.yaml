@@ -1,0 +1,59 @@
+# Sanitized Helm values for GitLab Runner (Kubernetes Executor) on Rancher / K3s.
+# Replace all <PLACEHOLDER> values in your declarative GitOps repository; never commit real tokens.
+# Create Secret out-of-band:
+#   kubectl create secret generic gitlab-runner-token -n gitlab-runners \
+#     --from-literal=runner-registration-token="" --from-literal=runner-token="<GLRT_TOKEN>"
+
+image:
+  registry: <REGISTRY>
+  image: ci/gitlab-runner
+  tag: <RUNNER_IMAGE_TAG>
+
+imagePullPolicy: IfNotPresent
+
+gitlabUrl: "<GITLAB_URL>"
+
+concurrent: 8
+checkInterval: 5
+terminationGracePeriodSeconds: 3600
+
+rbac:
+  create: true
+
+serviceAccount:
+  create: true
+
+metrics:
+  enabled: true
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+runners:
+  secret: gitlab-runner-token
+  config: |
+    [[runners]]
+      [runners.kubernetes]
+        namespace = "{{.Release.Namespace}}"
+        image = "<REGISTRY>/ci/gitlab-python-devkit:2.7.0"
+        helper_image = "<REGISTRY>/ci/gitlab-runner-helper:<HELPER_IMAGE_TAG>"
+        pull_policy = ["if-not-present"]
+        poll_interval = 3
+        poll_timeout = 300
+        cpu_request = "500m"
+        memory_request = "1Gi"
+        cpu_limit = "4"
+        memory_limit = "6Gi"
+        helper_cpu_request = "100m"
+        helper_memory_request = "128Mi"
+        helper_cpu_limit = "1"
+        helper_memory_limit = "512Mi"
+        service_cpu_request = "100m"
+        service_memory_request = "256Mi"
+        service_cpu_limit = "2"
+        service_memory_limit = "2Gi"

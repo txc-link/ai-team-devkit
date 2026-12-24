@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gitlab-mr-radar
+  namespace: multica
+  labels:
+    app: gitlab-mr-radar
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: gitlab-mr-radar
+  template:
+    metadata:
+      labels:
+        app: gitlab-mr-radar
+    spec:
+      securityContext:
+        runAsUser: 1002
+        runAsGroup: 1002
+        fsGroup: 1002
+      containers:
+        - name: radar
+          image: <REGISTRY>/ci/multica-agent-runtime:devkit2.7.0
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "-m", "ai_devkit", "ci", "radar-daemon", "--forge", "gitlab"]
+          env:
+            - name: AI_DEVKIT_GITLAB_API_URL
+              value: "<GITLAB_URL>/api/v4"
+            - name: RADAR_REPOS
+              value: "<GROUP>/<REPO_A>,<GROUP>/<REPO_B>"
+            - name: RADAR_GITLAB_TOKEN_FILE
+              value: "/run/secrets/agent/gitlab_token"
+            - name: RADAR_MULTICA_TOKEN_FILE
+              value: "/run/secrets/agent/multica_pat"
+            - name: AI_DEVKIT_MULTICA_URL
+              value: "http://multica-backend.multica.svc.cluster.local:8080"
+            - name: AI_DEVKIT_MULTICA_WORKSPACE_ID
+              value: "<MULTICA_WORKSPACE_ID>"
+            - name: RADAR_POLL_SECONDS
+              value: "60"
+            - name: RADAR_RECONCILE_SECONDS
+              value: "300"
+            - name: RADAR_WORK_DIR
+              value: "/tmp/radar"
+            - name: RADAR_AUTO_TIER1
+              value: "true"
+            - name: RADAR_AUTO_TIER2_TWO_TEAM
+              value: "true"
+            - name: RADAR_ENABLE_REVIEW_LOOP
+              value: "false"
+            - name: RADAR_ENABLE_SELF_HEAL
+              value: "false"
+            - name: RADAR_ENABLE_ENTROPY_LOOP
+              value: "false"
+          livenessProbe:
+            exec:
+              command:
+                - bash
+                - -c
+                - "test -f /tmp/radar/heartbeat && test $(( $(date +%s) - $(stat -c %Y /tmp/radar/heartbeat) )) -lt 300"
+            initialDelaySeconds: 180
+            periodSeconds: 60
+            failureThreshold: 3
+          volumeMounts:
+            - name: agent-secrets
+              mountPath: /run/secrets/agent
+              readOnly: true
+            - name: work
+              mountPath: /tmp/radar
+      volumes:
+        - name: agent-secrets
+          secret:
+            secretName: multica-gitlab-agent-secrets
+            defaultMode: 0440
+        - name: work
+          emptyDir: {}

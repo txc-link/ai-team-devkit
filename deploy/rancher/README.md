@@ -8,6 +8,7 @@ These sanitized templates capture the reproducible GitHub + Rancher CI/CD and mu
 2. **Multica Control Plane (`multica/values-multica.example.yaml`)**: Self-hosted Multica Helm values template (`postgres`, `backend`, `frontend`).
 3. **Multica Agent Runtime (`multica/Dockerfile.agent-runtime`, `multica/multica-agent-runtime.example.yaml`)**: Single pod pairing **Magpie Hub** (loopback gateway `127.0.0.1:3425`, Basic-Auth Web UI `0.0.0.0:3430`) with **Multica Daemon** running `claude`, `codex`, and `pi` CLIs.
 4. **Multi-Repo GitHub PR Radar (`multica/github-pr-radar.example.yaml`)**: Lightweight pod running `python3 -m ai_devkit ci radar-daemon` directly (no inline ConfigMap Python script) with GitHub App short-lived `radar`-scope tokens, ETag 304 caching, generic repo-local fix dispatcher detection, 5-minute Multica board reconciliation, atomic heartbeat `/tmp/radar/heartbeat`, and K8s `livenessProbe`.
+5. **Self-Hosted GitLab Enterprise L4 Stack (`gitlab/`)**: Parameterized `Dockerfile.gitlab-ci`, Kubernetes Executor `values-gitlab-runner.example.yaml`, and multi-repo `gitlab-mr-radar.example.yaml` (`python3 -m ai_devkit ci radar-daemon --forge gitlab`) for full L3/L4 self-hosted GitLab workflows. See [gitlab/README.md](gitlab/README.md).
 
 ## Quick Start
 
@@ -35,7 +36,7 @@ These sanitized templates capture the reproducible GitHub + Rancher CI/CD and mu
 
 ## Unified Dual-Image Build & Optional GitOps Auto-Bump PR
 
-`.github/workflows/build-rancher-images.yml` builds and smoke-tests both `arc-runner` and `multica-agent-runtime` with a unified `devkit<DEVKIT_VER>` tag (toggleable via `build_arc_runner` / `build_agent_runtime`, with fail-fast context checks).
+`.github/workflows/build-rancher-images.yml` builds and smoke-tests `arc-runner`, `multica-agent-runtime`, and (opt-in via `build_gitlab_ci_image=true`) `gitlab-python-devkit` with unified devkit tags and fail-fast context checks.
 
 Required / optional repository variables & secrets:
 - `vars.AI_DEVKIT_HARBOR_REGISTRY` (required), `vars.AI_DEVKIT_BUILD_CONTEXT_DIR` (default `/opt/arc-config/build`), `vars.AI_DEVKIT_AGENT_BUILD_CONTEXT_DIR` (default `/opt/multica-agent/build`), `vars.AI_DEVKIT_AGENT_BASE_IMAGE` (optional), `vars.AI_DEVKIT_PIP_INDEX_URL` (optional).
