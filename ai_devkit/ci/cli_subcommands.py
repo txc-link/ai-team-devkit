@@ -425,6 +425,8 @@ def register_ci_subcommands(
                     auto_tier1=True if args.auto_tier1 else None,
                     auto_tier2_two_team=True if args.auto_tier2_two_team else None,
                     dry_run=args.dry_run,
+                    webhook_listen=args.webhook_listen or None,
+                    webhook_signing_token_file=args.webhook_signing_token_file or None,
                 )
                 if not gcfg.repos:
                     print("[radar-daemon] ERROR: RADAR_REPOS or --repos is required", file=sys.stderr)
@@ -685,6 +687,8 @@ def register_ci_subcommands(
     crd.add_argument("--radar-only", action="store_true", help="GitLab: run health radar without merging queued MRs")
     crd.add_argument("--auto-tier1", action="store_true", help="GitLab: auto-merge eligible Tier-1 MRs")
     crd.add_argument("--auto-tier2-two-team", action="store_true", help="GitLab: auto-merge Tier-2 MRs with verified SoD")
+    crd.add_argument("--webhook-listen", default="", help="GitLab: optional Standard Webhooks HMAC listener host:port (env: RADAR_WEBHOOK_LISTEN)")
+    crd.add_argument("--webhook-signing-token-file", default="", help="GitLab: signing_token secret file (env: RADAR_WEBHOOK_SIGNING_TOKEN_FILE)")
     crd.add_argument("--once", action="store_true", help="Run a single polling cycle and exit")
     crd.add_argument("--dry-run", action="store_true")
     crd.add_argument("--json", action="store_true")
