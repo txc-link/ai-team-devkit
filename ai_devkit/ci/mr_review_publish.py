@@ -20,6 +20,7 @@ from ..forge.github_app import (
 )
 from ..forge.gitlab import gitlab_get_paginated, gitlab_request
 from ..forge.gitlab_client import GitLabClient
+from .gitlab_suggestions import format_gitlab_inline_discussion_body, is_gitlab_suggestions_enabled
 
 DIFF_FILE_RE = re.compile(r"^diff --git a/(.+?) b/(.+?)$", re.M)
 DEFAULT_SKIP_PREFIXES = ("docs/", ".gitlab/", ".github/issue_template/", ".agents/", "tools/gates/baselines/")
@@ -352,9 +353,10 @@ def post_gitlab_inline_p1_discussions(
     *,
     marker_prefix: str = "",
     max_inline: int | None = None,
+    enable_suggestions: bool | None = None,
     env: Mapping[str, str] | None = None,
 ) -> int:
-    """Post idempotent inline GitLab diff discussions for P1 blockers (with MR-level fallback)."""
+    """Post idempotent inline GitLab diff discussions (with native ```suggestion blocks when localized)."""
     if not p1_findings:
         return 0
     api, proj, tok = cfg.resolve_gitlab_auth(env)
@@ -363,6 +365,7 @@ def post_gitlab_inline_p1_discussions(
         return 0
     prefix = marker_prefix or getattr(cfg, "inline_marker_prefix", "ai-devkit-inline")
     cap = cfg.max_inline_p1 if max_inline is None else max_inline
+    eff_suggestions = is_gitlab_suggestions_enabled(cfg, explicit=enable_suggestions, env=env)
     try:
         mr = gitlab_request(api, tok, f"projects/{proj}/merge_requests/{mr_s}", timeout=15)
         refs = (mr.get("diff_refs") or {}) if isinstance(mr, dict) else {}
@@ -392,13 +395,17 @@ def post_gitlab_inline_p1_discussions(
         marker = f"<!-- {prefix}:{rel}:{line_num} -->"
         if marker in existing:
             continue
-        issue_txt = str(item.get("issue") or item.get("reason") or item.get("title") or "").strip()
-        body_txt = f"{marker}\n**[AI P1 阻断项]** `{rel}:{line_num}` — {issue_txt}\n\n**修复建议**：{item.get('fix', '')}"
+        inline_body = format_gitlab_inline_discussion_body(
+            marker, rel, line_num, item, include_suggestion=eff_suggestions, position_attached=True
+        )
+        fallback_body = format_gitlab_inline_discussion_body(
+            marker, rel, line_num, item, include_suggestion=False, position_attached=False
+        )
         disc_path = f"projects/{proj}/merge_requests/{mr_s}/discussions"
         ok_post = False
         if refs.get("base_sha") and refs.get("start_sha") and refs.get("head_sha"):
             payload = {
-                "body": body_txt,
+                "body": inline_body,
                 "position": {
                     "base_sha": refs["base_sha"],
                     "start_sha": refs["start_sha"],
@@ -415,7 +422,7 @@ def post_gitlab_inline_p1_discussions(
                 ok_post = False
         if not ok_post:
             try:
-                gitlab_request(api, tok, disc_path, method="POST", body={"body": body_txt}, timeout=15)
+                gitlab_request(api, tok, disc_path, method="POST", body={"body": fallback_body}, timeout=15)
                 ok_post = True
             except Exception:
                 continue
