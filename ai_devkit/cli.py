@@ -14,6 +14,12 @@ from .ci.cli_subcommands import register_ci_subcommands
 from .config import load_config
 from .deps_audit import audit_repository_dependencies, render_deps_audit_markdown
 from .dev_cli_subcommands import register_dev_subcommands
+from .release_train import (
+    check_release_train,
+    check_v3_migration,
+    render_release_check_markdown,
+    render_v3_migration_markdown,
+)
 from .orchestration.cli_subcommands import register_orchestration_subcommands
 from .gates.engine import format_gate_output, run_gates
 from .loader_guard import DevKitLoaderPolicyError, assert_no_ci_dev_version_bypass
@@ -264,6 +270,41 @@ def _cmd_deps_audit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_release_check(args: argparse.Namespace) -> int:
+    try:
+        dk_root = Path(args.repo).resolve() if args.repo else Path.cwd().resolve()
+        if args.repo and not dk_root.is_dir():
+            raise ValueError(f"repository directory does not exist: {args.repo}")
+        rep = check_release_train(
+            args.target_version,
+            gitops_paths=args.gitops_path,
+            consumer_root=Path(args.consumer_repo) if args.consumer_repo else None,
+            devkit_root=dk_root,
+        )
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if args.format == "json" else f"[ai-devkit] ERROR: {exc}", file=sys.stderr if args.format != "json" else sys.stdout)
+        return 2
+    print(json.dumps(rep, indent=2, ensure_ascii=False) if args.format == "json" else render_release_check_markdown(rep), end="" if args.format != "json" else "\n")
+    return 0 if rep["ok"] else 1
+
+
+def _cmd_migrate(args: argparse.Namespace) -> int:
+    if not (args.to_v3 and args.check):
+        msg = "migrate currently supports read-only --to-v3 --check"
+        print(json.dumps({"ok": False, "error": msg}) if args.format == "json" else f"[ai-devkit] ERROR: {msg}", file=sys.stderr if args.format != "json" else sys.stdout)
+        return 2
+    try:
+        target = Path(args.repo).resolve() if args.repo else Path.cwd().resolve()
+        if args.repo and not target.is_dir():
+            raise ValueError(f"repository directory does not exist: {args.repo}")
+        rep = check_v3_migration(target)
+    except (OSError, ValueError) as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}) if args.format == "json" else f"[ai-devkit] ERROR: {exc}", file=sys.stderr if args.format != "json" else sys.stdout)
+        return 2
+    print(json.dumps(rep, indent=2, ensure_ascii=False) if args.format == "json" else render_v3_migration_markdown(rep), end="" if args.format != "json" else "\n")
+    return 0 if rep["ok"] else 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="ai-devkit", description="Team AI Engineering Workflow DevKit CLI")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -382,6 +423,19 @@ def build_parser() -> argparse.ArgumentParser:
     p_da.add_argument("--fail-on-conflict", action="store_true")
     p_da.add_argument("--fail-on-unpinned", action="store_true")
     p_da.set_defaults(func=_cmd_deps_audit)
+
+    p_rc = sub.add_parser("release-check", help="Read-only three-repo release train monotonicity check")
+    p_rc.add_argument("--target-version", default="")
+    p_rc.add_argument("--gitops-path", action="append", default=[])
+    p_rc.add_argument("--consumer-repo", default="")
+    p_rc.add_argument("--format", choices=("json", "md"), default="md")
+    p_rc.set_defaults(func=_cmd_release_check)
+
+    p_mig = sub.add_parser("migrate", help="Read-only migration pre-flight check (--to-v3 --check)")
+    p_mig.add_argument("--to-v3", action="store_true")
+    p_mig.add_argument("--check", action="store_true")
+    p_mig.add_argument("--format", choices=("json", "md"), default="md")
+    p_mig.set_defaults(func=_cmd_migrate)
 
     register_dev_subcommands(sub, _load)
     register_ci_subcommands(sub, _load)
