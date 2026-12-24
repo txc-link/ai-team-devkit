@@ -113,8 +113,8 @@ def check_gitlab_default_branch_ci(client: Any, project_id: str, default_branch:
     return True, f"default branch {default_branch} pipeline #{pid} is {st}"
 
 
-def _run_git(cwd: str, *args: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=True)
+def _run_git(cwd: str, *args: str, env: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", "-C", cwd, *args], capture_output=True, text=True, check=True, env=dict(env) if env is not None else None)
 
 
 def create_revert_pr_github(
@@ -127,6 +127,7 @@ def create_revert_pr_github(
     draft: bool = True,
     add_revert_label: bool = False,
     dry_run: bool = True,
+    git_env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Create a human-reviewed Draft revert PR for a merge commit that broke default branch CI."""
     sha = str(merge_commit_sha or "").strip()
@@ -170,7 +171,7 @@ def create_revert_pr_github(
         _run_git(wt_path, "revert", "--no-edit", sha)
         msg = f"{title}\n\n{body}\n"
         _run_git(wt_path, "commit", "--amend", "-m", msg)
-        _run_git(wt_path, "push", "origin", f"HEAD:refs/heads/{branch}")
+        _run_git(wt_path, "push", "origin", f"HEAD:refs/heads/{branch}", env=git_env)
     except subprocess.CalledProcessError as exc:
         err = (exc.stderr or exc.stdout or str(exc)).strip()[:300]
         return {"ok": False, "action": "revert_failed", "branch": branch, "commit_sha": sha, "error": err}

@@ -20,7 +20,7 @@ from ..forge.github_app import (
     parse_iso_epoch,
     resolve_github_app_credentials,
 )
-from . import github_merge_queue, multica_notify, review_fix_dispatch
+from . import github_merge_queue, multica_notify, radar_daemon_l4, review_fix_dispatch
 
 DEFAULT_WORK_DIR = Path("/tmp/radar")
 DEFAULT_FALLBACK_PAT_FILE = Path("/run/secrets/agent/gh_token")
@@ -67,6 +67,14 @@ class RadarDaemonConfig:
     dispatch_fixes: bool = True
     reconcile_board: bool = True
     dry_run: bool = False
+    enable_review_loop: bool = False
+    enable_self_heal: bool = False
+    enable_entropy_loop: bool = False
+    review_bots_json: str = ""
+    self_heal_preauthorized_paths: tuple[str, ...] = ()
+    entropy_interval_seconds: int = 3600
+    entropy_weekly_quota: int = 2
+    entropy_tier1_auto_enqueue: bool = False
 
 
 def parse_repos(raw: str) -> tuple[str, ...]:
@@ -104,6 +112,14 @@ def load_daemon_config(
     dispatch_fixes: bool = True,
     reconcile_board: bool = True,
     dry_run: bool = False,
+    enable_review_loop: bool | None = None,
+    enable_self_heal: bool | None = None,
+    enable_entropy_loop: bool | None = None,
+    review_bots_json: str | None = None,
+    self_heal_preauthorized_paths: str | None = None,
+    entropy_interval_seconds: int | None = None,
+    entropy_weekly_quota: int | None = None,
+    entropy_tier1_auto_enqueue: bool | None = None,
 ) -> RadarDaemonConfig:
     """Build `RadarDaemonConfig` from environment variables with optional CLI overrides."""
     src = env if env is not None else os.environ
@@ -163,6 +179,12 @@ def load_daemon_config(
         if local_fix_dispatch_script is not None
         else (src.get("RADAR_LOCAL_FIX_DISPATCH_SCRIPT") or DEFAULT_LOCAL_FIX_SCRIPT)
     ).strip() or DEFAULT_LOCAL_FIX_SCRIPT
+    rev_bots = review_bots_json if review_bots_json is not None else str(src.get("RADAR_REVIEW_BOTS") or "")
+    if rev_bots.strip():
+        radar_daemon_l4.parse_review_bots(rev_bots)
+    preauth = radar_daemon_l4.parse_preauthorized_paths(
+        self_heal_preauthorized_paths if self_heal_preauthorized_paths is not None else str(src.get("RADAR_SELF_HEAL_PREAUTHORIZED_PATHS") or "")
+    )
     return RadarDaemonConfig(
         repos=parsed_repos,
         work_dir=wd,
@@ -179,6 +201,14 @@ def load_daemon_config(
         dispatch_fixes=dispatch_fixes,
         reconcile_board=reconcile_board,
         dry_run=dry_run,
+        enable_review_loop=enable_review_loop if enable_review_loop is not None else _is_truthy(src.get("RADAR_ENABLE_REVIEW_LOOP")),
+        enable_self_heal=enable_self_heal if enable_self_heal is not None else _is_truthy(src.get("RADAR_ENABLE_SELF_HEAL")),
+        enable_entropy_loop=enable_entropy_loop if enable_entropy_loop is not None else _is_truthy(src.get("RADAR_ENABLE_ENTROPY_LOOP")),
+        review_bots_json=rev_bots,
+        self_heal_preauthorized_paths=preauth,
+        entropy_interval_seconds=_parse_clamped_int(entropy_interval_seconds if entropy_interval_seconds is not None else src.get("RADAR_ENTROPY_INTERVAL_SECONDS"), default=3600, minimum=300),
+        entropy_weekly_quota=_parse_clamped_int(entropy_weekly_quota if entropy_weekly_quota is not None else src.get("RADAR_ENTROPY_WEEKLY_QUOTA"), default=2, minimum=0),
+        entropy_tier1_auto_enqueue=entropy_tier1_auto_enqueue if entropy_tier1_auto_enqueue is not None else _is_truthy(src.get("RADAR_ENTROPY_TIER1_AUTO_ENQUEUE")),
     )
 
 
@@ -456,6 +486,7 @@ def run_radar_cycle(
     load_config_fn: Callable[[Path], DevKitConfig] = load_config,
     radar_fn: Callable[..., dict[str, Any]] = github_merge_queue.run_github_health_radar,
     reconcile_fn: Callable[..., dict[str, Any]] = multica_notify.reconcile_multica_board,
+    l4_runner_fn: Callable[..., dict[str, Any]] = radar_daemon_l4.run_repo_l4_loops,
     run_fn: Callable[..., Any] = subprocess.run,
     now_fn: Callable[[], float] = time.time,
 ) -> dict[str, Any]:
@@ -528,6 +559,15 @@ def run_radar_cycle(
                     f"[radar-reconcile] {repo} checked={rec.get('checked', 0)} updated={updated_cnt}",
                     flush=True,
                 )
+            if daemon_cfg.enable_review_loop or daemon_cfg.enable_self_heal or daemon_cfg.enable_entropy_loop:
+                l4_env = build_effective_env(base_env, multica_token_file=daemon_cfg.multica_token_file, repo=repo, token=tok)
+                try:
+                    l4_res = l4_runner_fn(cfg, client, repo=repo, daemon_cfg=daemon_cfg, base_env=l4_env, now_fn=now_fn)
+                except Exception as exc:
+                    l4_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                    print(f"[radar-l4] WARN: {repo} failed ({l4_res['error']})", file=sys.stderr, flush=True)
+                entry["l4"] = l4_res
+                print(f"[radar-l4] {repo} => " + json.dumps(l4_res, ensure_ascii=False), flush=True)
             results[repo] = entry
         except Exception as exc:
             errors[repo] = f"{type(exc).__name__}: {exc}"
@@ -553,6 +593,7 @@ def run_daemon(
     load_config_fn: Callable[[Path], DevKitConfig] = load_config,
     radar_fn: Callable[..., dict[str, Any]] = github_merge_queue.run_github_health_radar,
     reconcile_fn: Callable[..., dict[str, Any]] = multica_notify.reconcile_multica_board,
+    l4_runner_fn: Callable[..., dict[str, Any]] = radar_daemon_l4.run_repo_l4_loops,
     run_fn: Callable[..., Any] = subprocess.run,
 ) -> list[dict[str, Any]]:
     """Run the persistent multi-repo PR Radar loop (or `--once` for tests/troubleshooting)."""
@@ -604,6 +645,7 @@ def run_daemon(
                 load_config_fn=load_config_fn,
                 radar_fn=radar_fn,
                 reconcile_fn=reconcile_fn,
+                l4_runner_fn=l4_runner_fn,
                 run_fn=run_fn,
                 now_fn=now_fn,
             )
