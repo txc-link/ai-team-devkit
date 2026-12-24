@@ -15,13 +15,13 @@ These sanitized templates capture the reproducible GitHub + Rancher CI/CD and mu
 1. Replace all `<PLACEHOLDER>` tokens and create Kubernetes Secrets out-of-band (`arc-github-pat`, `multica-agent-secrets`). Never commit real tokens or private hostnames.
 2. Build & push the parameterized dual images to your private registry (or dispatch `.github/workflows/build-rancher-images.yml`):
    ```bash
-   docker build --build-arg RUNNER_VERSION=2.339.1 --build-arg AI_DEVKIT_VERSION=2.8.2 \
-     -f deploy/rancher/arc/Dockerfile.arc-runner -t <REGISTRY>/ci/arc-runner:2.339.1-devkit2.8.2 .
-   docker push <REGISTRY>/ci/arc-runner:2.339.1-devkit2.8.2
+   docker build --build-arg RUNNER_VERSION=2.339.1 --build-arg AI_DEVKIT_VERSION=2.9.0 \
+     -f deploy/rancher/arc/Dockerfile.arc-runner -t <REGISTRY>/ci/arc-runner:2.339.1-devkit2.9.0 .
+   docker push <REGISTRY>/ci/arc-runner:2.339.1-devkit2.9.0
 
-   docker build --build-arg AI_DEVKIT_VERSION=2.8.2 \
-     -f deploy/rancher/multica/Dockerfile.agent-runtime -t <REGISTRY>/ci/multica-agent-runtime:devkit2.8.2 .
-   docker push <REGISTRY>/ci/multica-agent-runtime:devkit2.8.2
+   docker build --build-arg AI_DEVKIT_VERSION=2.9.0 \
+     -f deploy/rancher/multica/Dockerfile.agent-runtime -t <REGISTRY>/ci/multica-agent-runtime:devkit2.9.0 .
+   docker push <REGISTRY>/ci/multica-agent-runtime:devkit2.9.0
    ```
 3. Install/upgrade ARC Runner ScaleSets with Helm:
    ```bash
@@ -45,7 +45,7 @@ Required / optional repository variables & secrets:
 
 ## Upgrading `ai-team-devkit`
 
-When cutting a new release tag (e.g. `v2.8.2`), follow **`devkit → gitops → consumer`**:
-1. Tag and push `v2.8.2` so `.github/workflows/release.yml` verifies gates/tests, builds the wheel & sdist, and publishes the GitHub Release with `SHA256SUMS.txt`.
-2. Dispatch `.github/workflows/build-rancher-images.yml` with `devkit_version=2.8.2`, `build_arc_runner=true`, `build_agent_runtime=true`, `push_images=true` (and optionally `open_gitops_bump_pr=true`).
+When cutting a new release tag (e.g. `v2.9.0`), follow **`devkit → gitops → consumer`**:
+1. Tag and push `v2.9.0` so `.github/workflows/release.yml` verifies gates/tests, builds the wheel & sdist, and publishes the GitHub Release with `SHA256SUMS.txt`.
+2. Dispatch `.github/workflows/build-rancher-images.yml` with `devkit_version=2.9.0`, `build_arc_runner=true`, `build_agent_runtime=true`, `push_images=true` (and optionally `open_gitops_bump_pr=true`).
 3. Review & merge the GitOps image tag bump PR (and run `helm upgrade` / `kubectl rollout restart`), then update consumer host repos.
