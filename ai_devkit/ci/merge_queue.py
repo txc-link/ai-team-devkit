@@ -377,7 +377,8 @@ def process_gitlab_queue(
                 mr_pid = fetch_gitlab_mr_artifact_patch_id(cfg, client, proj, mr) if has_patch_id_marker(desc_txt, (), gl_notes) else ""
                 sod_ok, sod_reason = verify_two_team_sod_for_mr(
                     mr, commit_authors=commit_authors, commits_verified=commits_ok,
-                    cfg=cfg, head_sha=str(mr.get("sha") or ""), patch_id=mr_pid, comments=gl_notes, env=env,
+                    cfg=cfg, head_sha=str(mr.get("sha") or ""), patch_id=mr_pid,
+                    comments=gl_notes, repo=(cfg.project_slug or str(proj)).strip("/"), pr_number=iid, env=env,
                 )
         need_zero_p1 = (trigger in ("auto_tier1", "auto_tier2_two_team")) or (tier in req_tiers and tier != "Tier-1")
         ai_p1 = (
