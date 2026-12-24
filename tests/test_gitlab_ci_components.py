@@ -44,11 +44,17 @@ class GitLabCiComponentsCatalogTests(unittest.TestCase):
             self.assertIsInstance(inputs, dict, f"{name}.yml spec.inputs must be a mapping")
             self.assertGreaterEqual(len(inputs), 5, f"{name}.yml should expose typed inputs")
 
+            self.assertIn("image", inputs, f"{name}.yml must declare required image input")
+            self.assertNotIn("python:3.12-slim", raw, f"{name}.yml must not default to stock python:3.12-slim")
             for inp_name, meta in inputs.items():
                 self.assertIsInstance(meta, dict, f"{name}.yml input {inp_name!r} must be a mapping")
                 inp_type = str(meta.get("type") or "").strip()
                 self.assertIn(inp_type, VALID_INPUT_TYPES, f"{name}.yml input {inp_name!r} has invalid type {inp_type!r}")
-                self.assertIn("default", meta, f"{name}.yml input {inp_name!r} must define a default")
+                if inp_name == "image":
+                    self.assertNotIn("default", meta, f"{name}.yml image input must be required (no unsafe stock default)")
+                    self.assertTrue(str(meta.get("description") or "").strip(), f"{name}.yml image input needs description")
+                else:
+                    self.assertIn("default", meta, f"{name}.yml input {inp_name!r} must define a default")
 
             # Every referenced $[[ inputs.<k> ]] must be declared in spec.inputs.
             referenced = set(re.findall(r"\$\[\[\s*inputs\.([A-Za-z0-9_]+)\s*\]\]", body_raw))
@@ -78,6 +84,8 @@ class GitLabCiComponentsCatalogTests(unittest.TestCase):
 
     def test_component_security_invariants_and_cli_commands(self) -> None:
         cff = (TEMPLATES_DIR / "conflict-fast-fail.yml").read_text(encoding="utf-8")
+        self.assertIn("command -v git", cff)
+        self.assertIn("python3 -c 'import ai_devkit'", cff)
         self.assertIn("python3 -m ai_devkit ci conflict-fast-fail", cff)
         self.assertIn('CI_PIPELINE_SOURCE == "merge_request_event"', cff)
 
@@ -105,11 +113,13 @@ class GitLabCiComponentsCatalogTests(unittest.TestCase):
 
         mc = (TEMPLATES_DIR / "multica-notify.yml").read_text(encoding="utf-8")
         self.assertIn("python3 -m ai_devkit ci multica-notify --forge gitlab", mc)
+        self.assertIn("python3 -c 'import ai_devkit'", mc)
         self.assertIn("AI_DEVKIT_MULTICA_TOKEN", mc)
 
     def test_consumer_thin_shell_publish_example_readme_and_zero_private_leaks(self) -> None:
         consumer = (EXAMPLES_DIR / "consumer-gitlab-ci.example.yml").read_text(encoding="utf-8")
         self.assertLessEqual(len(consumer.splitlines()), 45)
+        self.assertEqual(consumer.count("image: \"<REGISTRY>/ci/gitlab-python-devkit:<VERSION>\""), len(EXPECTED_COMPONENTS) + 1)
         for name in EXPECTED_COMPONENTS:
             self.assertIn(f"component: $CI_SERVER_FQDN/<GROUP>/devkit-ci-components/{name}@<VERSION>", consumer)
 

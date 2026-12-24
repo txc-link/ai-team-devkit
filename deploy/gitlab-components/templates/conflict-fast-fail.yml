@@ -8,7 +8,7 @@ spec:
       default: "gates"
     image:
       type: string
-      default: "python:3.12-slim"
+      description: "Required pre-baked gitlab-python-devkit CI image containing python3, git, curl, coreutils(sha256sum), and ai_devkit (built from deploy/rancher/gitlab/Dockerfile.gitlab-ci)"
     runner_tags:
       type: array
       default: ["docker", "linux"]
@@ -35,6 +35,8 @@ spec:
   script:
     - |
       set -eu
+      command -v git >/dev/null 2>&1 || { echo "[devkit-ci] ERROR: git binary missing; pass a pre-baked gitlab-python-devkit image via inputs.image" >&2; exit 1; }
+      python3 -c 'import ai_devkit' >/dev/null 2>&1 || { echo "[devkit-ci] ERROR: ai_devkit package missing; pass a pre-baked gitlab-python-devkit image via inputs.image" >&2; exit 1; }
       if [ -n "${CI_MERGE_REQUEST_TARGET_BRANCH_NAME:-}" ]; then
         git fetch --no-tags origin "+refs/heads/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" || true
       fi

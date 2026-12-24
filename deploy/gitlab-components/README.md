@@ -23,10 +23,18 @@ deploy/gitlab-components/
 
 | Component | Default Job(s) | Key Typed Inputs | Purpose |
 | :--- | :--- | :--- | :--- |
-| `conflict-fast-fail` | `conflict-fast-fail` | `stage`, `image`, `runner_tags` (`array`), `target_branch`, `git_depth` (`number`) | Stage-1 `<3s` MR merge conflict preflight |
-| `mechanical-gates-and-secrets` | `mechanical-gates-and-secrets` | `run_onboard` (`boolean`), `enable_rebase_reuse` (`boolean`), `enable_gitleaks` (`boolean`), `gitleaks_sha256` | Fail-closed loader lock, 8 mechanical gates, SSOT onboard, rebase-reuse plan, SHA256-verified `gitleaks` |
-| `two-team-independent-review` | `mr-ai-review`, `submit-bot-review` | `artifact_path`, `allow_failure`, `enable_overlap_notify`, `enable_bot_submit`, `approve_mr`, `enable_suggestions` | Cross-vendor P1 review cockpit + native GitLab `suggestion` blocks + Reporter-scoped Reviewer Bot HMAC attestation |
-| `multica-notify` | `multica-notify` | `pipeline_status`, `mode` (`description` \| `comment`), `allow_failure` | Idempotent GitLab MR/pipeline status sync to Multica board (no-op when token unset) |
+| `conflict-fast-fail` | `conflict-fast-fail` | **`image` (required)**, `stage`, `runner_tags` (`array`), `target_branch`, `git_depth` (`number`) | Stage-1 `<3s` MR merge conflict preflight |
+| `mechanical-gates-and-secrets` | `mechanical-gates-and-secrets` | **`image` (required)**, `run_onboard` (`boolean`), `enable_rebase_reuse` (`boolean`), `enable_gitleaks` (`boolean`), `gitleaks_sha256` | Fail-closed loader lock, 8 mechanical gates, SSOT onboard, rebase-reuse plan, SHA256-verified `gitleaks` |
+| `two-team-independent-review` | `mr-ai-review`, `submit-bot-review` | **`image` (required)**, `artifact_path`, `allow_failure`, `enable_overlap_notify`, `enable_bot_submit`, `approve_mr`, `enable_suggestions` | Cross-vendor P1 review cockpit + native GitLab `suggestion` blocks + Reporter-scoped Reviewer Bot HMAC attestation |
+| `multica-notify` | `multica-notify` | **`image` (required)**, `pipeline_status`, `mode` (`description` \| `comment`), `allow_failure` | Idempotent GitLab MR/pipeline status sync to Multica board (no-op when token unset) |
+
+## Required CI Image Contract (`inputs.image`)
+
+`spec.inputs.image` is intentionally **required** (no default stock `python:3.12-slim` image) so consumers fail closed at GitLab CI lint time rather than hitting missing-binary failures at runtime. Build and pin your internal CI image from `deploy/rancher/gitlab/Dockerfile.gitlab-ci`; any custom image supplied via `inputs.image` must pre-install:
+
+- `python3` (`>= 3.11`) with the matching pinned `ai_devkit` wheel (`python3 -m ai_devkit`)
+- `git` (required by GitLab Runner checkout, `conflict-fast-fail`, `mechanical-gates-and-secrets`, and `mr-ai-review`)
+- `gitleaks` pre-baked in `PATH` (recommended for air-gapped runners) or `curl` + `sha256sum` (`coreutils`) for SHA256-verified fallback download
 
 ## Upstream-to-Self-Hosted Catalog Publish Pipeline
 
@@ -53,6 +61,8 @@ Follow the Three-Repo Boundary (`ai-team-devkit` upstream first, zero hardcoded 
      ```yaml
      include:
        - component: $CI_SERVER_FQDN/<GROUP>/devkit-ci-components/conflict-fast-fail@2.9.0
+         inputs:
+           image: "<REGISTRY>/ci/gitlab-python-devkit:2.9.0"
      ```
 
 ## Optional: GitLab CI `id_tokens` OIDC Override for `mr-ai-review`
