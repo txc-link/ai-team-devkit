@@ -266,5 +266,48 @@ class GitLabRadarDaemonAndL4Tests(unittest.TestCase):
         self.assertEqual(rc_err, 2)
 
 
+    def test_real_process_gitlab_queue_and_health_radar_signature_integration(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            cfg = load_gitlab_daemon_config(
+                env={
+                    "RADAR_REPOS": "txc-link/demo",
+                    "AI_DEVKIT_GITLAB_API_URL": "https://gitlab.example/api/v4",
+                    "RADAR_WORK_DIR": str(work),
+                    "RADAR_AUTO_TIER1": "1",
+                    "RADAR_AUTO_TIER2_TWO_TEAM": "1",
+                }
+            )
+            stub = _StubGitLabClient(project_id="txc-link/demo", token="glpat-real-sig")
+            stub.responses[("GET", "projects/txc-link%2Fdemo/repository/branches/main")] = {"commit": {"id": "abc1234"}}
+            stub.responses[("GET", "projects/txc-link%2Fdemo/merge_requests")] = []
+            stub.responses[("GET", "projects/txc-link%2Fdemo")] = {"path_with_namespace": "txc-link/demo"}
+            res = run_gitlab_radar_cycle(
+                cfg,
+                clients={"txc-link/demo": stub},
+                do_reconcile=False,
+                sync_repo_fn=lambda *a, **kw: False,
+            )
+            self.assertEqual(res["errors"], {}, res)
+            self.assertEqual(res["repos"]["txc-link/demo"]["queue"]["action"], "idle")
+            self.assertIn("radar", res["repos"]["txc-link/demo"])
+
+            radar_only_cfg = load_gitlab_daemon_config(
+                env={
+                    "RADAR_REPOS": "txc-link/demo",
+                    "AI_DEVKIT_GITLAB_API_URL": "https://gitlab.example/api/v4",
+                    "RADAR_WORK_DIR": str(work),
+                    "RADAR_ONLY": "1",
+                }
+            )
+            res2 = run_gitlab_radar_cycle(
+                radar_only_cfg,
+                clients={"txc-link/demo": stub},
+                do_reconcile=False,
+                sync_repo_fn=lambda *a, **kw: False,
+            )
+            self.assertEqual(res2["errors"], {}, res2)
+            self.assertEqual(res2["repos"]["txc-link/demo"]["queue"]["action"], "radar_only")
+
 if __name__ == "__main__":
     unittest.main()

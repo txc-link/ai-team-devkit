@@ -235,12 +235,16 @@ def process_gitlab_queue(
     auto_tier1: bool = False,
     auto_tier2_two_team: bool | None = None,
     accept_upvotes: bool = True,
+    radar_only: bool = False,
+    dispatch_fixes: bool = True,
     dry_run: bool = False,
     client: GitLabMergeQueueClient | None = None,
     project_id: str = "",
     api_url: str = "",
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
+    if radar_only:
+        return {"queue_length": 0, "action": "radar_only", "dispatch_fixes": bool(dispatch_fixes), "dry_run": dry_run}
     paused, pause_key = is_merge_queue_paused(cfg, env=env)
     if paused:
         return {"queue_length": 0, "action": "paused", "paused": True, "reason": f"merge queue paused via {pause_key}", "dry_run": dry_run}

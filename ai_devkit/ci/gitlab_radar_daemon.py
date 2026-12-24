@@ -16,7 +16,7 @@ import urllib.parse
 
 from ..config import DevKitConfig, load_config
 from ..forge.gitlab_client import GitLabClient
-from . import merge_queue, multica_notify, radar_daemon, radar_daemon_l4
+from . import health_radar, merge_queue, multica_notify, radar_daemon, radar_daemon_l4
 
 DEFAULT_GITLAB_TOKEN_FILE = Path("/run/secrets/agent/gitlab_token")
 _GL_SEG_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -132,7 +132,7 @@ def load_gitlab_daemon_config(
         multica_token_file=Path(multica_token_file or src.get("RADAR_MULTICA_TOKEN_FILE") or radar_daemon.DEFAULT_MULTICA_TOKEN_FILE),
         dispatch_fixes=dispatch_fixes,
         reconcile_board=reconcile_board,
-        run_merge_queue=run_merge_queue,
+        run_merge_queue=bool(run_merge_queue) and not radar_daemon._is_truthy(src.get("RADAR_ONLY"), default=False),
         auto_tier1=bool(auto_tier1) if auto_tier1 is not None else radar_daemon._is_truthy(src.get("RADAR_AUTO_TIER1"), default=False),
         auto_tier2_two_team=bool(auto_tier2_two_team) if auto_tier2_two_team is not None else radar_daemon._is_truthy(src.get("RADAR_AUTO_TIER2_TWO_TEAM"), default=False),
         dry_run=dry_run,
@@ -196,6 +196,8 @@ def run_gitlab_radar_cycle(
     load_config_fn: Callable[[Path], DevKitConfig] = load_config,
     queue_fn: Callable[..., dict[str, Any]] = merge_queue.process_gitlab_queue,
     reconcile_fn: Callable[..., dict[str, Any]] = multica_notify.reconcile_multica_board,
+    radar_tick_fn: Callable[..., dict[str, Any]] | None = health_radar.run_health_radar_tick,
+    radar_states: dict[str, health_radar.RadarState] | None = None,
     l4_runner_fn: Callable[..., dict[str, Any]] = radar_daemon_l4.run_repo_l4_loops,
     run_fn: Callable[..., Any] = subprocess.run,
     now_fn: Callable[[], float] = time.time,
@@ -229,6 +231,15 @@ def run_gitlab_radar_cycle(
                 dry_run=daemon_cfg.dry_run, client=client, env=eff_env,
             )
             entry: dict[str, Any] = {"synced": synced, "queue": q_res}
+            if radar_tick_fn is not None:
+                st_map = radar_states if radar_states is not None else {}
+                st = st_map.setdefault(repo, health_radar.RadarState())
+                entry["radar"] = radar_tick_fn(
+                    cfg, client, client.encoded_project_id, state=st,
+                    fetch_files_fn=merge_queue._fetch_mr_changes_cached,
+                    reconcile_seconds=daemon_cfg.reconcile_seconds,
+                    dry_run=daemon_cfg.dry_run, env=eff_env,
+                )
             if do_reconcile and daemon_cfg.reconcile_board:
                 entry["reconcile"] = reconcile_fn(cfg, client, repo_slug=clone_path, dry_run=daemon_cfg.dry_run, env=eff_env)
             if daemon_cfg.enable_review_loop or daemon_cfg.enable_self_heal or daemon_cfg.enable_entropy_loop:
@@ -258,6 +269,8 @@ def run_gitlab_daemon(
     cycles: list[dict[str, Any]] = []
     last_reconcile = 0.0
     limit = 1 if once else max(0, int(max_cycles))
+    radar_states: dict[str, health_radar.RadarState] = {}
+    cycle_kwargs.setdefault("radar_states", radar_states)
     try:
         while True:
             cur_now = float(now_fn())
