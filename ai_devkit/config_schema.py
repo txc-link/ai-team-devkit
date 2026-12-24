@@ -128,6 +128,7 @@ class DevKitConfig:
     review_fix_backend: str = "auto"
     review_fix_workflow: str = "agent-autofix.yml"
     review_fix_webhook_url: str = ""
+    orchestration_budget: dict[str, Any] = field(default_factory=dict)
     review_skip_paths: tuple[str, ...] = ()
     review_domain_contracts: list[dict[str, Any]] = field(default_factory=list)
     review_author_family_overrides: dict[str, str] = field(default_factory=dict)

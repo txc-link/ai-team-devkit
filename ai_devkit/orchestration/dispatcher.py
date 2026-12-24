@@ -168,9 +168,15 @@ def build_dispatcher(cfg: DevKitConfig, *, backend: str = "", env: Mapping[str, 
     wh_url = str(src.get("AI_DEVKIT_FIX_WEBHOOK_URL") or cfg.review_fix_webhook_url or "").strip()
     wh_secret = str(src.get("AI_DEVKIT_FIX_WEBHOOK_SECRET") or "").strip()
     if choice == "webhook" or (choice == "auto" and not (mc_url and mc_ws and mc_tok) and wh_url):
-        return WebhookAdapter(wh_url, secret=wh_secret)
-    if choice == "github_workflow":
+        adapter: OrchestrationAdapter = WebhookAdapter(wh_url, secret=wh_secret)
+    elif choice == "github_workflow":
         gh_api, gh_repo, gh_tok = cfg.resolve_github_auth(src)
         wf = str(src.get("AI_DEVKIT_FIX_WORKFLOW") or cfg.review_fix_workflow or "agent-autofix.yml").strip()
-        return GitHubWorkflowAdapter(gh_repo, gh_tok, workflow=wf, ref=cfg.default_branch, api_url=gh_api)
-    return MulticaAdapter(mc_url, mc_tok, mc_ws, cfg.multica_workspace_slug)
+        adapter = GitHubWorkflowAdapter(gh_repo, gh_tok, workflow=wf, ref=cfg.default_branch, api_url=gh_api)
+    else:
+        adapter = MulticaAdapter(mc_url, mc_tok, mc_ws, cfg.multica_workspace_slug)
+    if getattr(cfg, "orchestration_budget", None):
+        from .budget_guard import BudgetGuardedAdapter
+
+        return BudgetGuardedAdapter(adapter, cfg, env=src)
+    return adapter
