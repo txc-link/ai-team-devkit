@@ -129,6 +129,144 @@ class ForgeAndTierPolicyTests(unittest.TestCase):
         mr_explicit = {"labels": [], "description": "- **风险分级（Risk Tier）**: `Tier-3`\n"}
         self.assertEqual(tier_policy.classify_mr_tier(mr_explicit, ["docs/guide.md"], cfg), "Tier-3")
 
+    def test_tier3_auth_segment_excludes_fail_closed_and_yaml_loading(self):
+        base_patterns = ("migrations/", ".github/workflows/")
+        base_cfg = DevKitConfig(
+            repo_root=Path("."),
+            tier2_prefixes=("frontend/src/", "backend/src/"),
+            tier3_patterns=base_patterns,
+        )
+
+        # 1. Default empty config keeps session -> Tier-3 via runtime-auth-segment:session
+        tier_def, reasons_def = tier_policy.explain_files_tier(
+            ["frontend/src/lib/session-read-watermark.ts"], base_cfg
+        )
+        self.assertEqual(tier_def, "Tier-3")
+        self.assertTrue(any("runtime-auth-segment:session" in r for r in reasons_def), reasons_def)
+        self.assertTrue(tier_policy.is_tier3_text("frontend/src/lib/session-read-watermark.ts", base_cfg))
+
+        # 2. Scoped session exclude downgrades frontend chat session to Tier-2 while keeping backend Tier-3
+        scoped_cfg = DevKitConfig(
+            repo_root=Path("."),
+            tier2_prefixes=("frontend/src/", "backend/src/"),
+            tier3_patterns=base_patterns,
+            tier3_auth_segment_excludes={"session": ("frontend/src/",)},
+        )
+        self.assertEqual(
+            tier_policy.classify_files_tier(
+                [
+                    "frontend/src/lib/session-read-watermark.ts",
+                    "frontend/src/lib/session-stream-manager.ts",
+                ],
+                scoped_cfg,
+            ),
+            "Tier-2",
+        )
+        tier_be, reasons_be = tier_policy.explain_files_tier(["backend/src/console-session-login.ts"], scoped_cfg)
+        self.assertEqual(tier_be, "Tier-3")
+        self.assertTrue(any("runtime-auth-segment:session" in r for r in reasons_be), reasons_be)
+
+        noslash_cfg = DevKitConfig(
+            repo_root=Path("."),
+            tier2_prefixes=("frontend/src/", "frontend/src2/"),
+            tier3_patterns=base_patterns,
+            tier3_auth_segment_excludes={"session": ("frontend/src",)},
+        )
+        self.assertEqual(tier_policy.classify_files_tier(["frontend/src/lib/session.ts"], noslash_cfg), "Tier-2")
+        self.assertEqual(tier_policy.classify_files_tier(["frontend/src2/lib/session.ts"], noslash_cfg), "Tier-3")
+
+        # 3. Compound adjacent auth segments still trigger Tier-3 on unexcluded auth / jwt
+        for path, expected_seg in (
+            ("frontend/src/lib/session-auth.ts", "runtime-auth-segment:auth"),
+            ("frontend/src/lib/auth-session.ts", "runtime-auth-segment:auth"),
+            ("frontend/src/lib/session.jwt.ts", "runtime-auth-segment:jwt"),
+        ):
+            tier_c, reasons_c = tier_policy.explain_files_tier([path], scoped_cfg)
+            self.assertEqual(tier_c, "Tier-3", path)
+            self.assertTrue(any(expected_seg in r for r in reasons_c), f"{path}: {reasons_c}")
+
+        # 4. Explicit tier3_auth_paths and tier3_patterns override tier3_auth_segment_excludes
+        auth_path_cfg = DevKitConfig(
+            repo_root=Path("."),
+            tier2_prefixes=("frontend/src/",),
+            tier3_patterns=base_patterns,
+            tier3_auth_paths=("frontend/src/lib/session-read-watermark.ts",),
+            tier3_auth_segment_excludes={"session": ("frontend/src/",)},
+        )
+        t_ap, r_ap = tier_policy.explain_files_tier(["frontend/src/lib/session-read-watermark.ts"], auth_path_cfg)
+        self.assertEqual(t_ap, "Tier-3")
+        self.assertTrue(any("core-auth:" in r for r in r_ap), r_ap)
+
+        pat_cfg = DevKitConfig(
+            repo_root=Path("."),
+            tier2_prefixes=("frontend/src/",),
+            tier3_patterns=("session",),
+            tier3_auth_segment_excludes={"session": ("frontend/src/",)},
+        )
+        t_pat, r_pat = tier_policy.explain_files_tier(["frontend/src/lib/session-read-watermark.ts"], pat_cfg)
+        self.assertEqual(t_pat, "Tier-3")
+        self.assertTrue(any("tier3:session" in r for r in r_pat), r_pat)
+
+        # 5. Dangerous/broad entries fail closed and never exempt Tier-3
+        dangerous_cfg = DevKitConfig(
+            repo_root=Path("."),
+            tier2_prefixes=("frontend/src/",),
+            tier3_patterns=base_patterns,
+            tier3_auth_segment_excludes={"session": ("", "/", ".", "./", "*/*", "frontend/*", "../frontend/")},
+        )
+        self.assertEqual(
+            tier_policy.classify_files_tier(["frontend/src/lib/session-read-watermark.ts"], dangerous_cfg),
+            "Tier-3",
+        )
+        # is_tier3_text remains unaffected by path excludes
+        self.assertTrue(tier_policy.is_tier3_text("frontend/src/lib/session-read-watermark.ts", scoped_cfg))
+
+        # 6. End-to-end parse_simple_yaml + load_config for risk_tiers.tier3_auth_segment_excludes
+        yml_text = """
+project:
+  name: "demo"
+risk_tiers:
+  tier2_prefixes: ["frontend/src/", "backend/src/"]
+  tier3_patterns: ["migrations/", ".github/workflows/"]
+  tier3_auth_segment_excludes:
+    Session: ["frontend/src/"]
+    jwt:
+      - "frontend/src/demo/jwt-preview.ts"
+"""
+        parsed = parse_simple_yaml(yml_text)
+        self.assertEqual(parsed["risk_tiers"]["tier3_auth_segment_excludes"]["Session"], ["frontend/src/"])
+        self.assertEqual(
+            parsed["risk_tiers"]["tier3_auth_segment_excludes"]["jwt"],
+            ["frontend/src/demo/jwt-preview.ts"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / ".ai-devkit.yml").write_text(yml_text, encoding="utf-8")
+            loaded = load_config(root)
+            self.assertEqual(
+                loaded.tier3_auth_segment_excludes,
+                {
+                    "session": ("frontend/src/",),
+                    "jwt": ("frontend/src/demo/jwt-preview.ts",),
+                },
+            )
+            self.assertEqual(
+                tier_policy.classify_files_tier(["frontend/src/lib/session-read-watermark.ts"], loaded),
+                "Tier-2",
+            )
+            self.assertEqual(
+                tier_policy.classify_files_tier(["frontend/src/demo/jwt-preview.ts"], loaded),
+                "Tier-2",
+            )
+            self.assertEqual(
+                tier_policy.classify_files_tier(["frontend/src/demo/jwt-other.ts"], loaded),
+                "Tier-3",
+            )
+            self.assertEqual(
+                tier_policy.classify_files_tier(["backend/src/console-session-login.ts"], loaded),
+                "Tier-3",
+            )
+
     def test_config_v2_fields_and_nested_yaml(self):
         sample = """
 forge:

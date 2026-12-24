@@ -32,7 +32,7 @@ TEST_FILE_SUFFIXES: tuple[str, ...] = (
 )
 
 TIER3_RUNTIME_AUTH_SEGMENT_RE = re.compile(
-    r"(?:^|[/_.-])(?:auth|oauth|oidc|session|rbac|jwt)(?:[/_.-]|$)"
+    r"(?:^|(?<=[/_.-]))(auth|oauth|oidc|session|rbac|jwt)(?=[/_.-]|$)"
 )
 
 _DECLARED_TIER_LINE_RE = re.compile(
@@ -89,6 +89,28 @@ def _cfg_patterns(cfg: DevKitConfig | None) -> tuple[tuple[str, ...], tuple[str,
     )
 
 
+def _is_auth_segment_excluded(low: str, seg: str, cfg: DevKitConfig | None) -> bool:
+    raw_map = getattr(cfg, "tier3_auth_segment_excludes", None) if cfg is not None else None
+    if not isinstance(raw_map, dict) or not raw_map:
+        return False
+    for raw_key, raw_vals in raw_map.items():
+        if str(raw_key or "").strip().lower() != seg or not isinstance(raw_vals, (list, tuple)):
+            continue
+        for raw_prefix in raw_vals:
+            trimmed = str(raw_prefix or "").strip()
+            if not trimmed or "*" in trimmed:
+                continue
+            ex = _normalize_rel(trimmed).lower()
+            if not ex or ex == "." or ".." in ex.split("/"):
+                continue
+            if ex.endswith("/"):
+                if low.startswith(ex):
+                    return True
+            elif low == ex or low.startswith(f"{ex}/"):
+                return True
+    return False
+
+
 def _match_tier3_reason(norm: str, cfg: DevKitConfig | None = None) -> str:
     low = norm.lower()
     if not low:
@@ -114,9 +136,10 @@ def _match_tier3_reason(norm: str, cfg: DevKitConfig | None = None) -> str:
         pr = path_rule.lower()
         if low == pr or (pr.endswith("/") and low.startswith(pr)):
             return f"core-auth:{path_rule}"
-    match = TIER3_RUNTIME_AUTH_SEGMENT_RE.search(low)
-    if match:
-        return f"runtime-auth-segment:{match.group(0).strip('/_.-')}"
+    for match in TIER3_RUNTIME_AUTH_SEGMENT_RE.finditer(low):
+        seg = match.group(1)
+        if not _is_auth_segment_excluded(low, seg, cfg):
+            return f"runtime-auth-segment:{seg}"
     return ""
 
 
