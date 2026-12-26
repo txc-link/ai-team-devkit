@@ -1,3 +1,4 @@
+# ai-team-devkit 工程配置（自托管 GitLab 主真源，GitHub 单向只读镜像；敏感 Token 一律通过环境变量注入）
 project:
   name: "ai-team-devkit"
   slug: "txc-link/ai-team-devkit"
@@ -7,7 +8,14 @@ project:
   profile: "l3-full"
 
 forge:
-  provider: "github"
+  provider: "gitlab"
+
+gitlab:
+  host: "gitlab.sleepnow.top"
+  api_url: "https://gitlab.sleepnow.top/api/v4"
+  project_id: "9"
+  ci_python_image: "harbor.sleepnow.top/ci/gitlab-python-devkit:2.9.0"
+  runner_tags: ["docker", "linux"]
 
 github:
   repo: "txc-link/ai-team-devkit"
@@ -16,7 +24,9 @@ github:
   labels_path: ".github/labels.yml"
 
 multica:
+  url: "https://multica.sleepnow.top"
   workspace_slug: "uni-ai-platform"
+  workspace_id: "57a865ea-9987-487f-96bc-24b2f487438b"
   sandbox_agent: "uni-ai-codex-worker"
 
 risk_tiers:
@@ -55,4 +65,6 @@ review:
   bot_routing: {"bot:codex": "uni-ai-codex-worker", "bot:pi": "uni-ai-pi-bot", "bot:claude": "uni-ai-claude-bot"}
 
 merge_queue:
-  trusted_review_actors: ["txc-devkit-reviewer-bot[bot]"]
+  trusted_review_actors:
+    - "project_9_bot_36c62f1c2d48f61e30d58c9cb7fe26af"
+    - "txc-devkit-reviewer-bot[bot]"
